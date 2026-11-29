@@ -539,10 +539,13 @@ up, and offers `X` to leave anyway or any other key for the menu.
 **And when the call is already down it does not ask at all.** Terminal mode
 watches the modem's own result lines go by — `CONNECT` means a call is up;
 `NO CARRIER`, `BUSY`, `NO ANSWER` and `NO DIALTONE` mean none is — counting a
-line only from an LF to the next CR, as Hayes formats them. After the far end
+line only from an LF to the next CR, as Hayes formats them. An `ATH` (or `ATH0`)
+you type yourself, answered `OK`, also means the call is down; other AT commands
+(`ATI`, `AT&V`, ...) change nothing. After the far end
 hangs up first, the usual way a session ends, `X` leaves at once: a modem in
 command mode takes `+++` as typing and would never answer it. Until the modem
-has said either, `X` asks it anyway.
+has said either, `X` asks whether to hang up anyway: `Y` hangs up, `N` leaves
+without, and `^C` or `ESC` goes back to the main menu.
 
 It used to be timed in loop counts sized for an 18 MHz SC126. On a 2 MHz
 AltairDuino that held "Hanging up..." for over a minute, and minutes more on a

@@ -1371,7 +1371,18 @@ TERM:   LD      A,(PKIND)
         LD      HL,MNOPRT       ; refuse rather than read a dead port
         CALL    PSTR
         JP      TCWAIT          ; ...and they may already be typing
-TERM1:  CALL    SCTTL           ; the banner heads every session, so it is
+TERM1:  LD      B,0             ; nothing has been sent yet, so a chip that
+TPRB:   CALL    POST            ; is there has an idle transmitter and says
+        JP      NZ,TERM2        ; "ready" at once.  Still "busy" now means
+        DEC     B               ; no chip answers at that address (or flow
+        JP      NZ,TPRB         ; control holds it off): say so here, not
+        LD      HL,MNORSP       ; half a minute into the first keystroke
+        CALL    PSTR
+        CALL    SHPORT
+        LD      HL,MDEAD2
+        CALL    PSTR
+        JP      TWAIT
+TERM2:  CALL    SCTTL           ; the banner heads every session, so it is
         CALL    CRLF            ; always clear which program you are talking
         LD      HL,MTERM        ; to once the remote end fills the screen
         CALL    PSTR
@@ -2451,12 +2462,19 @@ XHUP1:  LD      A,(CALLST)      ; neither CONNECT nor NO CARRIER seen: a
         LD      HL,MHASK        ; - a +++ to a modem with no call is never
         CALL    PSTR            ; answered, and skipping a real call leaves
         CALL    CIN             ; it up
+        CP      03H             ; ^C or ESC: changed their mind about
+        JP      Z,XHUPC         ; leaving - back to the main menu
+        CP      ESC
+        JP      Z,XHUPC
         CALL    UPCASE
         CP      'Y'
         JP      Z,XHUP3
         CALL    CRLF
         OR      A               ; carry clear: not asked for
         RET
+XHUPC:  CALL    CRLF
+        POP     HL              ; XHUP's return into DOEXIT, which MAINLP
+        JP      MAINLP          ; jumped to: the stack is MAINLP's again
 XHUP3:  CALL    CRLF
 XHUP2:
         LD      HL,MHUP
@@ -2544,15 +2562,15 @@ CTCR1:  LD      HL,MHNOC        ; the "down" results must be the WHOLE
         LD      HL,MBUSY
         CALL    CTEXA
         JP      Z,CTOFF
-        LD      HL,MHOK         ; exactly "OK", answering a command line
-        CALL    CTEXA           ; the user typed (CTTYPE): the modem is in
-        JP      NZ,CTJDG        ; command mode, so no call is up.  The AT
-                                ; is what makes it safe - a remote that
-                                ; prints "OK" proves nothing by itself
+        LD      HL,MHOK         ; exactly "OK", answering an ATH the user
+        CALL    CTEXA           ; typed (CTTYPE): the modem hung up.  Only
+        JP      NZ,CTJDG        ; ATH counts - an OK to ATI or AT&V says
+                                ; nothing about the call, and a remote
+                                ; that prints "OK" proves nothing at all
         LD      A,(ATPEND)
         OR      A
         JP      NZ,CTOFF
-CTJDG:  JP      CTEND           ; any other line leaves a pending AT be: the
+CTJDG:  JP      CTEND           ; any other line leaves a pending ATH be: the
                                 ; modem's echo of the command line is such a
                                 ; line, and it arrives BEFORE the OK
 CTOFF:  LD      A,CSDOWN
@@ -2565,40 +2583,61 @@ CTDONE: POP     AF
         RET
 
 ;-----------------------------------------------------------------------
-; CTTYPE - watch what the user types in terminal mode for a line that
-; starts AT, so that CTRACK can tell the modem's OK to it from text.
-; CTTST: 0 = at a line start, 1 = 'A' typed, 2 = "AT" typed, 3 = anything
-; else.  A CR ends the line; an AT line sets ATPEND.  Clobbers A and B.
+; CTTYPE - watch what the user types in terminal mode for a hang-up
+; command, so that CTRACK can tell the modem's OK to it from any other OK.
+; Only ATH or ATH0 counts: ATI, AT&V and the rest leave a call as it was,
+; and ATH1 takes the line OFF hook.  Spaces are skipped, as a Hayes modem
+; skips them.  CTTST: 0 = line start, 1 = A, 2 = AT, 3 = ATH, 4 = ATH0,
+; 5 = anything else.  A CR ends the line; ATH/ATH0 sets ATPEND.
+; Clobbers A and B.
 ;-----------------------------------------------------------------------
 CTTYPE: LD      A,(TYPECH)
         AND     7FH
         CALL    UPCASE
         CP      CR
         JP      Z,CTTCR
+        CP      ' '
+        RET     Z
         LD      B,A
         LD      A,(CTTST)
         OR      A
-        JP      Z,CTT0
-        CP      1
-        RET     NZ              ; decided already: nothing more to see
-        LD      A,B
-        CP      'T'
-        LD      A,2
-        JP      Z,CTTS
-        LD      A,3
+        JP      Z,CTTA
+        DEC     A
+        JP      Z,CTTT
+        DEC     A
+        JP      Z,CTTH
+        DEC     A
+        JP      Z,CTTZ
+        LD      A,5             ; past ATH0, or already not one
         JP      CTTS
-CTT0:   LD      A,B
+CTTA:   LD      A,B
         CP      'A'
         LD      A,1
         JP      Z,CTTS
+        JP      CTTBAD
+CTTT:   LD      A,B
+        CP      'T'
+        LD      A,2
+        JP      Z,CTTS
+        JP      CTTBAD
+CTTH:   LD      A,B
+        CP      'H'
         LD      A,3
+        JP      Z,CTTS
+        JP      CTTBAD
+CTTZ:   LD      A,B
+        CP      '0'
+        LD      A,4
+        JP      Z,CTTS
+CTTBAD: LD      A,5
 CTTS:   LD      (CTTST),A
         RET
 CTTCR:  LD      A,(CTTST)
-        SUB     2               ; Z: the line began AT
+        SUB     3               ; carry: the line was ATH or ATH0 (states
+        CP      2               ; 0-2 wrap round to FDh-FFh, no carry)
         LD      A,0             ; (LD leaves the flags alone)
         LD      (CTTST),A
-        JP      NZ,CTTC1        ; any other line typed: no AT is waiting
+        JP      NC,CTTC1        ; any other line typed: no ATH is waiting
         INC     A
 CTTC1:  LD      (ATPEND),A
         RET
@@ -5311,6 +5350,8 @@ MESCMN: DB      'Menu: M)ain menu  H)elp  U)pload  D)ownload',CR,LF
         DB      '      ',0
 MESCM2: DB      ' again sends ',0
 MESCM3: DB      ' itself.   Choice: ',0
+MNORSP: DB      CR,LF,'No response from the port.',CR,LF
+        DB      'Selected port is ',0
 MNOPRT: DB      CR,LF,'No serial port is selected yet.',CR,LF
         DB      'Press S for Settings, then P, and pick the one',CR,LF
         DB      'your machine uses.',CR,LF,0
@@ -5512,7 +5553,7 @@ XEOTN:  DB      0               ; an EOT already NAKed in this receive
 XRGOT1: DB      0               ; a block has arrived in this receive
 XCURD:  DB      0               ; the current drive, while XFNOK tests one
 CTTST:  DB      0               ; CTTYPE: what the typed line has begun with
-ATPEND: DB      0               ; an AT line typed, its answer not yet seen
+ATPEND: DB      0               ; ATH typed, its answer not yet seen
 TLCNT:  DB      0               ; port bytes left before the keyboard's turn
 CSUP    EQU     1               ; CALLST: the modem said CONNECT
 CSDOWN  EQU     2               ; ...or NO CARRIER, BUSY, NO ANSWER, NO DIALTONE

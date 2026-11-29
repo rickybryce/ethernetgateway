@@ -4022,6 +4022,65 @@ pub(crate) mod tests {
         }
     }
 
+    /// **Terminal mode on a port where nothing answers says so at once.**
+    ///
+    /// Found on an AltairDuino: the default port (SIO/2 at 82) has no chip on
+    /// that machine, so the first key typed in terminal mode waited out the
+    /// send bound - four passes of 65536 polls, half a minute at 2 MHz - with
+    /// the keyboard unread, and ^Y did nothing until the user reset.
+    ///
+    /// Nothing has been sent when terminal mode starts, so a chip that is there
+    /// has an idle transmitter and answers "ready" on the first read. EGT80 now
+    /// asks before the banner, and a port that is not ready gets the
+    /// "no response, change the port" text straight away - no clock involved,
+    /// so the budget below is a fraction of the old bound.
+    ///
+    /// Ignored: set `CPM_BOOT_IMAGE` to an Altair CP/M image carrying PCGET.COM.
+    #[test]
+    #[ignore]
+    fn test_egt_terminal_on_a_dead_port_says_so_at_once() {
+        const BUILDS: &[(&str, &[u8], &[u8])] = &[
+            ("EGT8080.COM", b"EGT8080\r", include_bytes!("../../EGT8080/EGT8080.COM")),
+            ("EGT80.COM", b"EGT80\r", include_bytes!("../../EGT8080/EGT80.COM")),
+        ];
+        let Ok(path) = std::env::var("CPM_BOOT_IMAGE") else {
+            eprintln!("set CPM_BOOT_IMAGE to an Altair CP/M image carrying PCGET.COM");
+            return;
+        };
+        for (name, run, com) in BUILDS {
+            let disk = image_with_terminal(&path, name, com);
+            let mut m = BootMachine::new();
+            m.insert(0, disk, true).unwrap();
+            // The modem sits on the 2SIO; EGT80 keeps its default SIO/2 at 82,
+            // where nothing answers - the AltairDuino's situation.
+            assert!(matches!(
+                m.attach_modem(crate::cpm::resolve_access("altair_2sio2")),
+                ModemAttach::Ports(0x12, 0x13)
+            ));
+            let mut cpu = BootMachine::new_cpu();
+            m.boot(&mut cpu, 0).expect("boots");
+            run_until_quiet(&mut m, &mut cpu, 60_000_000);
+            let start = type_at(&mut m, &mut cpu, run, 400_000_000);
+            assert!(start.contains("Ethernet Gateway Terminal"), "{name} did not start: {start:?}");
+            m.send_key(b'T');
+            let mut seen = Vec::new();
+            let mut steps = 0u64;
+            while steps < 500_000 && !printable(&seen).contains("pick") {
+                m.step(&mut cpu);
+                seen.extend(m.take_output());
+                steps += 1;
+            }
+            let screen = printable(&seen);
+            assert!(screen.contains("No response from the port"), "{name}: no diagnosis: {screen:?}");
+            assert!(screen.contains("SIO/2"), "{name}: the diagnosis did not name the port: {screen:?}");
+            assert!(!screen.contains("Terminal mode"), "{name}: entered terminal mode anyway: {screen:?}");
+            run_until_quiet(&mut m, &mut cpu, 100_000_000);
+            let menu = type_at(&mut m, &mut cpu, b" ", 200_000_000);
+            assert!(menu.contains("Choice:"), "{name}: a key did not reach the menu: {menu:?}");
+            println!("  {name}: dead port named {steps} instructions after T.");
+        }
+    }
+
     /// **EGT8080's Backspace setting changes the byte that reaches the port.**
     ///
     /// Settings `D` cycles what an erase key sends: as typed, `^H`, DEL. Both

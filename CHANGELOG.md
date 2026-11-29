@@ -21,14 +21,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **EGT80/EGT8080 hang up the Hayes way with no timing.**  `+++`, wait for
   the modem's `OK` line, `ATH`, wait for `OK` or `NO CARRIER`; `^C` gives up
   at any step.  Terminal mode follows the call from the modem's own result
-  lines (and an `AT` line answered `OK`), so `X` leaves at once after the far
-  end hangs up, and asks before hanging up when no call has been seen.  The
+  lines (and a typed `ATH` answered `OK`; other AT commands change nothing),
+  so `X` leaves at once after the far end hangs up, and asks before hanging
+  up when no call has been seen (`^C` or `ESC` there goes back to the menu).  The
   old loop-count guards held "Hanging up..." for over a minute on a 2 MHz
   AltairDuino.
 - The terminal-mode menu's `E)xit` is now `M)ain menu` (`E` still works).
 
 ### Fixed
 
+- EGT80/EGT8080: terminal mode on a port where nothing answers (the default
+  SIO/2 on an AltairDuino) locked up on the first key - half a minute per
+  key at 2 MHz, with ^Y unread. Terminal mode now checks the transmitter on
+  the way in (nothing has been sent, so a real chip says "ready" at once)
+  and names the port and how to change it instead.
 - EGT80/EGT8080: the line drain after a transfer could never end on a
   talkative far end; XMODEM now needs two CANs, NAKs a first EOT, answers ^C
   within a poll rather than a timeout, and NAKs (not `C`) on a mid-transfer
