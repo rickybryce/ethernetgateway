@@ -630,25 +630,56 @@
             <div class="section" id="about">
                 <div class="section-title">About</div>
                 <p>
-                    <strong>Ethernet Gateway is a lightweight bridge that connects serial devices and legacy systems to modern TCP/IP networks.</strong>
+                    <strong>Ethernet Gateway gives an old computer a modem that dials the internet.</strong>
                 </p>
                 <p>
-                    It is a standalone, retro-themed server written in Rust. It offers telnet
-                    and SSH access to a full-featured gateway with XMODEM, XMODEM-1K, YMODEM,
-                    ZMODEM, Kermit and Punter file transfer, an FTP server for the same files,
-                    SSH and telnet proxying, a CP/M
-                    emulator that runs real <code>.COM</code> software and boots real disk
-                    images, an AI chat client, a text-mode web browser, weather reports, and
-                    Hayes-compatible modem emulation on <strong>two physically independent
-                    serial ports</strong> &mdash; each of which also flips to a telnet-serial
-                    console bridge or an always-on Kermit server on demand.
+                    You run it on a Raspberry Pi or on a Linux, macOS or Windows PC, and
+                    connect your vintage computer's serial port to it with an ordinary
+                    RS-232 cable. The old machine sees a Hayes-compatible modem. Its usual
+                    terminal program dials a telnet BBS with <code>ATDT&nbsp;host:port</code>,
+                    the way it once dialled a phone number. Files move with the protocols
+                    the machine already has: XMODEM, YMODEM, ZMODEM, Kermit or Punter.
+                </p>
+<pre><code>  Vintage computer         Pi or PC running         The network:
+  (TRS-80, Apple II,  RS-  Ethernet Gateway   LAN   telnet BBSes,
+   C64, CP/M, ...)    232  - Hayes modem      or    SSH hosts,
+  terminal program  &lt;----&gt; - file transfers &lt;----&gt; other machines
+                    cable  - menus           WiFi</code></pre>
+                <p>
+                    It works the other way round too. From any computer on the network
+                    you can telnet or SSH into the gateway and use its menus: file
+                    transfer, an FTP server for the same files, a text-mode web browser,
+                    weather, AI chat, and a CP/M emulator. You can call in from a modern
+                    terminal, or from a vintage machine with a WiFi modem. The display
+                    adapts to each caller: PETSCII at 40 columns for a Commodore 64, ANSI
+                    in colour, or plain ASCII.
+                </p>
+                <p>
+                    <strong>What you need:</strong> the computer that runs the gateway; a
+                    serial port on it for each vintage machine (USB serial adapters are
+                    fine, and up to two are supported); a null-modem cable; and the
+                    terminal program your vintage computer already runs. Nothing is
+                    installed on the vintage machine. With no serial port at all, you can
+                    still use everything except the modem by telnetting in.
                 </p>
                 <p class="dim-text">
-                    Designed to work with hardware as old as the Commodore 64 and CP/M
-                    machines while remaining fully functional on modern ANSI terminals,
-                    Ethernet Gateway adapts its display automatically to the capabilities of
-                    each connected client &mdash; PETSCII at 40 columns, ANSI in colour, or
-                    plain ASCII.
+                    The name comes from what it does: it puts a serial-only machine on
+                    your Ethernet network, with no network hardware in the old computer.
+                    The CP/M emulator runs on the gateway, not on your vintage machine, so
+                    a caller on any terminal can run real CP/M software and boot real
+                    CP/M disk images on it.
+                </p>
+                <p class="dim-text">
+                    <strong>How it is made:</strong> Ethernet Gateway is a Rust project by
+                    Ricky Bryce. Major portions of it were developed with AI coding tools,
+                    chiefly Claude Code (Anthropic) and ChatGPT (OpenAI). It is tested on real
+                    hardware, including an AltairDuino, an SC126, a Commodore 64 and
+                    Raspberry Pis. Every change must pass an automated suite of more than
+                    3,300 tests, built on Linux, macOS and Windows. The
+                    <a href="https://github.com/rickybryce/ethernetgateway">source</a> is
+                    open, and every release is signed so you can check what you
+                    downloaded. Telnet is not encrypted, so keep the gateway on a network
+                    you trust, or use SSH.
                 </p>
 
                 <div class="compat-grid">

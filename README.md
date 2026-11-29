@@ -290,7 +290,7 @@ software. The user is solely responsible for securing their own network,
 credentials, and data. Telnet is an inherently insecure protocol — do not use
 this software on untrusted networks.
 
-Portions of this project were developed with the assistance of AI tools,
+Major portions of this project were developed with the assistance of AI tools,
 principally Claude Code (Anthropic) with ChatGPT (OpenAI) alongside it.
 
 ## Contributing
