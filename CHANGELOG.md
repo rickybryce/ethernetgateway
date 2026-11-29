@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-11-29
+
 ### Added
 
 - **EGT80 refuses an 8080 with a message** instead of hanging the machine:
@@ -27,6 +29,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   old loop-count guards held "Hanging up..." for over a minute on a 2 MHz
   AltairDuino.
 - The terminal-mode menu's `E)xit` is now `M)ain menu` (`E` still works).
+- The website's About section now says plainly what the gateway is for and
+  what you need, with a diagram, and the README, manual and website say
+  that major portions of the project were developed with AI tools.
+- The add-ons repository's examples are now ping, traceroute, a port
+  scanner and a network sweep (the hello example is gone).
 
 ### Fixed
 
@@ -8914,7 +8921,8 @@ Otherwise the gateway will create fresh files and SSH clients will see a
 - Windows build fix for `GetDiskFreeSpaceExW`.
 - S-register persistence via `AT&W`.
 
-[Unreleased]: https://github.com/rickybryce/ethernetgateway/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/rickybryce/ethernetgateway/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.1
 [1.1.0]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.0
 [1.0.8]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.0.8
 [1.0.7]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.0.7
