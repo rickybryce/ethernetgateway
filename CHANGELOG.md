@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Add-Ons: an add-on whose name ends in a full stop (M.A.D.) no longer
+  shows "Starting M.A.D.." or "Left M.A.D..".
 - EGT80/EGT8080: terminal mode on a port where nothing answers (the default
   SIO/2 on an AltairDuino) locked up on the first key - half a minute per
   key at 2 MHz, with ^Y unread. Terminal mode now checks the transmitter on

@@ -187,6 +187,12 @@ enum Ended {
     Disconnected,
 }
 
+/// `text` as a sentence: a full stop added, unless it already ends in one
+/// (an add-on called "M.A.D." starts as "Starting M.A.D.", not "M.A.D..").
+fn sentence(text: &str) -> String {
+    if text.ends_with(['.', '!', '?']) { text.to_string() } else { format!("{text}.") }
+}
+
 /// Newlines for a terminal: a lone `\n` (what a program on a pipe writes)
 /// becomes `\r\n`, so each line starts at the left margin.  `last_cr`
 /// carries a `\r` that ended the previous read.
@@ -907,7 +913,7 @@ impl TelnetSession {
         let esc_label = if self.terminal_type == TerminalType::Petscii { "<-" } else { "ESC" };
         // A fresh screen: the add-on starts at the top, not under the menu.
         self.clear_screen().await?;
-        self.send_line(&format!("  {}", self.green(&format!("Starting {name}.")))).await?;
+        self.send_line(&format!("  {}", self.green(&sentence(&format!("Starting {name}"))))).await?;
         // The manifest's one line about it, the only place a caller sees it:
         // two rows at most, wrapped to the screen.
         if !m.description.trim().is_empty() {
@@ -1167,13 +1173,13 @@ impl TelnetSession {
         }
 
         let said = match ended {
-            Ended::Left => format!("Left {name}."),
+            Ended::Left => sentence(&format!("Left {name}")),
             Ended::Idle(secs) if secs >= 60 => format!("{name} ended: idle {} min.", secs / 60),
             Ended::Idle(secs) => format!("{name} ended: idle {secs} s."),
             Ended::TimeUp(min) => format!("{name} ended: its {min} min ran out."),
             _ => match status.and_then(|s| s.code()) {
                 Some(code) if code != 0 => format!("{name} ended with error {code}."),
-                _ => format!("{name} ended."),
+                _ => sentence(&format!("{name} ended")),
             },
         };
         self.send_line("").await?;
@@ -1197,7 +1203,15 @@ async fn save_addon_setting(key: &'static str, value: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::crlf;
+    use super::{crlf, sentence};
+
+    #[test]
+    fn test_a_name_that_ends_a_sentence_gets_one_full_stop() {
+        assert_eq!(sentence("Starting M.A.D."), "Starting M.A.D.");
+        assert_eq!(sentence("Starting Ping"), "Starting Ping.");
+        assert_eq!(sentence("Left Yes!"), "Left Yes!");
+        assert_eq!(sentence("Left Why?"), "Left Why?");
+    }
 
     #[test]
     fn test_a_programs_newlines_reach_the_terminal_as_crlf() {
