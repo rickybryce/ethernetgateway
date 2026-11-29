@@ -37,6 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Security: `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620, a wrong
+  result in its AVX-512 backend). The gateway's builds never enable that
+  backend, so no release was affected; updated so the advisory scan is clean.
 - Add-Ons: an add-on whose name ends in a full stop (M.A.D.) no longer
   shows "Starting M.A.D.." or "Left M.A.D..".
 - EGT80/EGT8080: terminal mode on a port where nothing answers (the default
