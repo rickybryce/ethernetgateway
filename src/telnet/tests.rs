@@ -11387,42 +11387,33 @@ fn test_render_bytes_keeps_text_readable_and_names_controls() {
     assert_eq!(render_bytes(&[0xFF], 48), "<high>");
 }
 
-/// The hangup guard's two waits must not be swapped back.
+/// The exit hang-up waits for the modem, never for a poll count.
 ///
-/// `HUPLEAD` is the silence BEFORE `+++` and is paid in full every time —
-/// nothing arrives during it, because silence is what it waits for.
-/// `HUPTAIL` is the silence AFTER, and is free in the normal case because
-/// `XGETB` returns the moment the far end's `OK` lands.
-///
-/// They were 4 and 1 — generous where it costs, stingy where it does not —
-/// which made an SC126 hangup take fourteen seconds AND left the trailing
-/// wait with no margin over the far end's one-second Hayes guard.  Both
-/// halves of that are pinned here: the paid wait stays small, the free wait
-/// stays at least as large, and neither drops below the two passes a fast
-/// machine needs to clear one second.
+/// Its guards used to be counts of 65536-poll passes sized for an 18 MHz
+/// SC126: on a 2 MHz AltairDuino that made "Hanging up..." last over a minute,
+/// and on a port that never came ready, minutes more, because `PSEND` spends
+/// four passes per byte before giving up.  It now sends `+++`, waits for the
+/// modem's `OK` line, sends `ATH` and waits for `OK` or `NO CARRIER` -- with
+/// ^C as the only other way out.  A timed primitive creeping back into those
+/// routines brings the clock back, so this pins that none is called from the
+/// hang-up code: from `XHUP:` to the `XSETL` block that follows it.
+/// (`test_egt_hangup_waits_for_the_modem_not_the_clock` drives it live.)
 #[test]
-fn test_egt80_hangup_guard_keeps_its_cheap_wait_generous() {
+fn test_egt80_hangup_waits_for_the_modem_not_a_poll_count() {
     let src = include_str!("../../EGT8080/EGT80.Z80");
-    let value = |name: &str| -> u32 {
-        src.lines()
-            .find_map(|l| {
-                let l = l.trim_start();
-                let rest = l.strip_prefix(name)?;
-                let rest = rest.trim_start().strip_prefix("EQU")?;
-                // Strip the trailing comment before parsing.
-                rest.trim().split(';').next()?.trim().parse().ok()
-            })
-            .unwrap_or_else(|| panic!("{name} EQU not found in EGT80.Z80"))
-    };
-    let lead = value("HUPLEAD");
-    let tail = value("HUPTAIL");
-    assert!(lead >= 2, "HUPLEAD={lead}: must clear the far end's 1s guard on a fast machine");
-    assert!(tail >= 2, "HUPTAIL={tail}: must clear the far end's 1s guard on a fast machine");
+    let start = src.find("\nXHUP:").expect("XHUP not found in EGT80.Z80");
+    let end = start + src[start..].find("; XSETL - settle").expect("XSETL not found after XHUP");
+    let body = &src[start..end];
+    let code: Vec<&str> = body.lines().map(|l| l.split(';').next().unwrap_or("")).collect();
+    for timed in ["PSEND", "XGETB", "XTMO"] {
+        let hit = code.iter().find(|l| l.contains(timed));
+        assert!(hit.is_none(), "the hang-up uses {timed}, a poll-count wait: {hit:?}");
+    }
     assert!(
-        tail >= lead,
-        "HUPTAIL={tail} < HUPLEAD={lead}: the FREE wait is now smaller than the PAID one, \
-         which is the arrangement that cost fourteen seconds and broke the escape's margin",
+        code.iter().any(|l| l.contains("CALL    XCHKAB")),
+        "the hang-up has no ^C check: it would wait for a silent modem for ever"
     );
+    assert!(body.contains("MHOK"), "the hang-up no longer waits for the modem's OK");
 }
 
 // ─── Gateway input: the C64 affordances and their blast radius ──

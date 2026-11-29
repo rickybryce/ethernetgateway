@@ -3342,6 +3342,7 @@ pub(crate) mod tests {
             console.extend(m.take_output());
 
             // Whatever the guest wrote at its UART is the receiver talking.
+            let mut resend_eot = false;
             for b in m.modem().drain_tx() {
                 match b {
                     NAK | CRC if crc_mode.is_none() => crc_mode = Some(b == CRC),
@@ -3350,12 +3351,18 @@ pub(crate) mod tests {
                         sent += 1;
                     }
                     ACK if eot_sent => done = true,
+                    // A receiver may NAK the first EOT to be sure of it
+                    // (EGT80 does, as Forsberg's receivers do): send it again.
+                    NAK if eot_sent => resend_eot = true,
                     NAK if in_flight => in_flight = false, // resend the same block
                     _ => {}
                 }
             }
             if done {
                 break;
+            }
+            if resend_eot {
+                m.modem().queue_rx(&[EOT]);
             }
             let Some(use_crc) = crc_mode else {
                 continue; // the receiver has not asked yet
@@ -3709,7 +3716,7 @@ pub(crate) mod tests {
             // One key at a time: a four-key burst that half-lands looks
             // exactly like a menu that did not take.
             let mut picked = String::new();
-            for k in b"SP32" {
+            for k in b"SP32 " {
                 picked.push_str(&type_at(&mut m, &mut cpu, &[*k], 400_000_000));
             }
             if !picked.contains("6850 ACIA at 12") {
@@ -3728,6 +3735,290 @@ pub(crate) mod tests {
             assert!(seen.contains("PING-FROM-GATEWAY"), "nothing reached EGT8080 on the {which}: {seen:?}");
             assert!(sent.contains("xyz"), "nothing left EGT8080 on the {which}: {sent:?}");
             println!("  {which}: sign-on, port menu, DAA, and bytes both ways.");
+        }
+    }
+
+    /// **EGT80 turns an 8080 away with a message, and CP/M survives it.**
+    ///
+    /// Before this check, EGT80 on an 8080 hung the machine with nothing on
+    /// the screen: its fourth instruction is a `JR`, which an 8080 runs as a
+    /// NOP and then executes the offset byte. That was found on an
+    /// AltairDuino left in 8080 mode. `BEGIN` now tells the CPUs apart with
+    /// 8080 code (`INC 7FH`: overflow on a Z80, odd parity on an 8080),
+    /// prints through BDOS 9 and warm-boots.
+    ///
+    /// Both cores, because the check has two ways to be wrong: refusing an
+    /// 8080 silently or not at all, and refusing a Z80, which is every
+    /// default gateway. On the 8080 the CCP must answer a command afterwards,
+    /// which is what "nothing was touched" means.
+    ///
+    /// Ignored: set `CPM_BOOT_IMAGE` to an Altair CP/M image carrying PCGET.COM.
+    #[test]
+    #[ignore]
+    fn test_egt80_refuses_an_8080_and_returns_to_cpm() {
+        const EGT80_COM: &[u8] = include_bytes!("../../EGT8080/EGT80.COM");
+        let Ok(path) = std::env::var("CPM_BOOT_IMAGE") else {
+            eprintln!("set CPM_BOOT_IMAGE to an Altair CP/M image carrying PCGET.COM");
+            return;
+        };
+        let disk = image_with_terminal(&path, "EGT80.COM", EGT80_COM);
+
+        for which in [crate::cpm::cpu::CPU_8080, crate::cpm::cpu::CPU_Z80] {
+            let mut m = BootMachine::new();
+            m.insert(0, disk.clone(), true).unwrap();
+            let mut cpu = BootMachine::new_cpu_for(which);
+            m.boot(&mut cpu, 0).expect("boots");
+            run_until_quiet(&mut m, &mut cpu, 60_000_000);
+
+            let start = type_at(&mut m, &mut cpu, b"EGT80\r", 400_000_000);
+            if which == crate::cpm::cpu::CPU_8080 {
+                assert!(
+                    start.contains("8080 processor") && start.contains("Run EGT8080 instead"),
+                    "EGT80 did not explain itself on the 8080: {start:?}"
+                );
+                assert!(
+                    !start.contains("Ethernet Gateway Terminal"),
+                    "EGT80 went past the check on the 8080: {start:?}"
+                );
+                // The CCP is back: it answers a command naming the file.
+                let dir = type_at(&mut m, &mut cpu, b"DIR EGT80.COM\r", 200_000_000);
+                assert!(
+                    dir.contains("EGT80") && dir.contains("COM"),
+                    "CP/M did not come back after the refusal: {dir:?}"
+                );
+                println!("  8080: refused with the message, CCP answered.");
+            } else {
+                assert!(
+                    start.contains("Ethernet Gateway Terminal"),
+                    "EGT80 did not start on the Z80: {start:?}"
+                );
+                assert!(
+                    !start.contains("8080 processor"),
+                    "EGT80 refused a Z80: {start:?}"
+                );
+                println!("  z80: started normally.");
+            }
+        }
+    }
+
+    /// **Settings U decides what the high bit means in ASCII mode.**
+    ///
+    /// ASCII (the default) takes it for parity: a 7-bit line read as 8 bits,
+    /// so 8DH is a CR and `C1` sent with even parity (C3 B1) is `C1` again.
+    /// UTF-8 takes it for data: each whole character prints as one `?`, so
+    /// a stray continuation byte can never act as a CR or a bell, and the
+    /// same C3 B1 is one character, one `?`.  The two readings of the same
+    /// bytes are the point of the test.
+    ///
+    /// Ignored: set `CPM_BOOT_IMAGE` to an Altair CP/M image carrying PCGET.COM.
+    #[test]
+    #[ignore]
+    fn test_egt_text_setting_reads_the_high_bit_as_parity_or_utf8() {
+        const BUILDS: &[(&str, &[u8], &[u8])] = &[
+            ("EGT8080.COM", b"EGT8080\r", include_bytes!("../../EGT8080/EGT8080.COM")),
+            ("EGT80.COM", b"EGT80\r", include_bytes!("../../EGT8080/EGT80.COM")),
+        ];
+        let Ok(path) = std::env::var("CPM_BOOT_IMAGE") else {
+            eprintln!("set CPM_BOOT_IMAGE to an Altair CP/M image carrying PCGET.COM");
+            return;
+        };
+        // "caf" e-acute, then C3 B1, then 8DH, then "x".
+        const LINE: &[u8] = b"caf\xC3\xA9 [\xC3\xB1] \x8Dx|\r\n";
+        for (name, run, com) in BUILDS {
+            let disk = image_with_terminal(&path, name, com);
+            let mut m = BootMachine::new();
+            m.insert(0, disk, true).unwrap();
+            assert!(matches!(
+                m.attach_modem(crate::cpm::resolve_access("altair_2sio2")),
+                ModemAttach::Ports(0x12, 0x13)
+            ));
+            m.modem().set_carrier(true);
+            let mut cpu = BootMachine::new_cpu();
+            m.boot(&mut cpu, 0).expect("boots");
+            run_until_quiet(&mut m, &mut cpu, 60_000_000);
+            let start = type_at(&mut m, &mut cpu, run, 400_000_000);
+            assert!(start.contains("Ethernet Gateway Terminal"), "{name} did not start: {start:?}");
+            let mut screen = String::new();
+            for k in b"SP32 " {
+                screen = type_at(&mut m, &mut cpu, &[*k], 400_000_000);
+            }
+            assert!(screen.contains("Text:     ASCII"), "{name}: default is not ASCII: {screen:?}");
+            let show = |m: &mut BootMachine, cpu: &mut Cpu| -> Vec<u8> {
+                type_at(m, cpu, b"Q", 100_000_000);
+                type_at(m, cpu, b"T", 100_000_000);
+                m.modem().queue_rx(LINE);
+                let raw = run_until_quiet(m, cpu, 200_000_000);
+                type_at(m, cpu, &[0x19], 100_000_000);
+                type_at(m, cpu, b"M", 100_000_000);
+                type_at(m, cpu, b"S", 100_000_000);
+                raw
+            };
+            let ascii = show(&mut m, &mut cpu);
+            let want_ascii: &[u8] = b"cafC) [C1] \rx|";
+            assert!(
+                ascii.windows(want_ascii.len()).any(|w| w == want_ascii),
+                "{name} ASCII: {:?}",
+                String::from_utf8_lossy(&ascii)
+            );
+            let screen = type_at(&mut m, &mut cpu, b"U", 200_000_000);
+            assert!(screen.contains("Text:     UTF-8"), "{name}: U did not switch: {screen:?}");
+            let utf8 = show(&mut m, &mut cpu);
+            let want_utf8: &[u8] = b"caf? [?] ?x|";
+            assert!(
+                utf8.windows(want_utf8.len()).any(|w| w == want_utf8),
+                "{name} UTF-8: {:?}",
+                String::from_utf8_lossy(&utf8)
+            );
+            println!("  {name}: ASCII strips parity (8DH is CR); UTF-8 shows a ? per character.");
+        }
+    }
+
+    /// **The exit hang-up follows the modem's replies, and nothing else.**
+    ///
+    /// `+++`, then `ATH` only after the modem's `OK` line, then out after its
+    /// answer to `ATH`. The checks that matter are the waits: with no reply
+    /// queued, the guest runs for hundreds of millions of cycles and sends
+    /// nothing more, which is what "no clock" means; text that merely
+    /// contains `OK` (`BOOK`, or an `OK` with no LF before it) does not count;
+    /// and ^C gives up at once, with leaving made a choice because the call
+    /// may still be up.
+    ///
+    /// Both builds: the hang-up is hand-written in EGT80.Z80 and derived into
+    /// EGT8080.
+    ///
+    /// Ignored: set `CPM_BOOT_IMAGE` to an Altair CP/M image carrying PCGET.COM.
+    #[test]
+    #[ignore]
+    fn test_egt_hangup_waits_for_the_modem_not_the_clock() {
+        const BUILDS: &[(&str, &[u8], &[u8])] = &[
+            ("EGT8080.COM", b"EGT8080\r", include_bytes!("../../EGT8080/EGT8080.COM")),
+            ("EGT80.COM", b"EGT80\r", include_bytes!("../../EGT8080/EGT80.COM")),
+        ];
+        let Ok(path) = std::env::var("CPM_BOOT_IMAGE") else {
+            eprintln!("set CPM_BOOT_IMAGE to an Altair CP/M image carrying PCGET.COM");
+            return;
+        };
+        for (name, run, com) in BUILDS {
+            let disk = image_with_terminal(&path, name, com);
+            let mut m = BootMachine::new();
+            m.insert(0, disk, true).unwrap();
+            assert!(matches!(
+                m.attach_modem(crate::cpm::resolve_access("altair_2sio2")),
+                ModemAttach::Ports(0x12, 0x13)
+            ));
+            m.modem().set_carrier(true);
+            let mut cpu = BootMachine::new_cpu();
+            m.boot(&mut cpu, 0).expect("boots");
+            run_until_quiet(&mut m, &mut cpu, 60_000_000);
+            let start = type_at(&mut m, &mut cpu, run, 400_000_000);
+            assert!(start.contains("Ethernet Gateway Terminal"), "{name} did not start: {start:?}");
+            for k in b"SP32 Q" {
+                type_at(&mut m, &mut cpu, &[*k], 400_000_000);
+            }
+            let _ = m.modem().drain_tx();
+
+            // --- No call seen yet: X asks first; Y, then given up with ^C ---
+            let screen = type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            assert!(screen.contains("hang up anyway?"), "{name}: did not ask: {screen:?}");
+            assert!(m.modem().drain_tx().is_empty(), "{name}: sent before the answer");
+            let screen = type_at(&mut m, &mut cpu, b"Y", 400_000_000);
+            assert!(screen.contains("Hanging up"), "{name}: {screen:?}");
+            let sent = m.modem().drain_tx();
+            assert_eq!(sent, b"+++", "{name}: the escape");
+            // Nothing answers: a long run must send nothing more.
+            run_until_quiet(&mut m, &mut cpu, 400_000_000);
+            assert!(m.modem().drain_tx().is_empty(), "{name}: sent something without the OK");
+            let screen = type_at(&mut m, &mut cpu, &[0x03], 200_000_000);
+            assert!(screen.contains("Not hung up"), "{name}: ^C did not give up: {screen:?}");
+            let screen = type_at(&mut m, &mut cpu, b"M", 400_000_000);
+            assert!(screen.contains("Choice:"), "{name}: a non-X key did not return to the menu: {screen:?}");
+
+            // --- The whole exchange ---
+            type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            type_at(&mut m, &mut cpu, b"Y", 400_000_000);
+            assert_eq!(m.modem().drain_tx(), b"+++", "{name}: the escape, second time");
+            // Lookalikes first: none of these is the modem's OK line.
+            m.modem().queue_rx(b"OK\r\n\r\nBOOK\r\n\r\nOKAY\r\n");
+            run_until_quiet(&mut m, &mut cpu, 400_000_000);
+            assert!(m.modem().drain_tx().is_empty(), "{name}: ATH sent on text that is not OK");
+            m.modem().queue_rx(b"\r\nOK\r\n");
+            run_until_quiet(&mut m, &mut cpu, 400_000_000);
+            assert_eq!(m.modem().drain_tx(), b"ATH\r", "{name}: ATH after the OK");
+            m.modem().queue_rx(b"\r\nNO CARRIER\r\n");
+            let screen = printable(&run_until_quiet(&mut m, &mut cpu, 400_000_000));
+            assert!(screen.contains("hung up."), "{name}: {screen:?}");
+            assert!(screen.contains("done."), "{name} did not leave: {screen:?}");
+            let dir = type_at(&mut m, &mut cpu, b"DIR\r", 200_000_000);
+            assert!(dir.contains("COM"), "{name}: CP/M did not come back: {dir:?}");
+
+            // Restart, pick the port, and come back to the main menu.
+            let restart = |m: &mut BootMachine, cpu: &mut Cpu| {
+                let again = type_at(m, cpu, run, 400_000_000);
+                assert!(again.contains("Ethernet Gateway Terminal"), "{name} did not restart: {again:?}");
+                for k in b"SP32 Q" {
+                    type_at(m, cpu, &[*k], 400_000_000);
+                }
+                let _ = m.modem().drain_tx();
+            };
+
+            // --- No call seen, and N: nothing is sent, and it leaves ---
+            restart(&mut m, &mut cpu);
+            type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            let screen = type_at(&mut m, &mut cpu, b"N", 400_000_000);
+            assert!(m.modem().drain_tx().is_empty(), "{name}: N still escaped");
+            assert!(screen.contains("done."), "{name} did not leave on N: {screen:?}");
+
+            // --- ATH typed by hand and the modem's OK: no call, no question ---
+            restart(&mut m, &mut cpu);
+            type_at(&mut m, &mut cpu, b"T", 200_000_000);
+            // One key at a time: the emulated console keeps up with a typist,
+            // not with a four-key burst, and a dropped key here looks exactly
+            // like tracking that does not work.
+            for k in b"ATH\r" {
+                type_at(&mut m, &mut cpu, &[*k], 100_000_000);
+            }
+            // The modem echoes the command on a line of its own (after the
+            // last result's LF), and only then says OK: the echo must not
+            // count as the answer and drop the pending AT.
+            m.modem().queue_rx(b"\r\nATH\r\r\nOK\r\n");
+            run_until_quiet(&mut m, &mut cpu, 200_000_000);
+            type_at(&mut m, &mut cpu, &[0x19], 100_000_000);
+            type_at(&mut m, &mut cpu, b"M", 200_000_000);
+            let _ = m.modem().drain_tx();
+            let screen = type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            assert!(!screen.contains("anyway"), "{name}: asked after the modem's OK: {screen:?}");
+            assert!(m.modem().drain_tx().is_empty(), "{name}: escaped after ATH and OK");
+            assert!(screen.contains("done."), "{name} did not leave: {screen:?}");
+
+            // --- The far end hung up first: X leaves without asking ---
+            // The modem said NO CARRIER in terminal mode, so it is in command
+            // mode, where `+++` is typing and no OK would ever come.
+            restart(&mut m, &mut cpu);
+            type_at(&mut m, &mut cpu, b"T", 200_000_000);
+            m.modem().queue_rx(b"\r\nCONNECT 9600\r\nwelcome\r\n\r\nNO CARRIER\r\n");
+            run_until_quiet(&mut m, &mut cpu, 200_000_000);
+            type_at(&mut m, &mut cpu, &[0x19], 100_000_000);
+            type_at(&mut m, &mut cpu, b"M", 200_000_000);
+            let _ = m.modem().drain_tx();
+            let screen = type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            assert!(m.modem().drain_tx().is_empty(), "{name}: escaped a call that was already down");
+            assert!(!screen.contains("Hanging up"), "{name}: {screen:?}");
+            assert!(screen.contains("done."), "{name} did not leave: {screen:?}");
+
+            // --- A BBS's own lines that only BEGIN like results change nothing ---
+            restart(&mut m, &mut cpu);
+            type_at(&mut m, &mut cpu, b"T", 200_000_000);
+            m.modem().queue_rx(b"\r\nCONNECT 2400\r\n\r\nBUSY LINES: 2\r\n\r\nNO CARRIER DETECT\r\n");
+            run_until_quiet(&mut m, &mut cpu, 200_000_000);
+            type_at(&mut m, &mut cpu, &[0x19], 100_000_000);
+            type_at(&mut m, &mut cpu, b"M", 200_000_000);
+            let _ = m.modem().drain_tx();
+            let screen = type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            assert!(!screen.contains("anyway"), "{name}: CONNECT was not taken: {screen:?}");
+            assert_eq!(m.modem().drain_tx(), b"+++", "{name}: a lookalike line marked the call down");
+            type_at(&mut m, &mut cpu, &[0x03], 200_000_000);
+            type_at(&mut m, &mut cpu, b"X", 400_000_000);
+            println!("  {name}: +++, OK, ATH, NO CARRIER; lookalikes ignored; ^C gives up; asks when unknown; ATH+OK and NO CARRIER skip it; BBS text is not a result.");
         }
     }
 
@@ -3771,14 +4062,14 @@ pub(crate) mod tests {
 
             // Settings -> 88-2SIO port 2, one key at a time.
             let mut screen = String::new();
-            for k in b"SP32" {
+            for k in b"SP32 " {
                 screen = type_at(&mut m, &mut cpu, &[*k], 400_000_000);
             }
             assert!(screen.contains("6850 ACIA at 12"), "port not selected: {screen:?}");
             assert!(screen.contains("Erase:    as typed"), "default is not as typed: {screen:?}");
 
             // From the Settings screen: leave, open the terminal, type BS and DEL,
-            // collect what the port received, and come back out with ^Y E.
+            // collect what the port received, and come back out with ^Y M.
             let erase_keys_sent = |m: &mut BootMachine, cpu: &mut Cpu| -> Vec<u8> {
                 type_at(m, cpu, b"Q", 100_000_000);
                 type_at(m, cpu, b"T", 100_000_000);
@@ -3787,7 +4078,7 @@ pub(crate) mod tests {
                 type_at(m, cpu, &[0x7F], 100_000_000);
                 let sent = m.modem().drain_tx();
                 type_at(m, cpu, &[0x19], 100_000_000);
-                type_at(m, cpu, b"E", 100_000_000);
+                type_at(m, cpu, b"M", 100_000_000);
                 type_at(m, cpu, b"S", 100_000_000);
                 sent
             };
@@ -3841,14 +4132,14 @@ pub(crate) mod tests {
         // port having been selected at all.
         let cases: &[(&str, &[u8], &str, bool)] = &[
             // The pairing a booted Altair wants: 2SIO port B at both ends.
-            ("altair_2sio2", b"SP32", "6850 ACIA at 12", true),
+            ("altair_2sio2", b"SP32 ", "6850 ACIA at 12", true),
             // The gateway's own default port, which EGT8080 offers by our name.
-            ("rc2014_1b", b"SP1", "Z80 SIO/2 at 82", true),
+            ("rc2014_1b", b"SP1 ", "Z80 SIO/2 at 82", true),
             // The original MITS board.
             // `4` then `1`: EGT8080 asks which address, as it does for the 2SIO.
-            ("altair_sio", b"SP41", "Altair 88-SIO at 00", true),
+            ("altair_sio", b"SP41 ", "Altair 88-SIO at 00", true),
             // The control: both ends working, aimed at different addresses.
-            ("altair_2sio2", b"SP1", "Z80 SIO/2 at 82", false),
+            ("altair_2sio2", b"SP1 ", "Z80 SIO/2 at 82", false),
         ];
 
         for (uart, keys, want_port, should_reach) in cases {
@@ -3958,7 +4249,7 @@ pub(crate) mod tests {
         // EGT8080, on 88-2SIO port B.
         let start = type_at(&mut m, &mut cpu, b"EGT8080\r", 400_000_000);
         assert!(start.contains("Ethernet Gateway Terminal"), "{start:?}");
-        let picked = type_at(&mut m, &mut cpu, b"SP32", 200_000_000);
+        let picked = type_at(&mut m, &mut cpu, b"SP32 ", 200_000_000);
         assert!(picked.contains("6850 ACIA at 12"), "{picked:?}");
         type_at(&mut m, &mut cpu, b"Q", 100_000_000);
 

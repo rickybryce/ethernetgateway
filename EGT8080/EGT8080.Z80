@@ -31,9 +31,12 @@
 ; "no ED byte anywhere in the image" is a stronger claim than this build
 ; makes, and counting the bytes is how you find that out.
 ;
-; What differs from EGT80.Z80, and nothing else does: JR became JP, two
-; BIT 7,A became OR A + JP M, the one LDIR became a copy loop, and the
-; Z180 probe answers "no" without asking.  That probe is MLT BC, an
+; What differs from EGT80.Z80, and nothing else does: JR became JP,
+; IN A,(C)/OUT (C),A became IN/OUT (n) with the port patched in, two
+; BIT 7,A became OR A + JP M, two LD (nn),DE became EX DE,HL + LD (nn),HL,
+; the one LDIR became a copy loop, EGT80 became EGT8080 in the text, the
+; 8080 refusal at the start is gone, and the Z180 probe answers "no"
+; without asking.  That probe is MLT BC, an
 ; ED-prefixed instruction, and on a true 8080 an ED byte is an
 ; undocumented CALL - it would not fail, it would jump into the weeds.
 ;
@@ -125,6 +128,7 @@ WBOOT   EQU     0000H           ; warm boot (exit to CCP)
 BIOSPT  EQU     0001H           ; word: address of the BIOS WBOOT entry
 BCONOU  EQU     2               ; console output (no reserved values)
 BCONIO  EQU     6               ; direct console I/O (CP/M 2.2 and 3)
+BPRSTR  EQU     9               ; print a '$'-terminated string
 BVERS   EQU     12              ; return CP/M version
 BOPEN   EQU     15              ; open file
 BCLOSE  EQU     16              ; close file
@@ -165,34 +169,6 @@ XRETRY  EQU     10              ; retries per block, and 'C' attempts
 XNOISE  EQU     255             ; junk bytes tolerated before a transfer
 XSHORT  EQU     1               ; inter-byte wait, in XGETB passes
 XLONG   EQU     6               ; wait for a block / handshake
-
-; The two halves of the Hayes escape guard in XHUP, in XGETB passes.
-;
-; THE REQUIREMENT IS A WALL-CLOCK SECOND, AND THESE ARE A POLL COUNT.  A
-; modem accepts '+++' only with a full second of silence before it AND a
-; full second after it, and a byte inside either window aborts the escape -
-; the far end then receives '+++ATH' as text and the call stays up.  A pass
-; is 65536 polls, so how many seconds it buys depends on the clock and on
-; which port driver is selected.  Both must therefore clear one second on
-; the FASTEST machine this runs on, not on a typical one.
-;
-; They differ because their costs differ, which is the point:
-;
-;   HUPLEAD is paid in FULL every time.  Nothing arrives during it - that
-;   is what it is waiting to be true - so every pass is real delay.  Keep
-;   it as small as the requirement allows.
-;
-;   HUPTAIL is FREE in the normal case.  XGETB returns the moment a byte
-;   is waiting, and the far end answers the escape with OK, so the wait
-;   ends on that byte rather than on the timeout.  Being generous here
-;   costs nothing and protects the escape on a fast machine.
-;
-; These were 4 and 1 - the expensive one generous, the free one stingy,
-; which is backwards.  Hanging up an SC126 took FOURTEEN SECONDS, nearly
-; all of it HUPLEAD, while HUPTAIL was one pass against a one-second guard
-; it had no margin over.
-HUPLEAD EQU     2               ; silence before '+++' (always paid)
-HUPTAIL EQU     4               ; silence after '+++' (ends on the OK)
 
 ;-----------------------------------------------------------------------
 ; Port kinds.  Only SIO is implemented in phase 1; the rest are listed
@@ -287,6 +263,11 @@ BSMOD:  DB      0               ; what the backspace key sends: 0 = as typed,
                                 ; the remote system expects are separate
                                 ; accidents.  As typed is the default: it is
                                 ; what every earlier build did.
+U8MOD:  DB      0               ; 8-bit text in ASCII mode: 0 = ASCII, the
+                                ; high bit stripped (a 7-bit line with parity
+                                ; read as 8 bits); 1 = UTF-8, each character
+                                ; shown as one '?'.  ANSI mode passes every
+                                ; byte whatever this says.
 
 CFGADR  EQU     0180H           ; where the block lives
 CFGREC  EQU     1               ; ...which is file record 1
@@ -614,6 +595,17 @@ PORTS1: LD      A,(PKIND)
         LD      HL,PNULL        ; nothing selected: safe stubs
         LD      DE,PNULL
         JP      PSSET4
+;
+; PSOFF - the saved port cannot exist on this machine.  Start with no port
+; rather than one that would crash it; the menu then says "none", and the
+; user picks again.  The block on disk keeps its setting until V saves.
+PSOFF:  LD      A,1
+        LD      (PSGONE),A      ; the main menu says why the port is "none"
+        XOR     A
+        LD      (PKIND),A       ; PKNONE
+        LD      HL,PNULL
+        LD      DE,PNULL
+        JP      PSSET4
 PSSIO:  LD      HL,SIOST
         LD      DE,SIOIN
         CALL    PSSET2
@@ -627,13 +619,20 @@ PSACI:  CALL    ACINIT          ; a 6850 needs programming before use
         LD      HL,ACIOST
         LD      DE,ACIOUT
         JP      PSSETO
-PSHB:   LD      HL,HBST
+PSHB:   LD      A,(0008H)       ; RST 8 must lead into HBIOS: a block saved
+        CP      0C3H            ; on a RomWBW machine can arrive on one
+        JP      NZ,PSOFF        ; without it, and RST 8 would run junk
+        LD      HL,HBST
         LD      DE,HBIN
         CALL    PSSET2
         LD      HL,HBOST
         LD      DE,HBOUT
         JP      PSSETO
-PSASC:  CALL    ASCPAT          ; patch the register addresses in place
+PSASC:  CALL    ISZ180          ; the ASCI is inside a Z180: a block saved
+        JP      C,PSOFF         ; on one can arrive on a plain Z80 (or, in
+                                ; EGT8080, an 8080), where IN0/OUT0 are not
+                                ; instructions at all
+        CALL    ASCPAT          ; patch the register addresses in place
         LD      HL,ASCST
         LD      DE,ASCIN
         CALL    PSSET2
@@ -695,6 +694,8 @@ PNULL:  XOR     A
 SIOST:  LD      A,(PBASE)
         LD      (IOP1+1),A     ; no IN A,(C) on an 8080: the port
 IOP1:   IN      A,(0)           ; is patched into the operand above
+        CP      0FFH            ; a floating bus: no chip here
+        JP      Z,PFLOAT
         AND     01H
         RET
 SIOIN:  LD      A,(PBASE)
@@ -705,6 +706,8 @@ IOP2:   IN      A,(0)           ; is patched into the operand above
 SIOOST: LD      A,(PBASE)
         LD      (IOP3+1),A     ; no IN A,(C) on an 8080: the port
 IOP3:   IN      A,(0)           ; is patched into the operand above
+        CP      0FFH            ; a floating bus: no chip here
+        JP      Z,PFLOAT
         AND     04H
         RET
 SIOOUT: LD      E,A             ; hold the byte; A is needed for the port
@@ -724,6 +727,8 @@ IOP4:   OUT     (0),A
 ACIST:  LD      A,(PBASE)
         LD      (IOP5+1),A     ; no IN A,(C) on an 8080: the port
 IOP5:   IN      A,(0)           ; is patched into the operand above
+        CP      0FFH            ; a floating bus: no chip here
+        JP      Z,PFLOAT
         AND     01H
         RET
 ACIIN:  LD      A,(PBASE)
@@ -734,8 +739,25 @@ IOP6:   IN      A,(0)           ; is patched into the operand above
 ACIOST: LD      A,(PBASE)
         LD      (IOP7+1),A     ; no IN A,(C) on an 8080: the port
 IOP7:   IN      A,(0)           ; is patched into the operand above
+        CP      0FFH            ; a floating bus: no chip here
+        JP      Z,PFLOAT
         AND     02H
         RET
+;-----------------------------------------------------------------------
+; PFLOAT - a status read of FFH: nothing is answering at that address.
+;
+; An empty slot on most buses reads FFH, and to these two chips FFH looked
+; like "a byte waiting AND the transmitter free" - for ever.  The dead-port
+; check never fired, a transfer read FFH as data, and a purge never saw
+; silence.  Neither chip can really read FFH: the 6850 holds TDRE at 0
+; while /CTS is high, and an SIO in async mode never sets every RR0 bit at
+; once.  So FFH is "not ready" both ways, and PSEND's bound then names the
+; problem.  (The 88-SIO's bits are active-low; a floating FFH is already
+; "not ready" there.)
+;-----------------------------------------------------------------------
+PFLOAT: XOR     A
+        RET
+
 ACIOUT: LD      E,A             ; hold the byte; A is needed for the port
         LD      A,(PBASE)
         INC     A
@@ -787,16 +809,28 @@ IOP12:  OUT     (0),A
 ;-----------------------------------------------------------------------
 ; ACINIT - a 6850 will not talk until it is programmed, and unlike the
 ; SIO it forgets nothing gracefully: a master reset (03H) followed by
-; 8 data bits, no parity, 1 stop bit at the /16 clock divisor (15H).
+; 8 data bits, no parity, 1 stop bit at the clock divisor Settings names
+; (LADIV: /16 unless changed, which makes 15H).
+;
+; This happens even with "never program the port", because a 6850 cannot
+; be read back and one never reset does nothing at all.  The divisor is
+; what decides the baud rate from the board's clock, so it must not be
+; fixed here: a board run at /64 (an RC2014 68B50 at 115200, from 7.3728
+; MHz) went silent when this always wrote /16.  Set the divisor under
+; line settings and it is used here, programming on or off.
+;
 ; Done when the port is selected rather than at startup, so choosing a
 ; different family never writes to a chip the user did not pick.
 ;-----------------------------------------------------------------------
-ACINIT: LD      A,(PBASE)
+ACINIT: LD      A,(LADIV)       ; bits 1-0: the divisor
+        OR      14H             ; bits 4-2: 8N1; receive interrupt off
+        LD      E,A
+        LD      A,(PBASE)
         LD      (IOP13+1),A     ; one port, two writes: both operands are
         LD      (IOP14+1),A     ; patched before either instruction runs
         LD      A,03H           ; master reset
 IOP13:  OUT     (0),A
-        LD      A,15H           ; 8N1, /16 clock, receive interrupt off
+        LD      A,E             ; then the control word
 IOP14:  OUT     (0),A
         RET
 
@@ -1093,6 +1127,12 @@ ISZ180: SCF                     ; an 8080 is never a Z180, and this must
 ; byte arrives - the status call waits rather than returning.  Both are
 ; consequences of the missing status call, not choices; use a hardware
 ; family instead when one fits the machine.
+;
+; CP/M 3 HAS the status call - BDOS 7, auxiliary input status, 0FFH when a
+; byte is waiting - so there BDOS 3 is only made once it cannot block, and
+; ^Z is ordinary data.  (On CP/M 2.2 BDOS 7 is Get IOBYTE, hence the
+; version test.)  REASONED, NOT RUN: the gateway's emulator is CP/M 2.2,
+; so no test here reaches the CP/M 3 branch.
 ;-----------------------------------------------------------------------
 AUXST:  LD      A,(AUXFLG)      ; already holding one?
         OR      A
@@ -1100,26 +1140,52 @@ AUXST:  LD      A,(AUXFLG)      ; already holding one?
         PUSH    BC
         PUSH    DE
         PUSH    HL
-        LD      C,03H           ; BDOS 3: AUX input
+        LD      A,(CPMVER)
+        CP      30H
+        JP      C,AUXS22        ; CP/M 2.2: no status call
+        LD      C,07H           ; BDOS 7: AUX input status (CP/M 3)
         CALL    BDOS
+        OR      A
+        JP      Z,AUXSNO        ; nothing waiting
+        LD      C,03H           ; BDOS 3 cannot block now, and ^Z is data
+        CALL    BDOS
+        JP      AUXSHD
+AUXS22: LD      C,03H           ; BDOS 3: AUX input
+        CALL    BDOS
+        CP      1AH             ; ^Z = nothing waiting
+        JP      Z,AUXSNO
+AUXSHD: LD      (AUXHLD),A
         POP     HL
         POP     DE
         POP     BC
-        CP      1AH             ; ^Z = nothing waiting
-        JP      Z,AUXST0
-        LD      (AUXHLD),A
         LD      A,1
         LD      (AUXFLG),A
         RET                     ; A is non-zero: ready
-AUXST0: XOR     A
+AUXSNO: POP     HL
+        POP     DE
+        POP     BC
+        XOR     A
         RET
 AUXIN:  CALL    AUXST           ; make sure a byte is held
         XOR     A
         LD      (AUXFLG),A
         LD      A,(AUXHLD)
         RET
-AUXOST: LD      A,1             ; the BDOS blocks for us: always ready
+AUXOST: LD      A,(CPMVER)      ; CP/M 3 can say whether AUX will take a
+        CP      30H             ; byte: BDOS 8, 0FFH when ready.  Without it
+        JP      C,AUXOS2        ; BDOS 4 blocks inside the BIOS, and a stuck
+        PUSH    BC              ; device (RTS/CTS with nothing attached)
+        PUSH    DE              ; hung the machine with ^C dead - PSEND's
+        PUSH    HL              ; bound and the hang-up's ^C never ran.
+        LD      C,08H           ; REASONED, NOT RUN: the emulator is 2.2.
+        CALL    BDOS
+        POP     HL
+        POP     DE
+        POP     BC
+        OR      A
         RET
+AUXOS2: LD      A,1             ; CP/M 2.2: no status call, so BDOS 4 blocks
+        RET                     ; for us and this says "ready"
 AUXOUT: PUSH    BC
         PUSH    DE
         PUSH    HL
@@ -1278,7 +1344,15 @@ DORECV: CALL    XRECV
         JP      MAINLP
 DOEXIT: CALL    CRLF
         CALL    XHUP            ; don't leave a call up behind us
-        LD      HL,MBYE
+        JP      NC,DOEXT1
+        LD      HL,MHUPAB       ; given up: the call may still be up, so
+        CALL    PSTR            ; leaving is a choice, not a default
+        CALL    CIN
+        CALL    UPCASE
+        CP      'X'
+        JP      NZ,MAINLP
+        CALL    CRLF
+DOEXT1: LD      HL,MBYE
         CALL    PSTR
         LD      HL,MVERSE       ; the parting word, before CP/M takes the screen
         CALL    PSTR
@@ -1310,11 +1384,20 @@ TERM1:  CALL    SCTTL           ; the banner heads every session, so it is
         XOR     A
         LD      (FSTATE),A      ; no half-finished escape sequence
         LD      (ESTATE),A      ; on either stream
+        LD      (FU8N),A        ; nor UTF-8 character
+        LD      (EU8N),A
         LD      (PDEAD),A       ; and no diagnosis pending
-TLOOP:  CALL    PST             ; anything from the port?
+TLOOP:  LD      A,16            ; up to 16 port bytes per keyboard check:
+        LD      (TLCNT),A       ; a console status call between every byte
+TL0:    CALL    PST             ; let a fast line overrun a small UART FIFO
         JP      Z,TL1
         CALL    PIN
+        CALL    CTRACK          ; watch for CONNECT / NO CARRIER
         CALL    FILT            ; filter, then to the console
+        LD      A,(TLCNT)
+        DEC     A
+        LD      (TLCNT),A
+        JP      NZ,TL0          ; the keyboard still gets its turn
 TL1:    CALL    CST             ; anything from the keyboard?
         JP      Z,TLOOP
         CALL    CIN
@@ -1344,6 +1427,7 @@ TDEAD:  CALL    CRLF
 ; TSEND - send a typed character, honouring local echo and CR handling.
 ;-----------------------------------------------------------------------
 TSEND:  LD      (TYPECH),A
+        CALL    CTTYPE          ; an AT command line, for the call state
         LD      A,(ECHOFL)
         OR      A
         JP      Z,TSEND1
@@ -1363,7 +1447,10 @@ TSEND1: LD      A,(TYPECH)
         JP      Z,TSEND2        ; overwriting the same line
         LD      A,LF
         CALL    FILTE
-TSEND2: LD      A,LF
+TSEND2: LD      A,(PDEAD)       ; the CR did not go: a dead port would only
+        OR      A               ; make the LF wait out a second full bound
+        RET     NZ              ; before TLOOP could say so
+        LD      A,LF
         JP      PSEND
 
 ;-----------------------------------------------------------------------
@@ -1399,7 +1486,7 @@ BSMAP1: LD      B,A
 ; screen drew, but the keyboard was still feeding the session, so nothing
 ; could be selected.  Transfers belong here - the point of this menu is to
 ; fetch a file without dropping the call - while settings are a sit-down job
-; that `E` reaches properly, and leaving terminal mode does not hang up.
+; that `M` reaches properly, and leaving terminal mode does not hang up.
 ;-----------------------------------------------------------------------
 TESC:   CALL    CRLF
         LD      HL,MESCMN       ; name the key rather than say "twice"
@@ -1415,9 +1502,11 @@ TESC:   CALL    CRLF
         LD      HL,ESCCH        ; escape twice: send it literally
         CP      (HL)
         JP      Z,TESCLI
-        CP      'E'
+        CP      'M'             ; the main menu
         JP      Z,TESCEX
-        CP      'H'
+        CP      'E'             ; its old key, E)xit, still honoured: the
+        JP      Z,TESCEX        ; word read as leaving the program, the key
+        CP      'H'             ; did not need to change with it
         JP      Z,TESCHL
         CP      'U'
         JP      Z,TESCU
@@ -1426,9 +1515,14 @@ TESC:   CALL    CRLF
         CALL    CRLF            ; anything else: back to the session
         JP      TLOOP
 TESCLI: LD      A,(ESCCH)
-        CALL    PSEND
+        CALL    TSEND           ; echoed (and sent) like any other keystroke
+        LD      A,(PDEAD)       ; same diagnosis as any other keystroke,
+        OR      A               ; rather than a silent loss and a second
+        JP      NZ,TDEAD        ; full wait on the next key
         JP      TLOOP
 TESCHL: CALL    SCHELP
+        LD      HL,MTBACK       ; the remote's screen is gone: say that keys
+        CALL    PSTR            ; go to it again
         JP      TLOOP
 ; A transfer started from inside the session does NOT wait for a key: the
 ; far end has its own "press any key" right behind ours, and two prompts in
@@ -1518,10 +1612,31 @@ TWAIT:  LD      HL,MKEY
 ; codes only CR, LF, TAB, BS and BEL - the ones that do useful work on any
 ; terminal - are let through.
 ;
-; State: 0 = normal, 1 = an ESC was seen, 2 = inside a CSI sequence.  The MODE
-; is tested before the state, and ANSI clears it: otherwise switching from
-; ASCII to ANSI part-way through a sequence would keep swallowing bytes on the
-; new setting until that sequence happened to finish.
+; States, after ECMA-48 and what a VT100 does:
+;   0  normal text
+;   1  ESC seen
+;   2  inside a CSI (ESC [), until its final byte 40H-7EH
+;   3  ESC plus intermediates (20H-2FH: ESC ( B, ESC # 8), until 30H-7EH
+;   4  inside a control string - OSC, DCS, APC, PM or SOS (ESC ] P _ ^ X) -
+;      until BEL or ST (ESC \)
+;   5  ESC seen inside a control string
+; CAN or SUB abandons any sequence, as on a VT100, and ESC inside one starts
+; a new one.  A control code met in states 1-3 is still acted on (CR, LF and
+; the rest pass), so a truncated escape cannot eat the line ends after it.
+; A control STRING (state 4) swallows everything up to its BEL or ST, as a
+; VT100 and xterm do: its body is text that was never meant for the screen.
+; What the high bit means is the user's choice (U8MOD, Settings U):
+;   ASCII  it is parity - a 7-bit line read as 8 bits - so it is stripped
+;          before anything looks at the byte: 8DH is CR, 9BH is ESC, 87H
+;          ends an OSC, exactly as the far end meant them.
+;   UTF-8  it is data, so every test sees the raw byte, and in plain text
+;          FUTF8 shows each whole character as one '?': nothing in 80H-9FH
+;          can act as a control code, and a title's UTF-8 cannot end it.
+;
+; The MODE is tested before the state, and ANSI clears it: otherwise
+; switching from ASCII to ANSI part-way through a sequence would keep
+; swallowing bytes on the new setting until that sequence happened to
+; finish.
 ;=======================================================================
 FILT:   LD      HL,FSTATE       ; inbound stream's own state
         JP      FILT0
@@ -1533,20 +1648,33 @@ FILT0:  LD      E,A             ; hold the byte
         LD      (HL),0          ; ANSI: no sequence state to carry
         LD      A,E
         JP      COUT            ; straight through
-FASCII: LD      A,(HL)          ; ASCII: mid-sequence?
+FASCII: LD      A,(U8MOD)       ; which is the high bit: parity, or data?
+        OR      A
+        LD      A,E
+        JP      NZ,FASC1        ; UTF-8: data - every test sees it raw
+        AND     7FH             ; ASCII: parity - gone before anything looks,
+        LD      E,A             ; so 9BH is ESC and 87H BEL on a parity line
+FASC1:  CP      18H             ; CAN
+        JP      Z,FABORT
+        CP      1AH             ; SUB
+        JP      Z,FABORT
+        LD      A,(HL)          ; mid-sequence?
         OR      A
         JP      NZ,FILT2
-        LD      A,E
-        AND     7FH             ; strip the high bit
-        LD      E,A
+        LD      A,(U8MOD)       ; UTF-8 chosen: high-bit bytes are decoded,
+        OR      A               ; not stripped
+        JP      Z,FASC7
+        CALL    FUTF8
+        RET     Z               ; consumed, or shown as '?'
+FASC7:  LD      A,E
         CP      ESC
         JP      Z,FSESC
         CP      DEL
         RET     Z               ; DEL prints as litter: drop it
         CP      20H
         JP      NC,FPRIN        ; printable
-        CP      CR
-        JP      Z,FPRIN
+FCTL:   CP      CR              ; the controls that do useful work on any
+        JP      Z,FPRIN         ; terminal pass; the rest are dropped
         CP      LF
         JP      Z,FPRIN
         CP      TAB
@@ -1555,34 +1683,143 @@ FASCII: LD      A,(HL)          ; ASCII: mid-sequence?
         JP      Z,FPRIN
         CP      BEL
         JP      Z,FPRIN
-        RET                     ; other control code: drop it
+        RET
 FPRIN:  JP      COUT
 FSESC:  LD      (HL),1
         RET
+FABORT: LD      (HL),0          ; CAN/SUB: any sequence is abandoned,
+        INC     HL              ; and a UTF-8 character it cut short is
+        LD      A,(HL)          ; shown as the '?' it would have been
+        LD      (HL),0
+        DEC     HL
+        OR      A
+        RET     Z
+        LD      A,'?'
+        JP      COUT
 
 ;-----------------------------------------------------------------------
-; FILT2 - mid-sequence.  After ESC, '[' opens a CSI (swallow until its
-; final byte, 40H-7EH); anything else is a two-character sequence, so it
-; and the ESC are both gone.
+; FUTF8 - ASCII mode with UTF-8 chosen.  HL = the stream's state byte; the
+; byte after it counts the continuation bytes still owed.  E = the byte.
+;
+; A whole character - a lead byte C2H-F4H and its 80H-BFH continuations -
+; prints as one '?', so the line keeps its length and nothing in 80H-9FH can
+; act as a control code (stripped, 8DH was CR and 87H a bell).  A stray
+; continuation, a lead byte that can never start one (C0H, C1H, F5H-FFH),
+; or a character cut short by a byte below 80H each print one '?' too.
+; Returns Z when the byte is dealt with; NZ for a 7-bit byte the caller is
+; to handle as usual.  HL is left as it was.
 ;-----------------------------------------------------------------------
-FILT2:  DEC     A
-        JP      NZ,FCSI         ; state 2: already inside a CSI
+FUTF8:  INC     HL              ; the count owed
         LD      A,E
-        AND     7FH
+        AND     0C0H
+        CP      80H             ; a continuation byte?
+        JP      NZ,FU8NC
+        LD      A,(HL)
+        OR      A
+        JP      Z,FU8Q          ; nothing to continue: a stray
+        DEC     (HL)
+        JP      Z,FU8Q          ; the last one: the character is whole
+        JP      FU8EAT
+FU8NC:  LD      A,(HL)          ; not a continuation: was one cut short?
+        OR      A
+        JP      Z,FU8NC1
+        LD      (HL),0
+        LD      A,'?'
+        CALL    COUT
+FU8NC1: LD      A,E
+        CP      80H
+        JP      C,FU8ASC        ; 7-bit: for the caller
+        CP      0C2H
+        JP      C,FU8Q          ; C0H, C1H: never a valid lead
+        LD      B,1
+        CP      0E0H
+        JP      C,FU8LD         ; C2H-DFH: one more byte
+        INC     B
+        CP      0F0H
+        JP      C,FU8LD         ; E0H-EFH: two
+        INC     B
+        CP      0F5H
+        JP      NC,FU8Q         ; F5H-FFH: never a valid lead
+FU8LD:  LD      (HL),B          ; F0H-F4H: three
+FU8EAT: DEC     HL
+        XOR     A               ; Z: consumed
+        RET
+FU8Q:   DEC     HL
+        LD      A,'?'
+        CALL    COUT
+        XOR     A
+        RET
+FU8ASC: DEC     HL
+        XOR     A
+        INC     A               ; NZ: the caller's
+        RET
+
+;-----------------------------------------------------------------------
+; FILT2 - mid-sequence.  A = the state (1-5), E = the byte.
+;-----------------------------------------------------------------------
+FILT2:  CP      4
+        JP      NC,FSTR         ; 4 or 5: inside a control string
+        LD      A,E             ; (stripped or raw, as FASCII chose)
+        CP      ESC             ; ESC starts a new sequence
+        JP      Z,FSESC
+        CP      20H
+        JP      C,FCTL          ; a control is still acted on
+        CP      80H             ; UTF-8 chosen: a high byte inside a
+        RET     NC              ; sequence is swallowed, never its end
+        LD      A,(HL)
+        CP      2
+        JP      Z,FCSI
+        CP      3
+        JP      Z,FINTM
+        LD      A,E             ; state 1: the byte after ESC
         CP      '['
         JP      Z,FCSIST
+        CP      ']'             ; OSC
+        JP      Z,FSTRST
+        CP      'P'             ; DCS
+        JP      Z,FSTRST
+        CP      '_'             ; APC
+        JP      Z,FSTRST
+        CP      '^'             ; PM
+        JP      Z,FSTRST
+        CP      'X'             ; SOS
+        JP      Z,FSTRST
+        CP      30H
+        JP      C,FINTST        ; 20H-2FH: an intermediate, more to come
         LD      (HL),0          ; two-character escape: done
+        RET
+FINTST: LD      (HL),3
         RET
 FCSIST: LD      (HL),2
         RET
-FCSI:   LD      A,E
-        AND     7FH
+FSTRST: LD      (HL),4
+        RET
+FINTM:  LD      A,E             ; state 3: intermediates, then a final
+        CP      30H
+        RET     C               ; another intermediate
+        LD      (HL),0          ; the final byte: done
+        RET
+FCSI:   LD      A,E             ; state 2
         CP      40H
-        RET     C               ; parameter byte: keep swallowing
+        RET     C               ; parameter or intermediate: keep swallowing
         CP      7FH
         RET     NC
         LD      (HL),0          ; final byte: sequence complete
         RET
+FSTR:   CP      5               ; with UTF-8 chosen the byte is raw, so a
+        LD      A,E             ; title's 87H, 9BH or DCH cannot end it
+        JP      Z,FSTRE         ; (LD leaves the flags alone)
+        CP      BEL
+        JP      Z,FABORT        ; BEL ends an OSC
+        CP      ESC
+        RET     NZ              ; the string's body: swallowed
+        LD      (HL),5
+        RET
+FSTRE:  CP      '\'             ; state 5: ESC inside a string
+        JP      Z,FABORT        ; ST: the string is over
+        LD      (HL),1          ; any other: that ESC began a new sequence
+        LD      A,1
+        JP      FILT2
 
 
 
@@ -1645,6 +1882,8 @@ XSEND2: CALL    XCHKAB          ; waiting for the far end is the likeliest
         LD      (XTMO),A
         CALL    XGETB
         JP      NC,XSEND3
+        CALL    XCHKAB          ; an abort key XGETB handed on
+        JP      C,XUSER
         LD      A,(XCNT)        ; nothing yet: keep waiting a while
         DEC     A
         LD      (XCNT),A
@@ -1655,7 +1894,11 @@ XSEND3: CP      CRCC
         CP      NAK
         JP      Z,XSENDK
         CP      CAN
-        JP      Z,XABORT
+        JP      NZ,XSNOIS
+        CALL    XCAN2           ; one CAN is noise; two are an abort
+        JP      C,XABORT
+        JP      XSEND2
+XSNOIS: CALL    CTRACK          ; a NO CARRIER here is the call ending
         ; Noise.  Not an error: the far end usually prints something like
         ; "start your transfer now" first, and every character of it
         ; arrives here.  So it gets its own generous budget, kept apart
@@ -1706,15 +1949,21 @@ XSWAIT: LD      A,XLONG
         CP      ACK
         JP      Z,XSNEXT
         CP      CAN
-        JP      Z,XABORT
-        CP      NAK
+        JP      NZ,XSWNC
+        CALL    XCAN2           ; one CAN is noise; two are an abort
+        JP      C,XABORT
+        JP      XSWAIT
+XSWNC:  CP      NAK
         JP      Z,XSBAD         ; asked for it again
+        CALL    CTRACK          ; noise - unless it is the modem's NO CARRIER
         LD      A,(XNCNT)       ; anything else is noise: keep waiting for a
         DEC     A               ; real answer instead of resending on it
         LD      (XNCNT),A
         JP      NZ,XSWAIT
         JP      XFAIL
-XSBAD:  LD      A,'?'           ; resend this block
+XSBAD:  CALL    XCHKAB          ; ^C while the receiver is silent: XGETB
+        JP      C,XUSER         ; hands it on rather than resend for ever
+        LD      A,'?'           ; resend this block
         CALL    COUT
         LD      A,(XCNT)
         DEC     A
@@ -1738,7 +1987,13 @@ XSEOT:  LD      A,EOT
         JP      C,XSEOT1
         CP      ACK
         JP      Z,XSOK
-XSEOT1: LD      A,(XCNT)
+        CP      CAN             ; a receiver cancelling at the end: the
+        JP      NZ,XSEOT1       ; same two-CAN rule as every other wait
+        CALL    XCAN2
+        JP      C,XABORT
+XSEOT1: CALL    XCHKAB          ; ^C here too, as in every other wait
+        JP      C,XUSER
+        LD      A,(XCNT)
         DEC     A
         LD      (XCNT),A
         JP      NZ,XSEOT
@@ -1826,7 +2081,10 @@ XRECV1: LD      DE,XFCB
         LD      HL,MXNOMK       ; directory full, or a bad name
         CALL    PSTR
         RET
-XRECV2: LD      A,1
+XRECV2: XOR     A
+        LD      (XEOTN),A       ; no EOT seen yet
+        LD      (XRGOT1),A      ; nor any block
+        LD      A,1
         LD      (XRXACT),A      ; from here a partial file exists on disk
         LD      A,XNOISE
         LD      (XNCNT),A
@@ -1841,7 +2099,11 @@ XRECV2: LD      A,1
         LD      (XCNT),A
 
 ;--- ask for a block, then take whatever arrives ---
-XRLOOP: LD      A,(XCRCM)
+XRLOOP: LD      A,(XRGOT1)      ; once a block has come, a timeout is a
+        OR      A               ; NAK: 'C' only asks for the start, and a
+        LD      A,NAK           ; strict sender ignores it mid-transfer
+        JP      NZ,XRL1
+        LD      A,(XCRCM)
         OR      A
         LD      A,CRCC
         JP      NZ,XRL1
@@ -1853,7 +2115,15 @@ XRWAIT: CALL    XCHKAB
         LD      (XTMO),A
         CALL    XGETB
         JP      NC,XRGOT
-        LD      A,(XCNT)        ; silence: ask again, and after half the
+        CALL    XCHKAB          ; an abort key XGETB handed on: cancelled,
+        JP      C,XUSER         ; not "failed" on the last retry
+        LD      A,(XEOTN)       ; silence after we NAKed an EOT, with data
+        OR      A               ; received: the sender sent EOT once and is
+        JP      Z,XRWT1         ; waiting for an ACK that the NAK replaced
+        LD      A,(XRGOT1)      ; (NovaTerm does; the gateway's receiver
+        OR      A               ; documents it).  Its silence is the answer:
+        JP      NZ,XRDONE       ; the EOT was real
+XRWT1:  LD      A,(XCNT)        ; silence: ask again, and after half the
         DEC     A               ; attempts stop asking for CRC mode
         LD      (XCNT),A
         JP      Z,XFAIL
@@ -1865,9 +2135,13 @@ XRWAIT: CALL    XCHKAB
 XRGOT:  CP      SOH
         JP      Z,XRBLK
         CP      EOT
-        JP      Z,XRDONE
+        JP      Z,XREOT
         CP      CAN
-        JP      Z,XABORT
+        JP      NZ,XRNOIS
+        CALL    XCAN2           ; one CAN is noise; two are an abort
+        JP      C,XABORT
+        JP      XRWAIT
+XRNOIS: CALL    CTRACK          ; noise - unless it is the modem's NO CARRIER
         LD      A,(XNCNT)       ; noise: same generous, separate budget
         DEC     A
         LD      (XNCNT),A
@@ -1952,6 +2226,12 @@ XRSAVE: LD      DE,XBUF
         JP      NZ,XRDISK       ; disk full: stop rather than lose data
         LD      A,ACK
         CALL    PSEND
+        XOR     A               ; a NEW block written: an EOT NAKed before it
+        LD      (XEOTN),A       ; was noise.  Not on a duplicate - a sender
+                                ; that answers the NAK by resending its last
+                                ; block would otherwise loop EOT, NAK, block
+        INC     A
+        LD      (XRGOT1),A      ; the transfer has started
         LD      A,'.'
         CALL    COUT
         LD      HL,XBLK
@@ -1974,7 +2254,21 @@ XRBAD:  LD      A,'?'
         CALL    PSEND
         JP      XRWAIT
 
-;--- EOT: acknowledge, close, done ---
+;--- EOT: NAK the first, acknowledge the second ---
+; A lone noise 04H while waiting for a block would otherwise close a
+; truncated file as "received".  A real sender answers the NAK with EOT
+; again, which is what XMODEM senders do; noise does not.
+XREOT:  LD      A,(XRGOT1)      ; before any block an EOT is noise: NAKing
+        OR      A               ; it while we ask with 'C' can make a sender
+        JP      Z,XRNOIS        ; take checksum mode, and lose every block
+        LD      A,(XEOTN)
+        OR      A
+        JP      NZ,XRDONE       ; the second: it is the end
+        INC     A
+        LD      (XEOTN),A
+        LD      A,NAK
+        CALL    PSEND
+        JP      XRWAIT
 XRDONE: LD      A,ACK
         CALL    PSEND
         XOR     A
@@ -2049,6 +2343,10 @@ XGETB1: PUSH    BC
         POP     BC
         JP      NZ,XGETB2
         DEC     BC
+        LD      A,C             ; every 256 polls, the keyboard: a wait is
+        OR      A               ; 6 passes, 45 s at 2 MHz, and ^C had to sit
+        CALL    Z,XGETBK        ; out the whole of it
+        JP      C,XGETBA
         LD      A,B
         OR      C
         JP      NZ,XGETB1
@@ -2061,7 +2359,40 @@ XGETB1: PUSH    BC
         RET
 XGETB2: CALL    PIN
         POP     BC
-        OR      A               ; carry clear: a byte is in A
+        CP      CAN             ; two CANs must be consecutive
+        JP      Z,XGETB3
+        PUSH    AF
+        XOR     A
+        LD      (XCANN),A
+        POP     AF
+XGETB3: OR      A               ; carry clear: a byte is in A
+        RET
+XGETBA: POP     BC              ; an abort key: "nothing arrived", and
+        SCF                     ; XPABT hands the key to the caller's XCHKAB
+        RET
+XGETBK: PUSH    BC
+        PUSH    HL
+        CALL    XCHKAB          ; ^C, ESC or the menu key?  (others are
+        POP     HL              ; swallowed, as in every transfer wait)
+        POP     BC
+        RET     NC
+        LD      A,1
+        LD      (XPABT),A
+        SCF
+        RET
+
+;-----------------------------------------------------------------------
+; XCAN2 - a CAN arrived where a protocol byte was expected.  Carry set if
+; it is the second in a row (XGETB clears the count on any other byte):
+; XMODEM asks for two, so one noise 18H does not end a transfer.
+;-----------------------------------------------------------------------
+XCAN2:  LD      A,(XCANN)
+        OR      A
+        SCF
+        RET     NZ              ; the second: abort
+        INC     A
+        LD      (XCANN),A
+        OR      A               ; carry clear: wait for another
         RET
 
 ;-----------------------------------------------------------------------
@@ -2069,90 +2400,334 @@ XGETB2: CALL    PIN
 ;
 ; There is no DTR line to drop here: the SIO and ACIA drivers do not touch
 ; the modem-control bits, HBIOS does not expose them, and CP/M AUX: has no
-; notion of them.  So the modem has to be *asked*, which means the Hayes
-; escape - and the escape only counts if the line was idle before it.
-; Hence: settle, '+++', settle, ATH.
+; notion of them.  So the modem has to be *asked*, the Hayes way: '+++',
+; the modem's OK, then ATH and the modem's answer to that.
 ;
-; The settle is a drain, not a busy-wait, so it doubles as tidying up
-; whatever the far end was still saying.
+; NOTHING HERE IS TIMED.  Every step waits for the modem to say it is done,
+; because a poll count is not a clock: the old guards were loop counts sized
+; for an 18 MHz SC126, which made them ten times too long at 2 MHz - over a
+; minute on an AltairDuino - and a dead port multiplied that by the bytes
+; sent.  The modem's own replies are the only clock that is right on every
+; machine:
 ;
-; THE TWO WAITS ARE NOT THE SAME SIZE, AND THAT IS DELIBERATE.
+;   '+++'  A Hayes modem answers OK once its guard time (S12) has passed
+;          after the third '+'.  That OK is what makes ATH safe to send;
+;          sending it sooner would cancel the escape.
+;   ATH    The modem answers OK (or NO CARRIER).  Then the call is down.
 ;
-; See HUPLEAD / HUPTAIL for the reasoning: the requirement is a wall-clock
-; second on each side of the '+++', these are poll counts, and the two have
-; opposite costs.  The leading wait is paid in full every time; the trailing
-; one ends on the OK the far end sends, so it is free.
+; Replies are matched as whole lines (CR LF OK CR LF is the Hayes format),
+; so "OK" inside the far end's text - BOOK, say - cannot pass for one.
 ;
-; They used to be 4 and 1 - generous where it costs, stingy where it does
-; not.  Hanging up an SC126 took FOURTEEN SECONDS, nearly all of it the
-; leading guard: XGETB returns the moment a byte is waiting, so swallowing
-; the OK and the NO CARRIER costs milliseconds, while the leading guard has
-; to reach real silence and always pays its timeout in full.
+; The silence the modem needs BEFORE '+++' is not waited for either: it is
+; the time the user has just spent at the main menu, where nothing is sent
+; to the port.  If it was too short, the modem takes the '+++' as data and
+; never says OK - and the user, told to, presses ^C.
 ;
-; A pass is 65536 polls of PST, which is not a register read - it pushes
-; BC/DE/HL, calls through the port vector, pops them back, then reads the
-; status and tests the framing bits, around 220 T-states.  The old note
-; here claimed a pass was a second at 4 MHz and a fifth of that at 18 MHz;
-; the ratio was right and the absolute figure was far out.
-;
-; An escape sent too early is not an escape - it is three plus signs typed
-; at the far end - so this must not go to zero.  One pass is the floor.
-;
-; If there is no modem on the port at all - a null-modem cable to another
-; machine - the far end receives these characters as text.  That is the
-; price of not being able to tell, and it is smaller than walking away
-; from a live call: the gateway would hold the session open, and on a real
-; phone line it would hold the line.
+; ^C, ESC or the menu key gives up at any step, at once.  Returns carry set
+; if the hang-up was given up, clear when the modem confirmed it.  Verbose
+; result codes are assumed (ATV1, the gateway's default); a modem set to
+; ATQ1 says nothing, and ^C is the way out.
 ;-----------------------------------------------------------------------
 XHUP:   LD      A,(PKIND)
         OR      A
         RET     Z               ; no port selected: nothing to hang up
+        LD      A,(CALLST)      ; the modem already said the call is down
+        CP      CSDOWN          ; (NO CARRIER, BUSY ...): in command mode
+        RET     Z               ; '+++' is just typing, and no OK would come
+        LD      A,(PKIND)       ; AUX on CP/M 2.2: reading a reply is BDOS 3,
+        CP      PKAUX           ; which blocks until a byte comes, so ^C could
+        JP      NZ,XHUP1        ; not give up.  Only a call the modem said
+        LD      A,(CPMVER)      ; was up (CONNECT) is sure to answer: hang
+        CP      30H             ; that one up, and leave anything else alone
+        JP      NC,XHUP1
+        LD      A,(CALLST)
+        CP      CSUP
+        JP      Z,XHUP1
+        OR      A               ; carry clear: left alone on purpose, which
+        RET                     ; is not a hang-up the user gave up on
+XHUP1:  LD      A,(CALLST)      ; neither CONNECT nor NO CARRIER seen: a
+        OR      A               ; call made before EGT80 started looks just
+        JP      NZ,XHUP2        ; like none at all, so ask rather than guess
+        LD      HL,MHASK        ; - a +++ to a modem with no call is never
+        CALL    PSTR            ; answered, and skipping a real call leaves
+        CALL    CIN             ; it up
+        CALL    UPCASE
+        CP      'Y'
+        JP      Z,XHUP3
+        CALL    CRLF
+        OR      A               ; carry clear: not asked for
+        RET
+XHUP3:  CALL    CRLF
+XHUP2:
         LD      HL,MHUP
         CALL    PSTR
-        LD      A,HUPLEAD       ; silence BEFORE the escape - always paid in
-        CALL    XHGRD           ; full, so it is the one kept small
-        LD      A,'+'
-        CALL    PSEND
-        LD      A,'+'
-        CALL    PSEND
-        LD      A,'+'
-        CALL    PSEND
-        LD      A,HUPTAIL       ; silence AFTER it - free, because XGETB
-        CALL    XHGRD           ; returns the moment the OK lands
-        LD      A,'A'
-        CALL    PSEND
-        LD      A,'T'
-        CALL    PSEND
-        LD      A,'H'
-        CALL    PSEND
-        LD      A,CR
-        CALL    PSEND
-        LD      A,1             ; and the NO CARRIER
-        CALL    XHGRD
-        JP      CRLF
+        LD      HL,MHUPP        ; "+++"
+        CALL    XHSTR
+        RET     C
+        LD      HL,MHOK         ; OK: the escape took
+        LD      DE,MHNOC        ; NO CARRIER: the far end went first
+        CALL    XHWAIT
+        RET     C
+        LD      HL,MHATH        ; "ATH", CR
+        CALL    XHSTR
+        RET     C
+        LD      HL,MHOK
+        LD      DE,MHNOC        ; OK, or NO CARRIER
+        CALL    XHWAIT
+        RET     C
+        LD      A,CSDOWN
+        LD      (CALLST),A
+        LD      HL,MHDONE
+        CALL    PSTR
+        OR      A               ; carry clear: hung up
+        RET
 
 ;-----------------------------------------------------------------------
-; XHGRD - wait for the line to fall quiet, draining what arrives.
+; CTRACK - follow the call's state from the modem's own result lines, as
+; they pass through terminal mode.  Byte in A, which is kept; the other
+; registers are not.
 ;
-; A = how many timeout passes count as "quiet".  Returns when nothing has
-; arrived for that long, when the user presses ^C, or after three drains -
-; whichever comes first.  The bound matters: an exit path must terminate
-; whatever the far end does, and the first version waited for silence that
-; a talkative peer never provided, so "Hanging up..." was the last thing
-; the program ever printed.
+; A Hayes result is CR LF <word> CR LF, so a line counts only from an LF
+; to the next CR, and only its start is compared: CONNECT (with or without
+; a speed) means a call is up; NO CARRIER, NO ANSWER, NO DIALTONE and BUSY
+; mean none is.  XHUP then skips the escape when the modem has already said
+; the call is down - the common way a session ends, the far end hanging up
+; first - because a modem in command mode takes '+++' as typing and never
+; answers it.  Until the modem has said either, the state is unknown and
+; XHUP asks it anyway.
 ;-----------------------------------------------------------------------
-XHGRD:  LD      (XTMO),A        ; A = timeout passes per attempt
+CTRACK: PUSH    AF
+        AND     7FH
+        CP      LF
+        JP      Z,CTLF
+        CP      CR
+        JP      Z,CTCR
+        LD      B,A
+        LD      A,(CTLEN)
+        CP      CTMAX           ; full, or 0FFH: not a line being kept
+        JP      NC,CTDONE
+        LD      E,A
+        LD      D,0
+        LD      HL,CTLINE
+        ADD     HL,DE
+        LD      (HL),B
+        INC     A
+        LD      (CTLEN),A
+        JP      CTDONE
+CTLF:   XOR     A               ; a line starts
+        JP      CTSET
+CTCR:   LD      A,(CTLEN)
+        CP      0FFH
+        JP      Z,CTDONE        ; no line started: nothing to judge
+        OR      A
+        JP      Z,CTEND         ; an empty line: the CR LF before a result
+        LD      HL,MCONN        ; CONNECT, alone or with its speed after a
+        CALL    CTPFX           ; space - "CONNECTED TO ..." is a BBS's text
+        JP      NZ,CTCR1
+        LD      A,B             ; nothing after it,
+        OR      A
+        JP      Z,CTUP
+        LD      A,(DE)          ; or a space
+        CP      ' '
+        JP      NZ,CTCR1
+CTUP:   LD      A,CSUP
+        JP      CTSTAT
+CTCR1:  LD      HL,MHNOC        ; the "down" results must be the WHOLE
+        CALL    CTEXA           ; line: a BBS's "BUSY LINES: 2" taken for
+        JP      Z,CTOFF         ; one would make X leave a live call up
+        LD      HL,MNOANS
+        CALL    CTEXA
+        JP      Z,CTOFF
+        LD      HL,MNODT
+        CALL    CTEXA
+        JP      Z,CTOFF
+        LD      HL,MBUSY
+        CALL    CTEXA
+        JP      Z,CTOFF
+        LD      HL,MHOK         ; exactly "OK", answering a command line
+        CALL    CTEXA           ; the user typed (CTTYPE): the modem is in
+        JP      NZ,CTJDG        ; command mode, so no call is up.  The AT
+                                ; is what makes it safe - a remote that
+                                ; prints "OK" proves nothing by itself
+        LD      A,(ATPEND)
+        OR      A
+        JP      NZ,CTOFF
+CTJDG:  JP      CTEND           ; any other line leaves a pending AT be: the
+                                ; modem's echo of the command line is such a
+                                ; line, and it arrives BEFORE the OK
+CTOFF:  LD      A,CSDOWN
+CTSTAT: LD      (CALLST),A
+        XOR     A
+        LD      (ATPEND),A
+CTEND:  LD      A,0FFH          ; judged: wait for the next LF
+CTSET:  LD      (CTLEN),A
+CTDONE: POP     AF
+        RET
+
+;-----------------------------------------------------------------------
+; CTTYPE - watch what the user types in terminal mode for a line that
+; starts AT, so that CTRACK can tell the modem's OK to it from text.
+; CTTST: 0 = at a line start, 1 = 'A' typed, 2 = "AT" typed, 3 = anything
+; else.  A CR ends the line; an AT line sets ATPEND.  Clobbers A and B.
+;-----------------------------------------------------------------------
+CTTYPE: LD      A,(TYPECH)
+        AND     7FH
+        CALL    UPCASE
+        CP      CR
+        JP      Z,CTTCR
+        LD      B,A
+        LD      A,(CTTST)
+        OR      A
+        JP      Z,CTT0
+        CP      1
+        RET     NZ              ; decided already: nothing more to see
+        LD      A,B
+        CP      'T'
+        LD      A,2
+        JP      Z,CTTS
         LD      A,3
-        LD      (XHCNT),A
-XHGRD1: CALL    XCHKAB          ; ^C, ESC or the menu key abandons the wait
+        JP      CTTS
+CTT0:   LD      A,B
+        CP      'A'
+        LD      A,1
+        JP      Z,CTTS
+        LD      A,3
+CTTS:   LD      (CTTST),A
+        RET
+CTTCR:  LD      A,(CTTST)
+        SUB     2               ; Z: the line began AT
+        LD      A,0             ; (LD leaves the flags alone)
+        LD      (CTTST),A
+        JP      NZ,CTTC1        ; any other line typed: no AT is waiting
+        INC     A
+CTTC1:  LD      (ATPEND),A
+        RET
+
+; CTEXA - Z if the kept line is exactly the string at HL.
+CTEXA:  CALL    CTPFX
+        RET     NZ
+        LD      A,B             ; matched: and nothing left over?
+        OR      A
+        RET
+
+; CTPFX - Z if the kept line begins with the string at HL; then B is what
+; is left of the line and DE points at it.
+CTPFX:  LD      DE,CTLINE
+        LD      A,(CTLEN)
+        LD      B,A
+CTPF1:  LD      A,(HL)
+        OR      A
+        RET     Z               ; the whole string matched
+        LD      A,B
+        OR      A
+        JP      Z,CTPFN         ; the line is shorter than the string
+        LD      A,(DE)
+        CP      (HL)
+        RET     NZ
+        INC     HL
+        INC     DE
+        DEC     B
+        JP      CTPF1
+CTPFN:  INC     A               ; A was 0: NZ, no match
+        RET
+
+;-----------------------------------------------------------------------
+; XHSTR - send the zero-terminated string at HL to the port, waiting for
+; the transmitter as long as it takes.  Carry set if the user gave up.
+;
+; Not PSEND: its bounded wait is a poll count, and on a slow machine with a
+; port that never comes free those counts are what kept "Hanging up..." on
+; the screen for minutes.  Here the user is the bound.
+;-----------------------------------------------------------------------
+XHSTR:  LD      A,(HL)
+        OR      A
+        RET     Z               ; carry clear: all sent
+XHSTR1: PUSH    HL
+        CALL    POST
+        POP     HL
+        JP      NZ,XHSTR2
+        PUSH    HL
+        CALL    XCHKAB          ; ^C, ESC or the menu key
+        POP     HL
         RET     C
-        CALL    XGETB
-        RET     C               ; nothing came: the line is quiet, done
-        LD      A,(XHCNT)       ; something came - drain again, but a bounded
-        DEC     A               ; number of times.  This used to loop until
-        LD      (XHCNT),A       ; the line fell quiet, which is a promise the
-        JP      NZ,XHGRD1       ; far end need not keep: a talkative peer hung
-        RET                     ; the exit and the machine had to be reset.
+        JP      XHSTR1
+XHSTR2: LD      A,(HL)
+        CALL    POUT
+        INC     HL
+        JP      XHSTR
+
+;-----------------------------------------------------------------------
+; XHWAIT - read lines from the port until one is exactly the string at HL
+; or the string at DE.  Carry set if the user gave up first.
+;
+; A line is what comes between LF and CR, so text that arrived before the
+; first LF can never pass for a reply; anything longer than the line
+; buffer is not a result code and is skipped to its end.  The high bit is
+; stripped first, as the terminal does.
+;-----------------------------------------------------------------------
+XHWAIT: LD      (XHTGT1),HL
+        EX      DE,HL           ; (not LD (nn),DE: that is Z80-only, and
+        LD      (XHTGT2),HL     ; this way EGT8080 needs no rule for it)
+XHWSK:  LD      A,0FFH          ; no line counts until an LF starts one:
+        LD      (XHLEN),A       ; Hayes sends CR LF before every result
+        JP      XHW1
+XHWLN:  XOR     A
+        LD      (XHLEN),A       ; a fresh line
+XHW1:   CALL    PST
+        JP      NZ,XHW2
+        CALL    XCHKAB
+        RET     C               ; given up
+        JP      XHW1
+XHW2:   CALL    PIN
+        AND     7FH
+        JP      Z,XHW1          ; NUL: line noise, never part of a reply
+        CP      LF
+        JP      Z,XHWLN         ; a line starts after LF
+        CP      CR
+        JP      Z,XHWCR         ; and ends at CR
+        LD      C,A
+        LD      A,(XHLEN)
+        CP      XHMAX
+        JP      NC,XHWOV        ; too long to be a result code
+        LD      E,A
+        LD      D,0
+        LD      HL,XHLINE
+        ADD     HL,DE
+        LD      (HL),C
+        INC     A
+        LD      (XHLEN),A
+        JP      XHW1
+XHWOV:  LD      A,0FFH          ; mark it: no match until the next line
+        LD      (XHLEN),A
+        JP      XHW1
+XHWCR:  LD      A,(XHLEN)
+        CP      0FFH
+        JP      Z,XHWSK         ; no line, or too long: not a reply
+        LD      HL,(XHTGT1)
+        CALL    XHCMP
+        RET     Z               ; carry clear: the reply we wanted
+        LD      HL,(XHTGT2)
+        CALL    XHCMP
+        RET     Z
+        JP      XHWSK           ; some other line: wait for the next LF
+
+; XHCMP - Z if the line buffer holds exactly the string at HL.
+XHCMP:  LD      A,(XHLEN)
+        LD      B,A
+        LD      DE,XHLINE
+XHCMP1: LD      A,B
+        OR      A
+        JP      Z,XHCMP2        ; line used up: the string must be too
+        LD      A,(DE)
+        CP      (HL)
+        RET     NZ
+        INC     DE
+        INC     HL
+        DEC     B
+        JP      XHCMP1
+XHCMP2: LD      A,(HL)
+        OR      A               ; Z only if the string ends here as well
+        RET
 
 ;-----------------------------------------------------------------------
 ; XSETL - settle the line after a transfer, before the session resumes.
@@ -2172,21 +2747,88 @@ XHGRD1: CALL    XCHKAB          ; ^C, ESC or the menu key abandons the wait
 ; at the end of a transfer; the alternative is litter no setting can fix.
 ;-----------------------------------------------------------------------
 XSETL:  CALL    XPURGE
-        XOR     A
+        XOR     A               ; the transfer is over: an abort read by
+        LD      (XPABT),A       ; this purge has nobody left to stop,
+        LD      (PDEAD),A       ; and a send that timed out during it must
+                                ; not fail the next keystroke in the session
         LD      (FSTATE),A      ; no half-finished sequence on either
         LD      (ESTATE),A      ; stream
-        RET
+        LD      (FU8N),A
+        LD      (EU8N),A
+XSETL1: CALL    CST             ; keys typed during the transfer's end - a
+        RET     Z               ; second ^C, say - are not for the far end,
+        CALL    CIN             ; nor for the "press any key" that follows
+        JP      XSETL1
 
 ;-----------------------------------------------------------------------
 ; XPURGE - swallow whatever is still coming until the line goes quiet,
 ; so a retry starts from a known state instead of half-way through the
 ; block that just failed.
+;
+; "Until the line goes quiet" was the whole rule once, and it is a promise
+; the far end need not keep: anything that sends a byte at least once per
+; quiet window - a BBS clock, a spinner, a receiver repeating its 'C' -
+; held this loop for ever, with no key that could reach it.  At 2 MHz the
+; window is about seven seconds, and the gateway's XMODEM receiver repeats
+; its 'C' every seven.  So it also stops:
+;
+;   - on the third byte that arrives on its own, after more than 4096
+;     polls of silence.  The bytes of a block, or of a banner, follow each
+;     other within a character time; a trickle does not.
+;   - after 4096 bytes, more than any block or banner, whatever the speed.
+;   - on ^C, ESC or the menu key, read through XCHKAB like everywhere else
+;     in a transfer (other keys are swallowed, as XCHKAB always does).  The
+;     key is consumed here, so XPABT carries the abort to the caller's next
+;     XCHKAB: ^C ends the transfer, not merely the purge.  Stopping on ANY
+;     waiting key instead let a stray keystroke cut a bad-block purge short,
+;     and XRBAD then NAKed into a block still arriving - whose leftover
+;     bytes, an 04H among them, could end the file as "received".
+;
+; A byte already waiting when a quiet window starts (BC still 0) belongs to
+; the stream: a buffered port - HBIOS, AUX, the emulator, an SIO FIFO - has
+; the next byte ready at once, and counting those as lone ended the purge
+; after three bytes.
 ;-----------------------------------------------------------------------
-XPURGE: LD      A,XSHORT
-        LD      (XTMO),A
-        CALL    XGETB
-        JP      NC,XPURGE
+XPURGE: LD      HL,4096
+        LD      (XPBYT),HL
+        LD      A,3
+        LD      (XPSLOW),A
+XPUR0:  LD      BC,0            ; one pass of quiet (XSHORT) ends it
+XPUR1:  PUSH    BC
+        CALL    PST
+        POP     BC
+        JP      NZ,XPUR2
+        DEC     BC
+        LD      A,B
+        OR      C
+        JP      NZ,XPUR1
+        RET                     ; the line went quiet
+XPUR2:  CALL    PIN             ; thrown away - but read for the call's
+        PUSH    BC              ; state first: the NO CARRIER of a far end
+        CALL    CTRACK          ; that hung up during a transfer arrives
+        POP     BC              ; here, and X should know it
+        LD      A,B
+        OR      C
+        JP      Z,XPUR3         ; waiting at the first poll: a stream
+        LD      A,B
+        CP      0F0H            ; within 4096 polls of the last one?
+        JP      NC,XPUR3        ; yes: part of a stream
+        LD      A,(XPSLOW)
+        DEC     A
+        LD      (XPSLOW),A
+        RET     Z               ; a third lone byte: a trickle, stop
+XPUR3:  CALL    XCHKAB          ; ^C, ESC or the menu key?
+        JP      NC,XPUR4
+        LD      A,1             ; consumed here: XPABT hands the abort to
+        LD      (XPABT),A       ; the caller's next XCHKAB
         RET
+XPUR4:        LD      HL,(XPBYT)
+        DEC     HL
+        LD      (XPBYT),HL
+        LD      A,H
+        OR      L
+        RET     Z               ; the byte limit
+        JP      XPUR0
 
 ;-----------------------------------------------------------------------
 ; XREADY - refuse a transfer when no port is selected, with the same
@@ -2197,6 +2839,8 @@ XREADY: LD      A,(PKIND)
         JP      Z,XRDY1
         XOR     A               ; a fresh diagnosis for this transfer: the
         LD      (PDEAD),A       ; flag may be left over from a past session
+        LD      (XPABT),A       ; and so may a purge's carried abort
+        LD      (XCANN),A       ; and a CAN counted in an earlier one
         RET                     ; carry clear: good to go
 XRDY1: CALL   CRLF
         LD      HL,MNOPRT
@@ -2269,7 +2913,10 @@ XFAILP: LD      HL,MDEAD        ; then give the port diagnosis, not a vague
 ; ESC or the menu key stop it; any other key is swallowed, because a
 ; stray keystroke during a transfer should not end it.
 ;-----------------------------------------------------------------------
-XCHKAB: CALL    CST
+XCHKAB: LD      A,(XPABT)       ; an abort XPURGE already read?
+        OR      A
+        JP      NZ,XCHKA0
+        CALL    CST
         RET     Z               ; nothing typed: carry clear
         CALL    CIN
         CP      03H             ; ^C - what a user reaches for to back out
@@ -2281,6 +2928,8 @@ XCHKAB: CALL    CST
         JP      Z,XCHKA1
         XOR     A               ; some other key: ignore it
         RET
+XCHKA0: XOR     A
+        LD      (XPABT),A       ; delivered once
 XCHKA1: SCF
         RET
 
@@ -2364,6 +3013,9 @@ XFN1:   LD      (DE),A
         LD      A,(XLINE+2)
         CALL    UPCASE
         SUB     'A'-1           ; FCB drive is 1-based (1 = A:)
+        JP      Z,XFNBAD        ; A: to P: only - beyond that no CP/M has a
+        CP      17              ; drive.  (A letter in range the machine
+        JP      NC,XFNBAD       ; lacks still meets the BDOS select error.)
         LD      (XFCB),A
         INC     HL
         INC     HL
@@ -2421,7 +3073,40 @@ XFN6:   LD      A,B
 XFNOK:  LD      A,(XFCB+1)      ; a name of nothing but spaces is no name
         CP      ' '
         JP      Z,XFNBAD
-        XOR     A               ; carry clear: the FCB is ready
+        LD      A,(XFCB)        ; a drive named, on CP/M 3: does it exist?
+        OR      A
+        JP      Z,XFNOK1
+        LD      A,(CPMVER)      ; CP/M 3 can be told to RETURN a select
+        CP      30H             ; error (BDOS 45) instead of printing it and
+        JP      C,XFNOK1        ; warm-booting, which loses the session.
+        LD      C,25            ; (CP/M 2.2 has no such mode, and a direct
+        CALL    BDOS            ; BIOS SELDSK would leave the BDOS wrong
+        LD      (XCURD),A       ; about the drive selected: there a drive
+        LD      C,45            ; it lacks still meets CP/M's own error.)
+        LD      E,0FFH          ; return errors, display nothing
+        CALL    BDOS
+        LD      A,(XFCB)
+        DEC     A
+        LD      E,A
+        LD      C,14            ; select the named drive
+        CALL    BDOS
+        PUSH    AF              ; 0FFH: no such drive
+        LD      A,(XCURD)
+        LD      E,A
+        LD      C,14            ; back to the drive that was current
+        CALL    BDOS
+        LD      C,45
+        LD      E,0             ; and the default error mode
+        CALL    BDOS
+        POP     AF
+        INC     A
+        JP      NZ,XFNOK1
+        CALL    CRLF
+        LD      HL,MXNODR
+        CALL    PSTR
+        SCF
+        RET
+XFNOK1: XOR     A               ; carry clear: the FCB is ready
         RET
 XFNBAD: CALL    CRLF
         LD      HL,MXNONAM
@@ -2482,6 +3167,39 @@ SAVCFG: LD      DE,CFGFCB
         CALL    BDOS
         INC     A               ; 0FFH = not found
         JP      Z,SAVERR
+        ; A write to a read-only file or disk is not an error CP/M returns:
+        ; it prints "BDOS Err ... R/O" and warm-boots, and every unsaved
+        ; setting goes with the program.  So ask first.  The file's R/O
+        ; attribute is t1' (bit 7 of FCB byte 9); the disk's is its bit in
+        ; the R/O vector, BDOS 29, on CP/M 2.2 and 3 alike.
+        LD      A,(CFGFCB+9)
+        AND     80H
+        JP      NZ,SAVRO
+        LD      A,(CFGFCB)      ; the drive: 0 means the current one
+        OR      A
+        JP      NZ,SAVDR
+        LD      C,25            ; BDOS 25: current drive, 0 = A:
+        CALL    BDOS
+        INC     A
+SAVDR:  DEC     A               ; 0 = A:
+        PUSH    AF
+        LD      C,29            ; BDOS 29: the R/O vector, in HL
+        CALL    BDOS
+        EX      DE,HL
+        POP     AF
+        LD      HL,1            ; this drive's bit
+SAVDR1: OR      A
+        JP      Z,SAVDR2
+        ADD     HL,HL
+        DEC     A
+        JP      SAVDR1
+SAVDR2: LD      A,H
+        AND     D
+        LD      B,A
+        LD      A,L
+        AND     E
+        OR      B
+        JP      NZ,SAVRO
         LD      A,CFGREC        ; which record the block sits in
         LD      (CFGFCB+33),A   ; random-record number, low byte
         XOR     A
@@ -2498,12 +3216,19 @@ SAVCFG: LD      DE,CFGFCB
         LD      DE,CFGFCB
         LD      C,BCLOSE
         CALL    BDOS
+        INC     A               ; 0FFH: the close failed, so the directory
+        JP      Z,SAVERR        ; may not hold what was written
         CALL    RSTDMA
         CALL    XDIRTC          ; what is on disk now matches what is in RAM
+        XOR     A
+        LD      (PSGONE),A      ; and the saved port is what RAM says now
         CALL    CRLF
         LD      HL,MSAVED
         CALL    PSTR
         RET
+SAVRO:  CALL    CRLF            ; nothing written, the DMA never changed
+        LD      HL,MSAVRO
+        JP      PSTR
 SAVERR: CALL    RSTDMA
         CALL    CRLF
         LD      HL,MSAVERR
@@ -2559,6 +3284,19 @@ CFGCH1: LD      A,(DE)
         LD      A,(BSMOD)       ; one of the three backspace choices
         CP      3
         JP      NC,CFGBAD
+        LD      A,(U8MOD)       ; ASCII or UTF-8
+        CP      2
+        JP      NC,CFGBAD
+        LD      A,(PCHAN)       ; an ASCI channel is 0 or 1
+        CP      2
+        JP      NC,CFGBAD
+        LD      A,(PKIND)       ; an HBIOS unit is printed as one digit
+        CP      PKHBIO
+        JP      NZ,CFGCH2
+        LD      A,(PBASE)
+        CP      10
+        JP      NC,CFGBAD
+CFGCH2:
         LD      A,(LBAUD)       ; the line settings, each within its table
         CP      RATEN
         JP      NC,CFGBAD
@@ -2596,6 +3334,17 @@ CFGCPY: LD      A,(HL)          ; LDIR by hand: the 8080 has no block move,
         LD      A,B
         OR      C
         JP      NZ,CFGCPY
+        LD      HL,CFGREF       ; and the signature: a damaged one left as
+        LD      DE,CFGSIG       ; found would be saved back by V, and every
+        LD      B,8             ; later run would reject the block again
+CFGBS:  LD      A,(HL)
+        LD      (DE),A
+        INC     HL
+        INC     DE
+        DEC     B
+        JP      NZ,CFGBS
+        CALL    XDIRTS          ; the disk still holds the bad block: say so
+                                ; until V replaces it
         CALL    CRLF
         LD      HL,MCFGBAD
         CALL    PSTR
@@ -2635,16 +3384,18 @@ DEFBLK: DB      PKNONE          ; PKIND  - nothing selected (see above)
         DB      0               ; LSAPP  - never program the port
         DB      0               ; CLSMOD - the ADM-3A ^Z clear
         DB      0               ; BSMOD  - the backspace key as typed
+        DB      0               ; U8MOD  - ASCII: the high bit stripped
 DEFLEN  EQU     $-DEFBLK
 
 ;-----------------------------------------------------------------------
 ; ESCOK - is A a usable menu key?  Carry clear if it is.
 ;
 ; It has to be a control key: a letter would be swallowed the moment the
-; user typed it in terminal mode.  Four control keys are refused for
+; user typed it in terminal mode.  Eight control keys are refused for
 ; reasons of their own - ^C backs out of every screen here, CR and LF are
-; ordinary typing, TAB is wanted by full-screen software, and ESC begins
-; the arrow-key sequences, so it would fire on a cursor key.
+; ordinary typing, TAB is wanted by full-screen software, ESC begins the
+; arrow-key sequences, so it would fire on a cursor key, ^H is the
+; backspace key, and ^S/^Q are XON/XOFF.
 ;-----------------------------------------------------------------------
 ESCOK:  OR      A
         JP      Z,ESCNO         ; NUL is not a key anyone can press
@@ -2659,6 +3410,12 @@ ESCOK:  OR      A
         CP      CR
         JP      Z,ESCNO
         CP      ESC
+        JP      Z,ESCNO
+        CP      BS              ; the backspace key: it would open the menu
+        JP      Z,ESCNO         ; instead of erasing
+        CP      11H             ; ^Q and ^S are XON/XOFF flow control
+        JP      Z,ESCNO
+        CP      13H
         JP      Z,ESCNO
         OR      A               ; A is known non-zero, so this only clears
         RET                     ; carry - which a CP does NOT do: every CP
@@ -2752,12 +3509,21 @@ SCMENU: CALL    SCTTL           ; cleared screen + banner, every time round
         CALL    CRLF
         LD      HL,MMENU
         CALL    PSTRK
+        LD      A,(PSGONE)      ; one blank line before the notices, however
+        LD      B,A             ; many: 22 rows with both
+        LD      A,(XDIRTY)
+        OR      B
+        CALL    NZ,CRLF
+        LD      A,(PSGONE)      ; a saved port PSOFF had to drop: say why
+        OR      A               ; "none" is showing
+        LD      HL,MPGONE
+        CALL    NZ,PSTR
         LD      A,(XDIRTY)      ; say so while a change is only in memory
         OR      A
-        RET     Z
         LD      HL,MUNSAVE
-        CALL    PSTR
-        RET
+        CALL    NZ,PSTR
+        LD      HL,MCHOIC       ; and the prompt once, after either notice
+        JP      PSTR
 
 ;-----------------------------------------------------------------------
 ; SHPORT - describe the selected port in the words the board's own
@@ -3221,8 +3987,7 @@ SCPASA: LD      A,1
 ; entirely: the firmware knows where its own registers are.)
 ;-----------------------------------------------------------------------
 SCASC0: LD      A,0C0H
-        LD      (PABASE),A
-        CALL    XDIRTS
+        CALL    PABSET
         CALL    CRLF
         LD      HL,MASCC0
         CALL    PSTR
@@ -3240,13 +4005,24 @@ SCASC0: LD      A,0C0H
 ; Nothing is reported because there is nothing to decide; the menu shows the
 ; base in force, and R re-asks with an explanation if anyone wants to see it.
 ;-----------------------------------------------------------------------
+;-----------------------------------------------------------------------
+; PABSET - a new ASCI I/O base from a menu: unsaved, and if the ASCI is the
+; port in force, its patched register operands follow at once - otherwise
+; Settings and V show the new base while the driver addresses the old.
+;-----------------------------------------------------------------------
+PABSET: LD      (PABASE),A
+        CALL    XDIRTS
+        LD      A,(PKIND)
+        CP      PKASCI
+        RET     NZ
+        JP      ASCPAT
+
 ASCAUT: CALL    ASCFND          ; carry set: no HBIOS, or no ASCI unit listed
         RET     C
         LD      HL,PABASE
         CP      (HL)
         RET     Z               ; already right: leave the dirty flag alone
-        LD      (HL),A
-        JP      XDIRTS
+        JP      PABSET
 
 ;-----------------------------------------------------------------------
 ; ASCFND - scan the HBIOS character units for an ASCI one and return the
@@ -3336,8 +4112,7 @@ ASCHB3: LD      A,(HBSCAN)      ; carry clear: A is the unit to use
 ;-----------------------------------------------------------------------
 SCASCR: CALL    ASCFND
         JP      C,SCASRN
-        LD      (PABASE),A
-        CALL    XDIRTS
+        CALL    PABSET
         CALL    CRLF
         LD      HL,MASCGOT
         CALL    PSTR
@@ -3356,7 +4131,7 @@ SCPASB: CALL    HEXASK          ; internal I/O base
         RET     C
         CP      0F0H            ; base+9 must not run off the top of the
         JP      NC,SCPASB       ; I/O space: ask again
-        LD      (PABASE),A
+        CALL    PABSET
         JP      SCPAS2          ; then still ask for the channel
 ;-----------------------------------------------------------------------
 ; SCPASS - a channel has been chosen.  Now decide *how* to reach it.
@@ -3391,8 +4166,7 @@ SCPASS: LD      (PCHAN),A
         CALL    CRLF
         LD      HL,MASCH2
         CALL    PSTR
-        CALL    TWAIT
-        JP      PDONE
+        JP      PDONE           ; which pauses for both messages
 SCPASD: LD      A,PKASCI        ; no firmware here: drive the chip ourselves
         LD      (PKIND),A
         JP      PDONE
@@ -3405,18 +4179,21 @@ SCPAUX: LD      A,PKAUX
         CALL    CRLF
         LD      HL,MAUXW
         CALL    PSTR
-        CALL    TWAIT           ; a caveat worth reading, not flashing past
-        JP      PDONE
+        JP      PDONE           ; which pauses: a caveat worth reading
 
 ;-----------------------------------------------------------------------
 ; PDONE - re-point the vectors at the new selection and show it.
 ;-----------------------------------------------------------------------
 PDONE:  CALL    XDIRTS          ; the port changed but is not on disk yet
+        XOR     A
+        LD      (PSGONE),A      ; a port has been chosen: the notice is done
         CALL    PORTST
         CALL    CRLF
         LD      HL,MPSET
         CALL    PSTR
-        JP      SHPORT
+        CALL    SHPORT
+        JP      TWAIT           ; Settings clears the screen next: let the
+                                ; confirmation be read first
 
 ;-----------------------------------------------------------------------
 ; HEXASK - read a two-digit hex byte.  Returns it in A, or carry set if
@@ -3465,28 +4242,46 @@ HEXBAD: SCF
 ; SCSETT - settings.  Each key toggles and the screen redraws, so the
 ; effect of a keypress is always visible.
 ;-----------------------------------------------------------------------
+;-----------------------------------------------------------------------
+; SLABEL - print the label at HL in the label colour, leaving the value
+; colour set for what follows - as the main menu does.  Without it every
+; Settings label after the first came out in the value colour.
+;-----------------------------------------------------------------------
+SLABEL: LD      A,CLLBL
+        PUSH    HL
+        CALL    CCOL
+        POP     HL
+        CALL    PSTR
+        LD      A,CLVAL
+        JP      CCOL
+
 SCSETT: CALL    CLS
         CALL    CRLF
         LD      A,CLHEAD
         CALL    CCOL
         LD      HL,MSETT
         CALL    PSTR
-        LD      A,CLVAL
-        CALL    CCOL
+        LD      HL,MSMODE
+        CALL    SLABEL
         CALL    SHMODE
         LD      HL,MSPORT       ; the port lives here now, so show it here
-        CALL    PSTR
+        CALL    SLABEL
         CALL    SHPORT
         LD      HL,MSKEY
-        CALL    PSTR
+        CALL    SLABEL
         CALL    SHESC
         CALL    CRLF            ; SHESC names the key and stops there
         LD      HL,MSCLS
-        CALL    PSTR
+        CALL    SLABEL
         CALL    SHCLS
         LD      HL,MSBS
-        CALL    PSTR
+        CALL    SLABEL
         CALL    SHBS
+        LD      HL,MSU8
+        CALL    SLABEL
+        CALL    SHU8
+        LD      A,CLRST
+        CALL    CCOL
         LD      HL,MSETT2
         CALL    PSTRK
 SCSET1: CALL    CIN
@@ -3507,6 +4302,8 @@ SCSET1: CALL    CIN
         JP      Z,CYCCLS
         CP      'D'
         JP      Z,CYCBS
+        CP      'U'
+        JP      Z,TOGU8
         CP      'Q'
         RET     Z
         CP      03H             ; ^C backs out too
@@ -3520,6 +4317,12 @@ DOSLIN: CALL    SCLINE
         JP      SCSETT
 TOGANS: LD      HL,FLTMOD
         CALL    TOGGLE
+        JP      SCSETT
+TOGU8:  LD      HL,U8MOD
+        CALL    TOGGLE
+        XOR     A               ; no half-decoded character carried across
+        LD      (FU8N),A        ; the change of mind
+        LD      (EU8N),A
         JP      SCSETT
 TOGECH: LD      HL,ECHOFL
         CALL    TOGGLE
@@ -3588,6 +4391,16 @@ CYCBS:  LD      A,(BSMOD)
 CYCBS1: LD      (BSMOD),A
         CALL    XDIRTS
         JP      SCSETT
+
+;-----------------------------------------------------------------------
+; SHU8 - name the 8-bit text choice in force.
+;-----------------------------------------------------------------------
+SHU8:   LD      A,(U8MOD)
+        OR      A
+        LD      HL,MU8ASC
+        JP      Z,SHBS1
+        LD      HL,MU8UTF
+        JP      SHBS1
 
 ;-----------------------------------------------------------------------
 ; SHBS - name the backspace choice in force.
@@ -4251,10 +5064,10 @@ MVER:   DB      'EGT8080 v0.7  CP/M 2.2 / CP/M 3  8080',CR,LF,0
 
 MPORT:  DB      'Port: ',0
 MMKEY:  DB      'Keys: ',0
-MMKEY2: DB      ' leaves terminal mode for the menu; then E',CR,LF
+MMKEY2: DB      ' leaves terminal mode for the menu; then M',CR,LF
         DB      '      returns here.',CR,LF,0
 MMODE:  DB      'Mode: ',0
-MPNONE: DB      'none selected - press S then P',0
+MPNONE: DB      'none selected',0
 MPSIO:  DB      'Z80 SIO/2 at ',0
 MPACIA: DB      '6850 ACIA at ',0
 MPHBIO: DB      'RomWBW HBIOS unit ',0
@@ -4267,15 +5080,13 @@ MMASC:  DB      'ASCII (strip escape sequences)',0
 MMECHO: DB      ' +echo',0
 MMCRLF: DB      ' +CR/LF',0
 
-MMENU:  DB      CR,LF
-        DB      '  T  Terminal mode',CR,LF
+MMENU:  DB      '  T  Terminal mode',CR,LF
         DB      '  S  Settings  (serial port, line, display)',CR,LF
         DB      '  U  Upload a file   (XMODEM, to the far end)',CR,LF
         DB      '  D  Download a file (XMODEM, from the far end)',CR,LF
         DB      '  H  Help',CR,LF
         DB      '  V  Save settings into EGT8080.COM',CR,LF
-        DB      '  X  Exit to CP/M',CR,LF
-        DB      CR,LF,'Choice: ',0
+        DB      '  X  Exit to CP/M',CR,LF,0
 
 MPORTS: DB      CR,LF
         DB      '  1  Ethernet Gateway  - its own emulated port, 82/83',CR,LF
@@ -4368,12 +5179,13 @@ MHEXA:  DB      CR,LF,'Address in hex (two digits): ',0
 MPSET:  DB      'Port is now: ',0
 
 MSETT:  DB      'Settings',CR,LF
-        DB      '--------',CR,LF
-        DB      'Mode:     ',0
+        DB      '--------',CR,LF,0
+MSMODE: DB      'Mode:     ',0
 MSPORT: DB      'Port:     ',0
 MSKEY:  DB      'Menu key: ',0
 MSCLS:  DB      'Clear:    ',0
 MSBS:   DB      'Erase:    ',0
+MSU8:   DB      'Text:     ',0
 MSETT2: DB      CR,LF
         DB      '  P  Serial port - which chip, which address',CR,LF
         DB      '  A  ANSI / ASCII output',CR,LF
@@ -4383,16 +5195,16 @@ MSETT2: DB      CR,LF
         DB      '  B  Line settings - baud, bits, parity',CR,LF
         DB      '  C  Clear Screen',CR,LF
         DB      '  D  Backspace key sends: as typed, ^H or DEL',CR,LF
+        DB      '  U  8-bit text in ASCII mode: ASCII or UTF-8',CR,LF
         DB      '  Q  Back  (^C also backs out)',CR,LF
         DB      CR,LF,'Choice: ',0
 MESCAS: DB      'Press the control key you want as the menu key.',CR,LF
         DB      '(^C cancels and keeps the present one.) ',0
 MESCNO: DB      'That key cannot be the menu key.  It has to be a',CR,LF
-        DB      'control key, and not ^C, RETURN, LINEFEED, TAB or',CR,LF
-        DB      'ESC - ^C backs out of these screens, the first',CR,LF
-        DB      'three are ordinary typing, and ESC begins the',CR,LF
-        DB      'arrow-key sequences, so a cursor key would open',CR,LF
-        DB      'the menu.',CR,LF,0
+        DB      'control key, and not one of these: ^C backs out of',CR,LF
+        DB      'these screens; RETURN, LINEFEED, TAB and BACKSPACE',CR,LF
+        DB      'are ordinary typing; ^S and ^Q are flow control;',CR,LF
+        DB      'and ESC begins the arrow-key sequences.',CR,LF,0
 MLINE:  DB      'Line settings',CR,LF
         DB      '-------------',CR,LF,0
 MLRATE: DB      'Rate:     ',0
@@ -4485,14 +5297,17 @@ MCLSOF: DB      'off  (printing terminal - do not clear)',0
 MBSAS:  DB      'as typed  (sent unchanged)',0
 MBSBS:  DB      '^H  (BS - CP/M, WordStar, most BBSes)',0
 MBSDEL: DB      'DEL  (7FH - Unix, Linux, VT100 hosts)',0
+MU8ASC: DB      'ASCII  (high bit stripped)',0
+MU8UTF: DB      'UTF-8  (each character shown as ?)',0
 MANSCL: DB      ESC,'[2J',ESC,'[H',0
 
 MTERM:  DB      'Terminal mode.  Press ',0
 MTERM2: DB      ' for the terminal menu.',CR,LF
         DB      'To return to the main menu, press ',0
-MTERM3: DB      ' then E.',CR,LF,CR,LF,0
+MTERM3: DB      ' then M.',CR,LF,CR,LF,0
 MTEXIT: DB      'Leaving terminal mode.',CR,LF,0
-MESCMN: DB      'Menu: E)xit  H)elp  U)pload  D)ownload',CR,LF
+MTBACK: DB      'Back in the session.',CR,LF,0
+MESCMN: DB      'Menu: M)ain menu  H)elp  U)pload  D)ownload',CR,LF
         DB      '      ',0
 MESCM2: DB      ' again sends ',0
 MESCM3: DB      ' itself.   Choice: ',0
@@ -4510,6 +5325,7 @@ MDEAD2: DB      'Either no serial chip answers at that address,',CR,LF
 MXSFIL: DB      CR,LF,'Send which file? ',0
 MXRFIL: DB      CR,LF,'Receive as which file? ',0
 MXNONAM: DB     'No filename given - nothing done.',CR,LF,0
+MXNODR: DB      'No such drive on this machine - nothing done.',CR,LF,0
 MXNOFIL: DB     CR,LF,'No such file on that drive.',CR,LF,0
 MXEXIST: DB     CR,LF,'That file exists.  Replace it (Y/N)?  The old',CR,LF
         DB      'one is deleted before the transfer starts. ',0
@@ -4527,9 +5343,11 @@ MXBACK: DB      'Back in the session - press a key if the far end',CR,LF
         DB      'is waiting for one.',CR,LF,0
 MXDISK: DB      'Disk full or write failed - transfer stopped.',CR,LF,0
 
-MUNSAVE: DB    CR,LF,'  (changed - press V to keep it for next time)',CR,LF
-        DB      CR,LF,'Choice: ',0
+MUNSAVE: DB    '  (changed - press V to keep it for next time)',CR,LF,0
+MPGONE: DB      '  (the saved port is not on this machine - press S)',CR,LF,0
+MCHOIC: DB      CR,LF,'Choice: ',0
 MSAVED: DB      'Settings saved into EGT8080.COM.',CR,LF,0
+MSAVRO: DB      'Not saved: EGT8080.COM or its disk is read-only.',CR,LF,0
 MSAVERR: DB     'Could not save: EGT8080.COM must be on the current',CR,LF
         DB      'drive under its own name.  Settings still apply',CR,LF
         DB      'for this run.',CR,LF,0
@@ -4555,7 +5373,20 @@ MKEY:   DB      CR,LF,'Press any key. ',0
 MCTRLC: DB      CR,LF,'Press Ctrl-C for the menu.  Anything else you',CR,LF
         DB      'type here is ignored, so a half-typed line cannot',CR,LF
         DB      'run a menu command by accident. ',0
-MHUP:   DB      'Hanging up...',0
+MHUP:   DB      'Hanging up... (^C gives up)',0
+MHASK:  DB      'No call seen this session - hang up anyway? (Y/N) ',0
+MHDONE: DB      ' hung up.',CR,LF,0
+MHUPAB: DB      CR,LF,'Not hung up - the modem did not confirm it, so the'
+        DB      ' call',CR,LF,'may still be up.  X leaves anyway; any'
+        DB      ' other key returns to the menu.',CR,LF,0
+MHUPP:  DB      '+++',0
+MHATH:  DB      'ATH',CR,0
+MHOK:   DB      'OK',0
+MHNOC:  DB      'NO CARRIER',0
+MCONN:  DB      'CONNECT',0
+MNOANS: DB      'NO ANSWER',0
+MNODT:  DB      'NO DIALTONE',0
+MBUSY:  DB      'BUSY',0
 MBYE:   DB      'EGT8080 done.',CR,LF,0
 
 ; Printed on the way out, after the sign-off and before CP/M takes the screen
@@ -4604,18 +5435,14 @@ MHELP2: DB      'Help - using the terminal',CR,LF
         DB      'TAB, BS or BEL - which suits a printing terminal or',CR,LF
         DB      'a console with no cursor addressing: a remote menu',CR,LF
         DB      'drawn with graphics still reads as text.',CR,LF,CR,LF
-        DB      'Settings are saved into EGT8080.COM itself, so a copy',CR,LF
-        DB      'carries them to another disk - the file must be on',CR,LF
-        DB      'the current drive under its own name.',CR,LF,0
+        DB      'Settings are saved into EGT8080.COM itself, and a copy',CR,LF
+        DB      'keeps them; it must be on the current drive.',CR,LF,0
 MHELP3: DB      'Help - two things to know',CR,LF
         DB      '-------------------------',CR,LF,CR,LF
-        DB      'CP/M AUX: has no way to ask whether a byte is',CR,LF
-        DB      'waiting - the OS offers no such call - so EGT8080',CR,LF
-        DB      'reads one byte ahead.  This family therefore cannot',CR,LF
-        DB      'receive a literal ^Z, and on real CP/M 2.2 the read',CR,LF
-        DB      'waits instead of returning.  Against the gateway it',CR,LF
-        DB      'works well; on real hardware prefer the family that',CR,LF
-        DB      'matches your serial chip.',CR,LF,CR,LF
+        DB      'CP/M AUX: on CP/M 2.2 cannot say whether a byte is',CR,LF
+        DB      'waiting, so EGT8080 reads one ahead: no literal ^Z, and',CR,LF
+        DB      'on real 2.2 hardware the read waits.  CP/M 3 can ask.',CR,LF
+        DB      'On real hardware prefer the family for your chip.',CR,LF,CR,LF
         DB      'The Z180 ASCI registers live inside the CPU, and',CR,LF
         DB      'the block moves.  On a RomWBW machine EGT8080 asks',CR,LF
         DB      'the firmware where it is; otherwise press C for C0',CR,LF
@@ -4646,7 +5473,9 @@ VPOUT:  JP      0               ; port output
 
 CPMVER: DB      0               ; BDOS version, from CONSET
 FSTATE: DB      0               ; inbound escape-sequence state
+FU8N:   DB      0               ; ...its UTF-8 bytes owed (FUTF8: HL+1)
 ESTATE: DB      0               ; local-echo escape-sequence state
+EU8N:   DB      0               ; ...and the echo stream's
 SENDCH: DB      0               ; byte in flight in PSEND
 PTRIES: DB      0               ; PSEND give-up counter
 PDEAD:  DB      0               ; set when the transmitter never freed
@@ -4674,7 +5503,28 @@ HBBASE: DB      0               ; base I/O address it reported
 HBSCAN: DB      0               ; unit being listed / scanned
 HBWANT: DB      0               ; ASCI channel being looked for
 HBMAX:  DB      0               ; units the firmware says it has (menu cap 4)
-XHCNT:  DB      0               ; drain attempts left while hanging up
+XPBYT:  DW      0               ; XPURGE: bytes it may still swallow
+XPSLOW: DB      0               ; ...and lone (trickle) bytes
+XPABT:  DB      0               ; an abort key XPURGE read, for XCHKAB
+PSGONE: DB      0               ; PSOFF dropped the saved port at startup
+XCANN:  DB      0               ; CANs in a row at a protocol wait
+XEOTN:  DB      0               ; an EOT already NAKed in this receive
+XRGOT1: DB      0               ; a block has arrived in this receive
+XCURD:  DB      0               ; the current drive, while XFNOK tests one
+CTTST:  DB      0               ; CTTYPE: what the typed line has begun with
+ATPEND: DB      0               ; an AT line typed, its answer not yet seen
+TLCNT:  DB      0               ; port bytes left before the keyboard's turn
+CSUP    EQU     1               ; CALLST: the modem said CONNECT
+CSDOWN  EQU     2               ; ...or NO CARRIER, BUSY, NO ANSWER, NO DIALTONE
+CALLST: DB      0               ; 0 = not known yet
+CTMAX   EQU     12              ; longest result line worth keeping
+CTLINE: DS      CTMAX           ; the line terminal mode is reading now
+CTLEN:  DB      0FFH            ; its length; 0FFH = none until an LF
+XHMAX   EQU     12              ; longest result line worth comparing
+XHLINE: DS      XHMAX           ; the reply line being read while hanging up
+XHLEN:  DB      0               ; its length, or 0FFH for "too long"
+XHTGT1: DW      0               ; the two replies that count as done
+XHTGT2: DW      0
 AUXHLD: DB      0               ; byte read ahead by the AUX status call
 AUXFLG: DB      0               ; non-zero while AUXHLD holds a byte
 

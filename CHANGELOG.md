@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **EGT80 refuses an 8080 with a message** instead of hanging the machine:
+  it tells the CPUs apart with 8080-only code before its first Z80
+  instruction, names EGT8080 as the one to run, and returns to CP/M.
+- **EGT80/EGT8080 Settings `U`: 8-bit text in ASCII mode.**  *ASCII* (the
+  default) strips the high bit as parity, as before; *UTF-8* shows each
+  character as one `?`, so no UTF-8 byte can act as a CR or a bell.
+
+### Changed
+
+- **EGT80/EGT8080 hang up the Hayes way with no timing.**  `+++`, wait for
+  the modem's `OK` line, `ATH`, wait for `OK` or `NO CARRIER`; `^C` gives up
+  at any step.  Terminal mode follows the call from the modem's own result
+  lines (and an `AT` line answered `OK`), so `X` leaves at once after the far
+  end hangs up, and asks before hanging up when no call has been seen.  The
+  old loop-count guards held "Hanging up..." for over a minute on a 2 MHz
+  AltairDuino.
+- The terminal-mode menu's `E)xit` is now `M)ain menu` (`E` still works).
+
+### Fixed
+
+- EGT80/EGT8080: the line drain after a transfer could never end on a
+  talkative far end; XMODEM now needs two CANs, NAKs a first EOT, answers ^C
+  within a poll rather than a timeout, and NAKs (not `C`) on a mid-transfer
+  timeout; the ASCII filter swallows `ESC ( B`, OSC/DCS strings and other
+  multi-byte escapes whole and lets CAN/SUB abandon a sequence; a saved
+  HBIOS or ASCI port no longer crashes another machine at startup; an empty
+  bus (status FFh) reports a dead port; the 6850 uses the divider from
+  Settings; CP/M 3 AUX no longer blocks; saving to a read-only file or disk,
+  or naming a drive CP/M 3 lacks, gives a message instead of a warm boot;
+  "Choice:" once; help pages 2 and 3 fit 24 rows (the screen-fit test missed
+  them over a `;` inside quotes).
+
 ## [1.1.0] - 2026-11-24
 
 ### Added

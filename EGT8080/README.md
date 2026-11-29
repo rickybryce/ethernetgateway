@@ -309,7 +309,10 @@ the gateway returns for "nothing waiting" as not-ready. Two consequences, both
 documented in the program's own help: this family cannot receive a literal `^Z`,
 and on real CP/M 2.2 hardware (where the read blocks) the status call waits
 rather than returning. It works well against the gateway; on real hardware prefer
-the family that matches the serial chip.
+the family that matches the serial chip. **CP/M 3 does have the calls** — BDOS 7
+and 8, AUX input and output status — and there EGT80 asks before it reads or
+writes, so neither blocks and `^Z` is ordinary data. That path is reasoned, not
+run: the gateway's emulator is CP/M 2.2.
 
 **RomWBW HBIOS** is checked before it is accepted: a RomWBW system puts a `JP` at
 the `RST 8` vector, so the absence of one is a reliable "not a RomWBW machine".
@@ -460,13 +463,15 @@ clear-screen dialect is a separate setting, and defaults to the ADM-3A `^Z` to
 match — see below.)
 
 **The terminal-mode menu deliberately does not offer Settings.** The menu key
-gets you `E)xit`, `H)elp`, `U)pload` and `D)ownload`, and that is all. Settings
+gets you `M)ain menu`, `H)elp`, `U)pload` and `D)ownload`, and that is all. Settings
 used to be on it and did not work: the settings screen drew, but keystrokes were
 still going to the remote, so nothing could be selected and the way out was not
 obvious. Transfers belong on this menu because the whole point is to dial, ask
 the far end for a file, and fetch it without dropping the line. Settings do not:
-they are a sit-down task, and `E` returns to the main menu where `S` works
-properly. Removing the option is better than a settings screen that ignores you.
+they are a sit-down task, and `M` returns to the main menu where `S` works
+properly. (`E` still works too: it was the key when this read `E)xit`, a word
+that sounded like leaving the program.) Removing the option is better than a
+settings screen that ignores you.
 
 **The menus are coloured, and switch themselves off.** Headings are cyan,
 labels cyan with amber values, and the key letter in every menu line is
@@ -518,6 +523,30 @@ would cost more memory than the whole transfer routine and buy nothing.
 key — leaving terminal mode doesn't hang up, so the usual sequence is to dial,
 tell the far end what you want, then press the menu key and `U`/`D`. A dot marks
 each block and a `?` each retry.
+
+## Hanging up
+
+`X` hangs up before it leaves, the Hayes way: `+++`, then `ATH`. **Nothing in it
+is timed.** It sends `+++` and waits for the modem's `OK` line, which a Hayes modem
+sends only once its guard time (S12) has passed after the third `+`; then `ATH`,
+and it waits for `OK` or `NO CARRIER`. Only a whole result line counts, so `OK`
+inside the far end's text (`BOOK`) cannot pass for one. The silence the modem
+needs *before* `+++` is the time spent at the main menu, where nothing is sent to
+the port. If the modem never answers — no modem, a dead port, `ATQ1`, or `+++`
+sent too soon after typing — `^C` gives up at once, says the call may still be
+up, and offers `X` to leave anyway or any other key for the menu.
+
+**And when the call is already down it does not ask at all.** Terminal mode
+watches the modem's own result lines go by — `CONNECT` means a call is up;
+`NO CARRIER`, `BUSY`, `NO ANSWER` and `NO DIALTONE` mean none is — counting a
+line only from an LF to the next CR, as Hayes formats them. After the far end
+hangs up first, the usual way a session ends, `X` leaves at once: a modem in
+command mode takes `+++` as typing and would never answer it. Until the modem
+has said either, `X` asks it anyway.
+
+It used to be timed in loop counts sized for an 18 MHz SC126. On a 2 MHz
+AltairDuino that held "Hanging up..." for over a minute, and minutes more on a
+port that never came ready. A poll count is not a clock; the modem's replies are.
 
 ## A further pass found four more
 

@@ -213,6 +213,13 @@ MUST_REJECT = [
     'LD      A,I', 'LD      R,A', 'EXX', "EX      AF,AF'",
     'ADC     HL,BC', 'SBC     HL,DE', 'NEG', 'IM      1', 'RETI', 'RETN',
     'RLD', 'RRD', 'LD      SP,IX',
+    # The form that hid among a hundred 8080 LDs, and its siblings: the
+    # miss this checker was written to make impossible must stay in its
+    # own self-test.
+    'LD      (1234H),DE', 'LD      (1234H),BC', 'LD      (1234H),SP',
+    # Z180-only: the ASCI driver's instructions, should one ever be
+    # written as a mnemonic rather than laid down with DB.
+    'IN0     A,(12H)', 'OUT0    (12H),A', 'MLT     BC', 'TST     A',
 ]
 
 MUST_ACCEPT = [

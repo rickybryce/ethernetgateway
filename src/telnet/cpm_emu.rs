@@ -4243,8 +4243,8 @@ mod egt80_tests {
         // there were two, which is exactly the mistake that would otherwise
         // pin each binary against the other one's hash and pass.
         const PINNED: &[(&str, &str)] = &[
-            ("EGT8080.COM", "726230ebd35cce6bb69f72c2d4fdc4ffa1049e69e05a109912d968409bf000d6"),
-            ("EGT80.COM", "fe595e643218d14154089a577cf513c14802384fee43f69fb799318feded0795"),
+            ("EGT8080.COM", "ab249503ae26cfc8d0656a7e1ea91487bae4d8aa6f3d558f5e3dfec53c1819a1"),
+            ("EGT80.COM", "f7d561ae015d4ed06846ea7b697f635a50a2944500937daeeb4d6160ac089ecb"),
         ];
 
         for ((name, bytes), (pin_name, pinned)) in BUNDLED_TERMINALS.iter().zip(PINNED) {
@@ -4337,7 +4337,7 @@ mod egt80_tests {
 
         let mut terminated = false;
         for line in src.lines() {
-            let body = line.split(';').next().unwrap_or("");
+            let body = strip_asm_comment(line);
             let ends_with_zero = |operands: &str| {
                 let t = operands.trim().trim_end_matches(',');
                 t == "0" || t.ends_with(",0")
@@ -4375,6 +4375,25 @@ mod egt80_tests {
     /// Render one `DB` operand list the way the console would see it: quoted
     /// runs verbatim, and the `CR`/`LF` symbols as the bytes they equate to.
     /// Anything else (a numeric byte, a `0` terminator) contributes no width.
+    /// The code part of an assembler line: everything before the first `;`
+    /// that is NOT inside a quoted string.
+    ///
+    /// A plain `split(';')` cut `DB 'interrupts it; pressing',CR,LF` at the
+    /// semicolon in the text, losing the line's CR,LF - so the screen-fit
+    /// check counted help pages two and three a row or two short, and both
+    /// passed while their headings scrolled off a 24-row terminal.
+    fn strip_asm_comment(line: &str) -> &str {
+        let mut quoted = false;
+        for (i, c) in line.char_indices() {
+            match c {
+                '\'' => quoted = !quoted,
+                ';' if !quoted => return &line[..i],
+                _ => {}
+            }
+        }
+        line
+    }
+
     fn render_db(operands: &str) -> String {
         let mut out = String::new();
         let mut rest = operands;

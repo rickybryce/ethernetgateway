@@ -5,7 +5,7 @@ WHY THIS IS A SCRIPT AND NOT A HAND-MAINTAINED SECOND FILE
 ----------------------------------------------------------
 
 Two sources were chosen over conditional assembly, and the cost of that
-choice is drift: EGT80.Z80 is 4,540 lines, it gets edited, and a second
+choice is drift: EGT80.Z80 is about 5,000 lines, it gets edited, and a second
 copy would quietly stop matching it.  So the second copy is *derived*.
 Edit EGT80.Z80, run `make port`, and the 8080 build is the same program
 again.  Anything genuinely different between the two lives here, as a
@@ -19,20 +19,25 @@ property the EGT80 build exists to keep.
 WHAT THE 8080 CANNOT DO, MEASURED
 ---------------------------------
 
-A census of EGT80.Z80 at instruction position finds exactly four things
-outside the 8080's instruction set, and nothing else - no IX/IY, no
-shadow registers, no DJNZ, no RES/SET/SLA/SRL, no block I/O:
+A census of EGT80.Z80 at instruction position finds these things outside
+the 8080's instruction set, and nothing else - no IX/IY, no shadow
+registers, no DJNZ, no RES/SET/SLA/SRL, no block I/O (counts drift as the
+source grows; the forms do not):
 
-    JR cc,label / JR label   312   ->  JP cc,label / JP label
+    JR cc,label / JR label   ~400  ->  JP cc,label / JP label
+    IN A,(C) / OUT (C),A      ~17  ->  IN/OUT (n) with the port patched in
     BIT 7,A                    2   ->  OR A + JP M  (see below)
     LD (nn),DE                 2   ->  EX DE,HL + LD (nn),HL
     LDIR                       1   ->  a copy loop
     DB 0EDH,4CH (MLT BC)       1   ->  removed with the Z180 probe
 
-That fourth line is the reason check8080.py exists.  A census by
-MNEMONIC finds the first, second, fourth and fifth and reports "nothing
-else" - `LD (nn),DE` hides among a hundred 8080 `LD`s.  A check by
-instruction FORM found it in the first run.
+plus one block removed whole: the 8080 refusal at BEGIN, which this build
+exists to make unnecessary.
+
+`LD (nn),DE` is the reason check8080.py exists.  A census by MNEMONIC
+finds the rest and reports "nothing else" - `LD (nn),DE` hides among a
+hundred 8080 `LD`s.  A check by instruction FORM found it in the first
+run.
 
 The mnemonics stay Zilog and the assembler stays SLR Z80ASM: what has to
 be in the 8080's set is the *opcodes emitted*, not the words used to
@@ -45,8 +50,10 @@ TWO FLAG FACTS THAT COULD HAVE SPOILED THE PORT, BOTH CHECKED
 -------------------------------------------------------------
 
 * **Parity.** The 8080's P flag is parity where the Z80's P/V is
-  overflow.  There is no `JP PE` or `JP PO` anywhere in EGT80.Z80, so
-  the difference never arises.
+  overflow.  EGT80.Z80 has exactly one `JP PE`, and it USES the
+  difference: the 8080 refusal at BEGIN tells the CPUs apart by it.
+  That block is removed from this build; nothing else tests PE or PO,
+  so the difference never arises in code that EGT8080 runs.
 * **DAA.** PHEXD does `AND 0FH / ADD A,90H / DAA / ADC A,40H / DAA`,
   the hex-digit-to-ASCII trick.  DAA differs between the two CPUs only
   after a *subtraction* - the Z80's N flag makes it adjust downward -
@@ -104,7 +111,14 @@ def rewrite_jr(lines):
 # it is looking at.  `EGT80   ` is the FCB filename field, which is
 # exactly eight characters wide - it gets its own rule below, because
 # renaming it here would produce a ten-character field.
-KEEP_LITERAL = ("EGT80CFG", "EGT80   ")
+#
+# The last three are the 8080 refusal in BEGIN.  That whole block is removed
+# from this build by the "8080 refusal" rule below, and the rule matches
+# the text as EGT80.Z80 writes it - so these must reach the rule unrenamed.
+KEEP_LITERAL = ("EGT80CFG", "EGT80   ",
+                "This computer has an 8080 processor, and EGT80",
+                "Run EGT8080 instead: it does everything EGT80 does on",
+                "(A machine that can switch to a Z80 runs EGT80 in")
 
 
 def rename_in_strings(text):
@@ -131,7 +145,9 @@ def rename_in_strings(text):
             if body in KEEP_LITERAL or 'EGT80' not in body:
                 return m.group(0)
             renamed += 1
-            return "'" + body.replace('EGT80', 'EGT8080') + "'"
+            # Not followed by 80: an "EGT8080" already in the Z80 source's
+            # text must stay one, not become "EGT808080".
+            return "'" + re.sub(r'EGT80(?!80)', 'EGT8080', body) + "'"
 
         new = re.sub(r"'([^']*)'", fix, line) if re.search(r'\bDB\b', line) else line
         if len(new.rstrip()) > 80:
@@ -222,22 +238,62 @@ def port_io_rules():
 
 SUBSTITUTIONS = [
     (
+        # EGT80 refuses an 8080 at BEGIN, with 8080-only code, because on
+        # an 8080 its first JR would hang the machine silently.  This build
+        # IS the answer that refusal gives, so the check goes - otherwise
+        # EGT8080 would turn away the very processor it exists for.  Only
+        # its BPRSTR equate stays behind, unused, and it emits no bytes.
+        """;-----------------------------------------------------------------------
+; CPU check - refuse an 8080 before the first Z80 instruction runs.
+;
+; Everything from here to CPUOK is 8080 code on purpose.  On an 8080 the
+; Z80's JR is a NOP followed by its offset run as an opcode, and an ED
+; prefix is an undocumented CALL, so the very next routine would hang
+; the machine with nothing on the screen.  Measured on an AltairDuino
+; left in 8080 mode: EGT80 locked up at once, EGT8080 ran.
+;
+; INC 7FH -> 80H tells the two apart: the Z80's P/V flag is overflow
+; (set, so PE), the 8080's P flag is parity (80H has one bit, so PO).
+; BDOS 9 prints, because the console path (CONSET) is not chosen yet.
+; EGT8080 has no use for this, and port8080.py removes the whole block.
+;-----------------------------------------------------------------------
+        LD      A,7FH
+        INC     A
+        JP      PE,CPUOK        ; overflow: a Z80 (or Z180)
+        LD      DE,M8080
+        LD      C,BPRSTR
+        CALL    BDOS
+        JP      WBOOT           ; back to CP/M; nothing has been touched
+M8080:  DB      CR,LF,'This computer has an 8080 processor, and EGT80'
+        DB      ' needs a Z80.',CR,LF
+        DB      'Run EGT8080 instead: it does everything EGT80 does on'
+        DB      ' an 8080.',CR,LF
+        DB      '(A machine that can switch to a Z80 runs EGT80 in'
+        DB      ' that mode.)'
+        DB      CR,LF,'$'
+CPUOK:  CALL    CONSET          ; choose the console I/O path""",
+        """        CALL    CONSET          ; choose the console I/O path""",
+        "8080 refusal",
+    ),
+    (
         # ACINIT writes two control bytes to one port, so both operands
         # are patched from the one address before either runs.
-        """ACINIT: LD      A,(PBASE)
+        """        LD      E,A
+        LD      A,(PBASE)
         LD      C,A
         LD      B,0
         LD      A,03H           ; master reset
         OUT     (C),A
-        LD      A,15H           ; 8N1, /16 clock, receive interrupt off
+        LD      A,E             ; then the control word
         OUT     (C),A
         RET""",
-        """ACINIT: LD      A,(PBASE)
+        """        LD      E,A
+        LD      A,(PBASE)
         LD      (IOP13+1),A     ; one port, two writes: both operands are
         LD      (IOP14+1),A     ; patched before either instruction runs
         LD      A,03H           ; master reset
 IOP13:  OUT     (0),A
-        LD      A,15H           ; 8N1, /16 clock, receive interrupt off
+        LD      A,E             ; then the control word
 IOP14:  OUT     (0),A
         RET""",
         "ACINIT port writes",
@@ -413,9 +469,12 @@ PSSETO: LD      (VPOST+1),HL
 ; "no ED byte anywhere in the image" is a stronger claim than this build
 ; makes, and counting the bytes is how you find that out.
 ;
-; What differs from EGT80.Z80, and nothing else does: JR became JP, two
-; BIT 7,A became OR A + JP M, the one LDIR became a copy loop, and the
-; Z180 probe answers "no" without asking.  That probe is MLT BC, an
+; What differs from EGT80.Z80, and nothing else does: JR became JP,
+; IN A,(C)/OUT (C),A became IN/OUT (n) with the port patched in, two
+; BIT 7,A became OR A + JP M, two LD (nn),DE became EX DE,HL + LD (nn),HL,
+; the one LDIR became a copy loop, EGT80 became EGT8080 in the text, the
+; 8080 refusal at the start is gone, and the Z180 probe answers "no"
+; without asking.  That probe is MLT BC, an
 ; ED-prefixed instruction, and on a true 8080 an ED byte is an
 ; undocumented CALL - it would not fail, it would jump into the weeds.
 ;
