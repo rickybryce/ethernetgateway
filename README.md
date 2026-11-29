@@ -14,6 +14,8 @@ old machines see. PETSCII (Commodore 64), ANSI and ASCII terminals are all
 supported, and an optional **master/slave** mode extends one gateway's serial
 ports to another over SSH. It is designed for a local network.
 
+![How Ethernet Gateway connects a vintage computer to the network: an RS-232 cable or a USB-to-TTL serial adapter to a Raspberry Pi or PC running the gateway, and from there to telnet BBSes, SSH hosts and other machines](web/gatewayimage.webp)
+
 ![Ethernet Gateway](web/screenshot.png)
 
 **[User Manual](https://github.com/rickybryce/ethernetgateway/blob/master/usermanual.pdf)**
