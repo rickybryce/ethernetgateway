@@ -5,6 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Punter C1 Protocol Reference &mdash; Ethernet Gateway v1.1.2</title>
     <meta name="description" content="Step-by-step reference for the Ethernet Gateway Punter C1 (&quot;New Punter&quot;) implementation: the 7-byte block header, the dual additive + cyclic checksums, the size-of-next-block field, the GOO/BAD/ACK/S-B/SYN handshake, the two-phase (type block then data blocks) transfer, the end-off, and bad-block recovery &mdash; for both downloads (gateway sends) and uploads (gateway receives) to Commodore terminals like CCGMS, Novaterm, and StrikeTerm.">
+    <link rel="icon" type="image/png" href="eglogobrightsmall.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:ital,wght@0,400;0,500;0,600;1,400&display=swap" rel="stylesheet">
     <style>
         :root {
             --green: #33ff33;
@@ -537,6 +541,207 @@
             .author-block { flex-direction: column; text-align: center; }
         }
     </style>
+    <style id="eg-theme">
+        /* ==== Site theme (matches index.html) ====
+           Appended after the page's own rules: it redefines the colour
+           variables those rules already use (taken from the site images: navy
+           #012041, yellow #fed609, sky blue #5ca9f4) and restyles the shared
+           chrome.  Page-specific layout above it is left alone. */
+        :root {
+            --green: #6ee7a0;
+            --cyan: #5ca9f4;
+            --yellow: #fed609;
+            --white: #eef3fb;
+            --amber: #ffc94a;
+            --magenta: #f0a6ff;
+            --red: #ff7a7a;
+            --dim: #a9bdd8;
+            --bg: #011a35;
+            --bg-dark: #011a35;
+            --bg-light: #04274d;
+            --border: #0f3a6b;
+            --border-bright: #2f6fb8;
+            --link: #7cc0ff;
+            --inset: #00142b;
+            --code: #ffe58a;
+            --mono: 'IBM Plex Mono', ui-monospace, 'Cascadia Mono', Menlo, Consolas, monospace;
+            --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+            --gutter: max(24px, calc((100% - 1072px) / 2));
+        }
+
+        body {
+            background: var(--bg);
+            color: var(--white);
+            font-family: var(--sans);
+            font-size: 17px;
+            line-height: 1.65;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        .page { max-width: none; border: none; background: transparent; }
+
+        /* ---- Top bar ---- */
+        .topbar {
+            position: sticky; top: 0; z-index: 10;
+            background: rgba(1, 26, 53, 0.92);
+            backdrop-filter: blur(8px);
+            border-bottom: 1px solid var(--border);
+            padding: 0 var(--gutter);
+            display: flex; align-items: center; justify-content: space-between;
+            gap: 16px; min-height: 60px;
+        }
+        .topbar .brand {
+            font-family: var(--mono); font-weight: 600; color: var(--white);
+            letter-spacing: 0.5px; white-space: nowrap; text-decoration: none;
+        }
+        .topbar .brand .cursor { color: var(--yellow); margin-left: 6px; }
+        .topbar nav { display: flex; gap: 4px; flex-wrap: wrap; }
+        .topbar nav a {
+            font-family: var(--mono); font-size: 14px; color: var(--dim);
+            padding: 6px 10px; border-radius: 6px; text-decoration: none;
+        }
+        .topbar nav a:hover { color: var(--white); background: var(--bg-light); }
+
+        /* ---- Page header ---- */
+        .site-header {
+            text-align: left;
+            padding: 44px var(--gutter) 28px;
+            border-bottom: none;
+            background:
+                radial-gradient(ellipse at 85% 0%, rgba(92, 169, 244, 0.16), transparent 60%),
+                var(--bg);
+        }
+        .site-header .eyebrow {
+            font-family: var(--mono); font-size: 13px; letter-spacing: 2px;
+            text-transform: uppercase; color: var(--cyan); margin: 0 0 10px;
+        }
+        .site-header h1 {
+            font-family: var(--mono); font-weight: 600; font-size: 38px;
+            line-height: 1.15; letter-spacing: -0.5px; text-transform: none;
+            color: var(--white); text-shadow: none;
+        }
+        .hdr-version {
+            display: inline-block; font-family: var(--mono); font-size: 13px;
+            letter-spacing: 0; text-transform: none; color: var(--cyan);
+            background: transparent; border: 1px solid rgba(92, 169, 244, 0.5);
+            border-radius: 999px; padding: 2px 10px; margin: 0 0 16px;
+        }
+        .hdr-badges { justify-content: flex-start; margin-top: 18px; gap: 8px; }
+        .hdr-badge {
+            font-family: var(--mono); font-size: 12.5px; letter-spacing: 0;
+            text-transform: none; color: var(--dim); background: var(--bg-light);
+            border: 1px solid var(--border); border-radius: 999px; padding: 2px 12px;
+        }
+
+        /* ---- In-page nav ---- */
+        .site-nav {
+            justify-content: flex-start;
+            background: transparent;
+            border-top: 1px solid var(--border);
+            border-bottom: 1px solid var(--border);
+            padding: 8px var(--gutter);
+            gap: 2px;
+        }
+        .site-nav a {
+            font-family: var(--mono); font-size: 13.5px; letter-spacing: 0;
+            text-transform: none; color: var(--dim); padding: 5px 10px;
+            border-radius: 6px;
+        }
+        .site-nav a:hover { color: var(--white); background: var(--bg-light); }
+        .site-nav a:first-child { color: var(--yellow); }
+
+        /* ---- Content ---- */
+        .body-content { padding: 8px var(--gutter) 56px; }
+        .section { margin-top: 44px; }
+        .divider, hr { border: none; border-top: 1px solid var(--border); margin: 44px 0 0; }
+
+        .section-title {
+            font-family: var(--mono); font-weight: 600; font-size: 26px;
+            line-height: 1.25; letter-spacing: 0; text-transform: none;
+            text-align: left; color: var(--white);
+            border: none; padding: 0; margin-bottom: 12px;
+        }
+        .section-title::before { content: "> "; color: var(--yellow); }
+        .section > .intro { text-align: left; color: var(--dim); font-size: 1em; max-width: 52em; }
+
+        h2, h3 { font-family: var(--mono); text-transform: none; letter-spacing: 0; text-shadow: none; }
+
+        .cat {
+            font-family: var(--mono); font-size: 12.5px; letter-spacing: 1.5px;
+            color: var(--yellow); background: transparent;
+            border: 1px solid rgba(254, 214, 9, 0.4); border-radius: 999px;
+            padding: 2px 12px;
+        }
+
+        p, li { color: var(--white); }
+        .dim-text, .section > p.dim-text { color: var(--dim); }
+
+        .body-content a, .site-footer a { color: var(--link); text-decoration: none; }
+        .body-content a:hover, .site-footer a:hover { color: var(--link); text-decoration: underline; }
+
+        code {
+            font-family: var(--mono); font-size: 0.88em; color: var(--code);
+            background: var(--inset); border: 1px solid var(--border);
+            border-radius: 4px; padding: 1px 5px;
+        }
+        pre {
+            background: #00101f; border: 1px solid var(--border);
+            border-radius: 8px; font-family: var(--mono); font-size: 15px;
+        }
+        pre code { color: var(--green); background: none; border: none; padding: 0; font-size: 1em; }
+
+        .data-table th, th {
+            font-family: var(--mono); font-size: 14px; letter-spacing: 0;
+            background: var(--bg-light); color: var(--yellow); border-color: var(--border);
+        }
+        .data-table td, td { border-color: var(--border); }
+        .data-table tr:hover td, tr:hover td { background: rgba(92, 169, 244, 0.06); }
+
+        .compat-card, .instructions {
+            background: var(--bg-light); border: 1px solid var(--border); border-radius: 8px;
+        }
+        .compat-card h3, .instructions h3 {
+            font-family: var(--mono); text-transform: none; letter-spacing: 0;
+            color: var(--white); border-bottom-color: var(--border);
+        }
+        .compat-card h3 a { color: var(--link); }
+        .compat-card p, .compat-card li { color: var(--dim); }
+
+        .callout {
+            background: var(--bg-light); color: var(--dim);
+            border: 1px solid var(--border); border-left: 3px solid var(--amber);
+            border-radius: 0 8px 8px 0;
+        }
+        .callout-info { border-color: var(--border); border-left-color: var(--cyan); }
+        .callout-warn { border-color: var(--border); border-left-color: var(--red); }
+        .callout-tip  { border-color: var(--border); border-left-color: var(--green); }
+
+        .menu-block {
+            background: #00101f; border: 1px solid var(--border-bright);
+            border-radius: 8px; font-family: var(--mono); font-size: 15px;
+        }
+
+        /* ---- Footer ---- */
+        .site-footer {
+            text-align: left; background: transparent; color: var(--dim);
+            font-size: 14px; border-top: 1px solid var(--border);
+            padding: 24px var(--gutter) 40px;
+        }
+
+        @media (max-width: 900px) {
+            body { font-size: 16px; }
+            .site-header { padding-top: 32px; }
+            .site-header h1 { font-size: 28px; letter-spacing: 0; }
+            .section-title { font-size: 21px; }
+        }
+        @media (max-width: 600px) {
+            :root { --gutter: 16px; }
+            .topbar { flex-direction: column; align-items: flex-start; gap: 4px; padding-top: 10px; padding-bottom: 8px; }
+            .topbar nav { margin-left: -10px; }
+            .topbar nav a { font-size: 13px; padding: 4px 8px; }
+            .site-nav a { font-size: 12.5px; padding: 4px 8px; }
+        }
+    </style>
 </head>
 <body>
     <div class="page">
@@ -544,14 +749,20 @@
         <!-- ══════════════════════════════════════════════════ -->
         <!-- HEADER                                            -->
         <!-- ══════════════════════════════════════════════════ -->
+        <header class="topbar">
+            <a class="brand" href="index.html">ETHERNET&nbsp;GATEWAY<span class="cursor">_</span></a>
+            <nav>
+                <a href="index.html#about">About</a>
+                <a href="index.html#download">Download</a>
+                <a href="index.html#references">Docs</a>
+                <a href="https://github.com/rickybryce/ethernetgateway">GitHub</a>
+            </nav>
+        </header>
+
         <header class="site-header">
-            <div class="header-photos">
-                <img src="ricky.png" alt="Author: Ricky Bryce" class="sysop-photo">
-                <img src="ethernetgatewaylogo.png" alt="Ethernet Gateway" class="logo-photo">
-            </div>
-            <h1>Ethernet Gateway</h1>
-            <p class="hdr-tagline">Punter C1 Protocol Reference</p>
             <div class="hdr-version">v1.1.2</div>
+            <p class="eyebrow">Ethernet Gateway &middot; Reference</p>
+            <h1>Punter C1 Protocol Reference</h1>
             <div class="hdr-badges">
                 <span class="hdr-badge">Punter C1</span>
                 <span class="hdr-badge">Dual Checksum</span>
@@ -565,7 +776,7 @@
         <!-- NAV                                               -->
         <!-- ══════════════════════════════════════════════════ -->
         <nav class="site-nav">
-            <a href="index.html">&laquo; User Manual</a>
+            <a href="index.html">&laquo; Home</a>
             <a href="#overview">Overview</a>
             <a href="#block">Block Format</a>
             <a href="#checksums">Checksums</a>
@@ -1071,7 +1282,7 @@ for b in bytes[4..end]:
         <footer class="site-footer">
             Ethernet Gateway v1.1.2 &mdash; &copy; 2026 Ricky Bryce &mdash;
             Licensed under GPL-3.0-or-later &mdash;
-            <a href="index.html">User Manual</a>
+            <a href="index.html">Home</a>
         </footer>
     </div>
 </body>
