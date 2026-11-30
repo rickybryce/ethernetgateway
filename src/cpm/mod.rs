@@ -1171,6 +1171,13 @@ pub fn service_disk_bdos(cpm: &mut Cpm, fs: &mut CpmFs, func: u8) -> Option<u8> 
             Some(if fs.delete(&fcb) > 0 { 0x00 } else { 0xFF })
         }
         20 => Some(with_fcb(cpm, |cpm, fcb| {
+            if fcb.enter_next_extent() {
+                // The BDOS opens the next extent here, so `rc` describes
+                // it, as Open (15) has it.
+                let total = fs.file_size_records(fcb).unwrap_or(0);
+                let start = fcb.seq_record();
+                fcb.rc = total.saturating_sub(start).min(128) as u8;
+            }
             let rec = fcb.seq_record();
             match fs.read_record(fcb, rec) {
                 Ok(Some(buf)) => {
@@ -1182,6 +1189,7 @@ pub fn service_disk_bdos(cpm: &mut Cpm, fs: &mut CpmFs, func: u8) -> Option<u8> 
             }
         })),
         21 => Some(with_fcb(cpm, |cpm, fcb| {
+            fcb.enter_next_extent();
             let rec = fcb.seq_record();
             let dma = cpm.read_block(fs.dma(), 128);
             let mut data = [0u8; 128];

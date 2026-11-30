@@ -2435,6 +2435,150 @@ fn test_two_arrow_presses_are_not_a_way_out() {
     assert!(!esc.press(c.at(8)));
 }
 
+/// **ESC, then an arrow key, is an edit -- not a way out.**  The reported
+/// case: ESC to leave `vi`'s insert mode, then Up a moment later.  That is two
+/// ESCs in a row inside the window, so the old rule ended the session and
+/// left the arrow's `[A` for the next menu.  The second ESC is now held for
+/// what follows it, and a `[` (or `O`, an application-mode arrow) releases it.
+#[test]
+fn test_esc_then_an_arrow_key_stays_in_the_gateway() {
+    for intro in *b"[O" {
+        let c = EscClock::new();
+        let mut esc = EscHold::new();
+        assert_eq!(esc.key(0x1B, false, c.at(0)), EscStep::Pass, "a lone ESC goes at once");
+        assert_eq!(esc.key(0x1B, false, c.at(200)), EscStep::Hold, "the would-be pair waits");
+        assert!(esc.held_until().is_some());
+        assert_eq!(
+            esc.key(intro, false, c.at(202)),
+            EscStep::Release,
+            "ESC {} is a key: forward the ESC and this byte", intro as char,
+        );
+        assert_eq!(esc.held_until(), None);
+        assert_eq!(esc.key(b'A', false, c.at(203)), EscStep::Pass);
+        // And the arrow's own ESC did not arm a pair: one more ESC is lone.
+        assert_eq!(esc.key(0x1B, false, c.at(300)), EscStep::Pass);
+    }
+}
+
+/// The other half: a deliberate double ESC still leaves -- by the timer when
+/// nothing follows, at once when anything but a key's introducer does, and
+/// never by a `[` that turns up after the hold ran out.
+#[test]
+fn test_a_double_esc_still_leaves_when_no_key_follows() {
+    let c = EscClock::new();
+    let mut esc = EscHold::new();
+    assert_eq!(esc.key(0x1B, false, c.at(0)), EscStep::Pass);
+    assert_eq!(esc.key(0x1B, false, c.at(80)), EscStep::Hold);
+    assert_eq!(
+        esc.held_until(),
+        Some(c.at(80 + GW_ESC_KEY.as_millis() as u64)),
+        "the bridge leaves when this passes",
+    );
+
+    let mut esc = EscHold::new();
+    esc.key(0x1B, false, c.at(0));
+    esc.key(0x1B, false, c.at(80));
+    assert_eq!(esc.key(b'x', false, c.at(90)), EscStep::Leave, "not a key: the pair stands");
+
+    // A bridge that was busy past the deadline -- writing to a slow
+    // terminal -- gets a moment more, so a `[` waiting in its reader is read
+    // before the timer calls the pair a leave.  And once read it is the key,
+    // however late the bridge got to it: bytes arrive in order.
+    let mut esc = EscHold::new();
+    esc.key(0x1B, false, c.at(0));
+    esc.key(0x1B, false, c.at(80));
+    let busy_until = 80 + GW_ESC_KEY.as_millis() as u64 + 400;
+    esc.grace(c.at(busy_until));
+    assert_eq!(esc.held_until(), Some(c.at(busy_until + GW_ESC_GRACE.as_millis() as u64)));
+    assert_eq!(esc.key(b'[', false, c.at(busy_until + 1)), EscStep::Release);
+    // Once per hold: a bridge that stays busy -- a remote printing without
+    // end to a slow terminal -- must not push the deadline out for ever, or
+    // ESC ESC would never leave while the screen is scrolling.
+    let later = busy_until + 500;
+    let mut esc = EscHold::new();
+    esc.key(0x1B, false, c.at(0));
+    esc.key(0x1B, false, c.at(80));
+    esc.grace(c.at(busy_until));
+    esc.grace(c.at(later));
+    assert_eq!(
+        esc.held_until(),
+        Some(c.at(busy_until + GW_ESC_GRACE.as_millis() as u64)),
+        "a second grace on the same hold",
+    );
+    // A fresh hold gets a grace of its own.
+    let mut esc = EscHold::new();
+    esc.key(0x1B, false, c.at(0));
+    esc.key(0x1B, false, c.at(80));
+    esc.grace(c.at(busy_until));
+    esc.key(b'x', false, c.at(busy_until + 1)); // left -- state clears
+    esc.key(0x1B, false, c.at(5_000));
+    esc.key(0x1B, false, c.at(5_080));
+    esc.grace(c.at(6_000));
+    assert_eq!(esc.held_until(), Some(c.at(6_000 + GW_ESC_GRACE.as_millis() as u64)));
+    // `grace` leaves a deadline that has not come yet alone.
+    let mut esc = EscHold::new();
+    esc.key(0x1B, false, c.at(0));
+    esc.key(0x1B, false, c.at(80));
+    esc.grace(c.at(100));
+    assert_eq!(esc.held_until(), Some(c.at(80 + GW_ESC_KEY.as_millis() as u64)));
+
+    // A third ESC is someone leaving in a hurry.
+    let mut esc = EscHold::new();
+    esc.key(0x1B, false, c.at(0));
+    esc.key(0x1B, false, c.at(80));
+    assert_eq!(esc.key(0x1B, false, c.at(90)), EscStep::Leave);
+}
+
+/// A Commodore's `<-` is its ESC key, but no cursor key starts with it, so
+/// its pair is not held: it leaves at once, as it always has.  And a real ESC
+/// byte is no leave key at all on PETSCII.
+#[test]
+fn test_a_petscii_pair_leaves_without_waiting() {
+    let c = EscClock::new();
+    let mut esc = EscHold::new();
+    assert_eq!(esc.key(0x5F, true, c.at(0)), EscStep::Pass);
+    assert_eq!(esc.key(0x5F, true, c.at(80)), EscStep::Leave);
+    assert_eq!(esc.held_until(), None);
+    let mut esc = EscHold::new();
+    assert_eq!(esc.key(0x1B, true, c.at(0)), EscStep::Pass);
+    assert_eq!(esc.key(0x1B, true, c.at(80)), EscStep::Pass);
+}
+
+/// **Every bridge applies the rule, timer and all.**  The tests above drive
+/// `EscHold` alone; this one checks the five loops that use it.  Without its
+/// timer branch a bridge holding the second ESC of a deliberate pair would
+/// sit there until the next key, and a released ESC must go out *before*
+/// the byte that released it.
+#[test]
+fn test_every_bridge_runs_the_esc_rule_with_its_timer() {
+    for (file, src, loops) in [
+        ("gateway.rs", include_str!("gateway.rs"), 3),
+        ("addons_ui.rs", include_str!("addons_ui.rs"), 2),
+    ] {
+        let count = |needle: &str| src.matches(needle).count();
+        assert_eq!(count("esc.key(b, is_petscii, tokio::time::Instant::now())"), loops, "{file}: esc.key");
+        assert_eq!(count("esc.grace(tokio::time::Instant::now());"), loops, "{file}: grace");
+        assert_eq!(count("tokio::time::sleep_until(esc_at), if esc.held_until().is_some()"), loops, "{file}: timer");
+        assert!(!src.contains("esc.press("), "{file}: a bridge still on the old rule");
+    }
+    let gw = include_str!("gateway.rs");
+    assert_eq!(
+        gw.matches("EscStep::Release => gateway_input_for_remote(0x1B, gw_filter, erase_char, &mut keys),").count(),
+        3,
+        "each network/serial bridge puts the held ESC in `keys` before the byte",
+    );
+    assert!(include_str!("addons_ui.rs").contains("if release { &[0x1B, b] } else { &[b] }"));
+}
+
+/// The hold is pinned too: long enough for a key's bytes to straggle in down
+/// a slow line, short enough that leaving does not feel slow.
+#[test]
+fn test_the_esc_key_hold_is_short_but_covers_a_slow_line() {
+    assert!(GW_ESC_KEY >= std::time::Duration::from_millis(50), "{GW_ESC_KEY:?}");
+    assert!(GW_ESC_KEY <= std::time::Duration::from_millis(300), "{GW_ESC_KEY:?}");
+    assert!(GW_ESC_KEY < GW_ESC_PAIR);
+}
+
 /// After a leave, the state is clear.  A stale half-pair would make the very
 /// next ESC of a *new* session-level action look like a second press.
 #[test]
@@ -3362,6 +3506,25 @@ fn test_main_menu_item_count() {
 /// optional keys present, the hint is 36 characters (38 printed), spelling out
 /// `R, S, T` puts it at 40 (42 printed), and restoring the dropped `or` as
 /// well reaches 43 printed.  Both economies are needed, not just one.
+/// A model error fits the screen however long it is: Groq's rate-limit
+/// notice wrapped to a C64's thirty columns ran past 22 rows.  A short one is
+/// shown whole, and a model error's remedy is never the part that is cut.
+#[test]
+fn test_an_ai_error_fits_the_screen() {
+    let long = "Rate limit reached for model in organization on tokens per minute: Limit 6000, Used 5800, Requested 900. Please try again in 7.5s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing ".repeat(3);
+    for (w, model) in [(30, false), (30, true), (50, false), (50, true)] {
+        let lines = TelnetSession::ai_error_lines(&long, w, model);
+        assert_eq!(lines.len(), TelnetSession::AI_ERROR_ROWS, "{w} {model}");
+        assert!(lines.iter().all(|l| l.chars().count() <= w), "{lines:?}");
+        assert_eq!(lines.last().unwrap() == "Other Settings, key M.", model);
+        assert!(lines.iter().any(|l| l.ends_with("...")), "the cut is shown");
+    }
+    let short = TelnetSession::ai_error_lines("No key set.", 30, false);
+    assert_eq!(short, vec!["No key set."]);
+    // The first question's screen: 8 rows above, 3 around the error.
+    const { assert!(8 + TelnetSession::AI_ERROR_ROWS + 3 <= 22) };
+}
+
 #[test]
 fn test_main_menu_error_hint() {
     for cpm in [false, true] {
@@ -6587,39 +6750,43 @@ fn test_web_max_history_is_reasonable() {
     const _: () = assert!(TelnetSession::WEB_MAX_HISTORY <= 200, "excessive history cap");
 }
 
-#[test]
-fn test_web_browser_home_lines_fit_petscii() {
-    let lines = [
-        "  WEB BROWSER",
-        "  G=Go/Search K=Bookmarks Q=Back H=Help",
-    ];
-    for line in &lines {
+/// The browser's home screen, as `render_web_browser` draws it: inside the
+/// screen's rows and one short of its width (a row that fills it wraps on a
+/// C64).  Its two neighbours measured strings written in the test, which
+/// stayed green whatever the screen drew; the commands row they named had
+/// already changed under them.  The page view's own footer is measured by
+/// the test below, with every key it can show turned on.
+#[tokio::test]
+async fn test_the_browser_home_screen_fits() {
+    use tokio::io::AsyncReadExt;
+    for term in [TerminalType::Ansi, TerminalType::Petscii, TerminalType::Ascii] {
+        let (mut sess, mut peer) = make_test_session_with_peer(term);
+        sess.color_enabled = false;
+        assert!(sess.web_lines.is_empty(), "no page loaded: the home screen");
+        let collector = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let _ = peer.read_to_end(&mut out).await;
+            out
+        });
+        sess.render_web_browser().await.unwrap();
+        drop(sess);
+        let out = collector.await.unwrap();
+        let from = out.windows(4).position(|w| w == b"====").unwrap();
+        let rows: Vec<&[u8]> = out[from..].split(|&b| b == b'\n').collect();
+        assert!(rows.len() <= 22, "{term:?}: {} rows", rows.len());
         assert!(
-            line.len() <= PETSCII_WIDTH,
-            "line '{}' is {} chars, exceeds {}",
-            line,
-            line.len(),
-            PETSCII_WIDTH,
+            rows.iter().any(|r| r.windows(9).any(|w| w.eq_ignore_ascii_case(b"Go/Search"))),
+            "{term:?}: the commands row is drawn",
         );
+        let width = if term == TerminalType::Petscii { 39 } else { 79 };
+        for r in &rows {
+            let shown = String::from_utf8_lossy(r)
+                .chars()
+                .filter(|&c| c >= ' ' && c != '\u{7F}' && c != '\u{93}')
+                .count();
+            assert!(shown <= width, "{term:?}: {:?} is {shown} wide", String::from_utf8_lossy(r));
+        }
     }
-}
-
-#[test]
-fn test_web_browser_footer_fits_petscii() {
-    // Row 1 worst case (PETSCII): P=Pv N=Nx T=Top E=End S=Find
-    let row1 = "  P=Pv N=Nx T=Top E=End S=Find";
-    assert!(
-        row1.len() <= PETSCII_WIDTH,
-        "nav row1 '{}' is {} chars, exceeds {}",
-        row1, row1.len(), PETSCII_WIDTH,
-    );
-    // Row 2 worst case (PETSCII): G=Go L=Lk F=Fm K=Bm H=? B=Bk Q=X
-    let row2 = "  G=Go L=Lk F=Fm K=Bm H=? B=Bk Q=X";
-    assert!(
-        row2.len() <= PETSCII_WIDTH,
-        "nav row2 '{}' is {} chars, exceeds {}",
-        row2, row2.len(), PETSCII_WIDTH,
-    );
 }
 
 /// The page view draws exactly the 22 rows a screen has, as many of them

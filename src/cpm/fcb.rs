@@ -82,20 +82,34 @@ impl Fcb {
         (self.r[0] as u32) | ((self.r[1] as u32) << 8) | ((self.r[2] as u32) << 16)
     }
 
-    /// Advance the sequential position by one record, propagating the
-    /// current-record → extent → module carries (CR 0..127, EX 0..31).
+    /// Advance the sequential position by one record.
+    ///
+    /// **As CP/M 2.2 does it: the last record of an extent leaves CR at 128**,
+    /// in the same extent.  The step to the next extent is taken by the next
+    /// sequential read or write (`enter_next_extent`), which is when the
+    /// BDOS opens it.  This used to move to EX+1, CR=0 at once, so a guest
+    /// that looked at its FCB after reading record 127 saw an extent the
+    /// real BDOS would not have opened yet.  `seq_record` is the same
+    /// either way: extent × 128 + 128 is the next extent's first record.
     pub fn advance_record(&mut self) {
-        if self.cr < 127 {
+        if self.cr < 128 {
             self.cr += 1;
         } else {
-            self.cr = 0;
-            if self.ex < 31 {
-                self.ex += 1;
-            } else {
-                self.ex = 0;
-                self.s2 = self.s2.wrapping_add(1);
-            }
+            // Already at 128 (a guest that stored it there): the next
+            // extent's first record was the one just done.
+            self.set_seq_record(self.seq_record() + 1);
         }
+    }
+
+    /// Before a sequential read or write: a position left at CR=128 by the
+    /// extent's last record moves to the next extent (EX, then S2), CR=0.
+    /// `true` when it moved, so the caller can describe the new extent.
+    pub fn enter_next_extent(&mut self) -> bool {
+        if self.cr < 128 {
+            return false;
+        }
+        self.set_seq_record(self.seq_record());
+        true
     }
 
     /// Set the sequential position (EX/S2/CR) from an absolute record
@@ -554,12 +568,21 @@ mod tests {
         fcb.ex = 1; // extent 1 = record 128
         fcb.cr = 0;
         assert_eq!(fcb.seq_record(), 128);
-        // Advance across the extent boundary (CR 127 -> next extent).
+        // The last record of an extent leaves CR at 128 in that extent, as
+        // CP/M 2.2 does; the next read or write steps into the next one.
         fcb.ex = 0;
         fcb.cr = 127;
         fcb.advance_record();
-        assert_eq!(fcb.cr, 0);
-        assert_eq!(fcb.ex, 1);
+        assert_eq!((fcb.ex, fcb.cr), (0, 128));
+        assert_eq!(fcb.seq_record(), 128, "the same position, written CP/M's way");
+        assert!(fcb.enter_next_extent());
+        assert_eq!((fcb.ex, fcb.cr), (1, 0));
+        assert!(!fcb.enter_next_extent(), "only from CR=128");
+        // EX 31 carries into S2.
+        fcb.ex = 31;
+        fcb.cr = 128;
+        assert!(fcb.enter_next_extent());
+        assert_eq!((fcb.s2, fcb.ex, fcb.cr), (1, 0, 0));
     }
 
     #[test]

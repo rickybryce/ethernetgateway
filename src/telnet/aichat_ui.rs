@@ -114,18 +114,42 @@ impl TelnetSession {
                     // the right-hand edge of the screen.
                     // `remote_text`, as the answer gets: the message is Groq's,
                     // and a C64 draws an accented byte as a graphics character.
-                    let mut lines = crate::aichat::wrap_line(&self.remote_text(&e), max_w);
-                    if crate::aichat::is_model_error(&e) {
-                        lines.push(String::new());
-                        lines.push("Change it: Configuration >".to_string());
-                        lines.push("Other Settings, key M.".to_string());
-                    }
+                    let lines = Self::ai_error_lines(&self.remote_text(&e), max_w, crate::aichat::is_model_error(&e));
                     let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
                     self.show_error_lines(&refs).await?;
                     return Ok(());
                 }
             }
         }
+    }
+
+    /// The most rows an error may take.  The first question's screen has
+    /// eight rows above it (banner, help, the `Q:` line and "Thinking...")
+    /// and `show_error_lines` adds three around it: 22 in all.
+    pub(in crate::telnet) const AI_ERROR_ROWS: usize = 11;
+
+    /// An error from the model, wrapped to `max_w` and cut to
+    /// `AI_ERROR_ROWS`, with the remedy for a model error kept whole at the
+    /// end.  A long one -- Groq's rate-limit notice runs to several hundred
+    /// characters -- wrapped to thirty columns pushed the screen past its
+    /// 22 rows on a C64.
+    pub(in crate::telnet) fn ai_error_lines(message: &str, max_w: usize, model_error: bool) -> Vec<String> {
+        let remedy: &[&str] = if model_error {
+            &["", "Change it: Configuration >", "Other Settings, key M."]
+        } else {
+            &[]
+        };
+        let room = Self::AI_ERROR_ROWS - remedy.len();
+        let mut lines = crate::aichat::wrap_line(message, max_w);
+        if lines.len() > room {
+            lines.truncate(room);
+            if let Some(last) = lines.last_mut() {
+                let keep = max_w.saturating_sub(3);
+                *last = format!("{}...", last.chars().take(keep).collect::<String>().trim_end());
+            }
+        }
+        lines.extend(remedy.iter().map(|s| (*s).to_string()));
+        lines
     }
 
     /// Display a paginated AI answer. Returns `Some(question)` if the user

@@ -120,14 +120,117 @@ pub(in crate::telnet) const GW_ESC_PAIR: std::time::Duration =
 /// only measured time would throw the user out for pressing Up twice.  The
 /// intervening `[` is what tells them apart, which is why `other()` exists and
 /// why every non-ESC byte must call it.
+///
+/// **The one ESC that is held is the second of a pair.**  `ESC [ A` is also
+/// how an arrow key starts, so ESC to leave `vi`'s insert mode followed a
+/// moment later by Up is two ESCs in a row inside the window -- and used to
+/// end the session mid-edit, with the arrow's `[A` left over for the next
+/// menu.  So the byte that would complete a pair waits up to `GW_ESC_KEY` for
+/// what follows it: `[` or `O` makes it a key's introducer, forwarded with
+/// that byte; anything else, or nothing, is the leave.  A *lone* ESC is still
+/// forwarded the moment it arrives -- the SC126 bug stays fixed -- and only a
+/// real ESC is held: a Commodore's `<-` key never starts a sequence.
 pub(in crate::telnet) struct EscHold {
     /// When the immediately preceding byte was an ESC, and when it arrived.
     last: Option<tokio::time::Instant>,
+    /// The second ESC of a pair, held until this deadline -- see the type
+    /// comment.
+    held: Option<tokio::time::Instant>,
+    /// Whether this hold has had its `grace` -- one, or a bridge kept busy
+    /// by a remote that never stops printing would never let it go.
+    graced: bool,
 }
+
+/// What a bridge does with one byte from the user -- see `EscHold::key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::telnet) enum EscStep {
+    /// Forward the byte as usual.
+    Pass,
+    /// Forward nothing yet: the byte is held.
+    Hold,
+    /// The held ESC began a key: forward an ESC, then this byte.
+    Release,
+    /// Leave the bridge.  The pair is the gateway's; nothing is forwarded.
+    Leave,
+}
+
+/// How long the second ESC of a pair waits for the rest of a key.  A terminal
+/// sends `ESC [ A` in one burst; this covers the bytes arriving a few
+/// milliseconds apart down a slow serial line or a relay (a byte at 300 baud
+/// is 33 ms), and is short enough that nobody notices the wait on leaving.
+pub(in crate::telnet) const GW_ESC_KEY: std::time::Duration =
+    std::time::Duration::from_millis(150);
+
+/// See `EscHold::grace`.
+pub(in crate::telnet) const GW_ESC_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(20);
 
 impl EscHold {
     pub(in crate::telnet) fn new() -> Self {
-        Self { last: None }
+        Self { last: None, held: None, graced: false }
+    }
+
+    /// One byte from the user, as it arrives.  Every bridge calls this for
+    /// every byte and does what it says; when `held_until` passes with the
+    /// byte still held, that is a leave.
+    pub(in crate::telnet) fn key(&mut self, b: u8, petscii: bool, now: tokio::time::Instant) -> EscStep {
+        if self.held.take().is_some() {
+            self.last = None;
+            // No lateness test here: bytes arrive in order, so the one after
+            // a held ESC is the one the user typed next -- and a bridge busy
+            // writing to a slow terminal can read it well after the deadline
+            // although it arrived inside it.  The timer is what decides "no
+            // key followed", and `grace` keeps it from deciding that while
+            // the bridge was not looking.
+            return if b == b'[' || b == b'O' {
+                EscStep::Release
+            } else {
+                EscStep::Leave
+            };
+        }
+        if !is_gateway_leave_key(b, petscii) {
+            self.other();
+            return EscStep::Pass;
+        }
+        if !self.press(now) {
+            return EscStep::Pass;
+        }
+        if b == 0x1B {
+            self.held = Some(now + GW_ESC_KEY);
+            self.graced = false;
+            EscStep::Hold
+        } else {
+            EscStep::Leave
+        }
+    }
+
+    /// At the top of each pass of a bridge loop.  A held ESC whose deadline
+    /// went by while the bridge was busy elsewhere -- a write to a C64 at
+    /// 1200 baud can take longer than the whole hold -- gets `GW_ESC_GRACE`
+    /// more, so a `[` already waiting in the reader is read before the timer
+    /// can call it a leave.  When nothing is waiting the timer still fires,
+    /// a moment later.
+    ///
+    /// **Once per hold.**  Every pass of a bridge writing a long listing to a
+    /// C64 at 1200 baud starts past any deadline, so a grace on every pass
+    /// moved the deadline for ever and a deliberate ESC ESC did nothing until
+    /// the remote fell silent -- exactly when a user wants out.  One grace
+    /// covers the reader that was not looked at; after it the timer stands.
+    pub(in crate::telnet) fn grace(&mut self, now: tokio::time::Instant) {
+        if self.graced {
+            return;
+        }
+        if let Some(until) = self.held.as_mut()
+            && *until <= now
+        {
+            *until = now + GW_ESC_GRACE;
+            self.graced = true;
+        }
+    }
+
+    /// While a pair's second ESC is held, when it becomes a leave.
+    pub(in crate::telnet) fn held_until(&self) -> Option<tokio::time::Instant> {
+        self.held
     }
 
     /// An ESC arrived.  `true` means leave the bridge; the caller forwards the
@@ -1806,7 +1909,7 @@ impl TelnetSession {
         // `GW_FILTER_FLUSH` promises.
         let mut hold_deadline: Option<tokio::time::Instant> = None;
         let mut last_cr = false;
-        // The double-ESC rule.  Nothing is held: see `EscHold`.
+        // The double-ESC rule: see `EscHold`.
         let mut esc = EscHold::new();
 
         // Gateway byte-tracing (EGATEWAY_GATEWAY_DEBUG).  `dbg_in` accumulates
@@ -1836,6 +1939,9 @@ impl TelnetSession {
             // placeholder when no candidate is held.
             let flush_at = hold_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + GW_FILTER_FLUSH);
+            esc.grace(tokio::time::Instant::now());
+            let esc_at = esc.held_until()
+                .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
             tokio::select! {
                 _ = tokio::time::sleep(idle_timeout), if !idle_timeout.is_zero() => {
                     // Idle in both directions past the timeout window —
@@ -1861,6 +1967,11 @@ impl TelnetSession {
                         if w.flush().await.is_err() { break; }
                     }
                 }
+                _ = tokio::time::sleep_until(esc_at), if esc.held_until().is_some() => {
+                    // The second ESC of a pair, and nothing followed it to
+                    // make it a key: the user is leaving.
+                    break;
+                }
                 byte = read_byte_iac_filtered(reader, local_telnet, &mut inbound) => {
                     match byte {
                         Ok(Some(b)) => {
@@ -1868,13 +1979,14 @@ impl TelnetSession {
                             // `EscHold`.  Only a *consecutive* pair inside
                             // `GW_ESC_PAIR` leaves, and that pair's second
                             // byte is ours rather than the remote's.
-                            if is_gateway_leave_key(b, is_petscii) {
-                                if esc.press(tokio::time::Instant::now()) { break; }
-                            } else {
-                                esc.other();
+                            let mut keys = Vec::new();
+                            match esc.key(b, is_petscii, tokio::time::Instant::now()) {
+                                EscStep::Leave => break,
+                                EscStep::Hold => continue,
+                                EscStep::Release => gateway_input_for_remote(0x1B, gw_filter, erase_char, &mut keys),
+                                EscStep::Pass => {}
                             }
                             let raw = b;
-                            let mut keys = Vec::new();
                             gateway_input_for_remote(b, gw_filter, erase_char, &mut keys);
                             // CR/LF pairing is per byte, and a translated
                             // cursor key carries neither, so it passes through
@@ -1893,7 +2005,7 @@ impl TelnetSession {
                                     let t = now.duration_since(gw_start).as_millis();
                                     gw_last = now;
                                     let swap = if send.len() > 1 {
-                                        format!(" (petscii 0x{:02x} -> {})", raw, gw_hexdump(&send))
+                                        format!(" (0x{:02x} sent as {})", raw, gw_hexdump(&send))
                                     } else if raw != b {
                                         format!(" (petscii 0x{:02x})", raw)
                                     } else { String::new() };
@@ -2197,7 +2309,7 @@ impl TelnetSession {
         // branch, including the user's own keystrokes, which is not what
         // `GW_FILTER_FLUSH` promises.
         let mut hold_deadline: Option<tokio::time::Instant> = None;
-        // The double-ESC rule.  Nothing is held: see `EscHold`.
+        // The double-ESC rule: see `EscHold`.
         let mut esc = EscHold::new();
 
         // Telnet-client IAC state machine + option negotiator.  Whether
@@ -2264,6 +2376,9 @@ impl TelnetSession {
             // placeholder when no candidate is held.
             let flush_at = hold_deadline
                 .unwrap_or_else(|| tokio::time::Instant::now() + GW_FILTER_FLUSH);
+            esc.grace(tokio::time::Instant::now());
+            let esc_at = esc.held_until()
+                .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
             tokio::select! {
                 _ = tokio::time::sleep(idle_timeout), if !idle_timeout.is_zero() => {
                     // Idle in both directions past the timeout window —
@@ -2291,6 +2406,11 @@ impl TelnetSession {
                         if w.flush().await.is_err() { break; }
                     }
                 }
+                _ = tokio::time::sleep_until(esc_at), if esc.held_until().is_some() => {
+                    // The second ESC of a pair, and nothing followed it to
+                    // make it a key: the user is leaving.
+                    break;
+                }
                 event = read_gateway_event(reader, local_telnet, &mut inbound) => {
                     match event {
                         Ok(GatewayInboundEvent::Data(b)) => {
@@ -2298,13 +2418,14 @@ impl TelnetSession {
                             // `EscHold`.  Only a *consecutive* pair inside
                             // `GW_ESC_PAIR` leaves, and that pair's second
                             // byte is ours rather than the remote's.
-                            if is_gateway_leave_key(b, is_petscii) {
-                                if esc.press(tokio::time::Instant::now()) { break; }
-                            } else {
-                                esc.other();
+                            let mut keys = Vec::new();
+                            match esc.key(b, is_petscii, tokio::time::Instant::now()) {
+                                EscStep::Leave => break,
+                                EscStep::Hold => continue,
+                                EscStep::Release => gateway_input_for_remote(0x1B, gw_filter, erase_char, &mut keys),
+                                EscStep::Pass => {}
                             }
                             let raw_in = b;
-                            let mut keys = Vec::new();
                             gateway_input_for_remote(b, gw_filter, erase_char, &mut keys);
                             let b = keys.first().copied().unwrap_or(raw_in);
                             if gw_debug {
@@ -2313,7 +2434,7 @@ impl TelnetSession {
                                 let t = now.duration_since(gw_start).as_millis();
                                 gw_last = now;
                                 let swap = if keys.len() > 1 {
-                                    format!(" (petscii 0x{:02x} -> {})", raw_in, gw_hexdump(&keys))
+                                    format!(" (0x{:02x} sent as {})", raw_in, gw_hexdump(&keys))
                                 } else if raw_in != b {
                                     format!(" (petscii 0x{:02x})", raw_in)
                                 } else { String::new() };
@@ -3141,7 +3262,7 @@ impl TelnetSession {
         // half-open client so it can't pin the session's max_sessions
         // slot.  Zero disables it.
         let idle_timeout = self.idle_timeout;
-        // The double-ESC rule.  Nothing is held: see `EscHold`.  It matters
+        // The double-ESC rule: see `EscHold`.  It matters
         // as much here as on the network gateways -- this bridge is how a
         // real CP/M machine on the wire is reached, and WordStar and vi are
         // driven with the ESC key.
@@ -3150,11 +3271,20 @@ impl TelnetSession {
         let mut bridge_buf = [0u8; 4096];
 
         loop {
+            // A placeholder while nothing is held; that branch is disabled.
+            esc.grace(tokio::time::Instant::now());
+            let esc_at = esc.held_until()
+                .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
             tokio::select! {
                 _ = tokio::time::sleep(idle_timeout), if !idle_timeout.is_zero() => {
                     // Idle in both directions past the timeout window —
                     // disconnect so a half-open client can't pin the
                     // session and leak its max_sessions slot.
+                    break;
+                }
+                _ = tokio::time::sleep_until(esc_at), if esc.held_until().is_some() => {
+                    // The second ESC of a pair, and nothing followed it to
+                    // make it a key: the user is leaving.
                     break;
                 }
                 event = read_gateway_event(reader, local_telnet, &mut inbound) => {
@@ -3164,12 +3294,13 @@ impl TelnetSession {
                             // `EscHold`.  Only a *consecutive* pair inside
                             // `GW_ESC_PAIR` leaves, and that pair's second
                             // byte is ours rather than the far machine's.
-                            if is_gateway_leave_key(b, is_petscii) {
-                                if esc.press(tokio::time::Instant::now()) { break; }
-                            } else {
-                                esc.other();
-                            }
                             let mut keys = Vec::new();
+                            match esc.key(b, is_petscii, tokio::time::Instant::now()) {
+                                EscStep::Leave => break,
+                                EscStep::Hold => continue,
+                                EscStep::Release => gateway_input_for_remote(0x1B, gw_filter, erase_char, &mut keys),
+                                EscStep::Pass => {}
+                            }
                             gateway_input_for_remote(b, gw_filter, erase_char, &mut keys);
                             if bridge_write.write_all(&keys).await.is_err() {
                                 break;

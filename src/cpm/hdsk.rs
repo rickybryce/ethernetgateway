@@ -591,9 +591,21 @@ impl Hdsk {
         // the error byte, and the exception was protecting a behaviour the
         // hardware does not have.
         self.fresh = false;
+        // A Read Status byte nobody took belongs to the command before: it
+        // would come out of port 165 ahead of the next Read Buffer's data.
+        // Its read-ready flag goes with it.  (An unfed Set Byte is not
+        // cleared here: a driver writes the next command's low half to 167
+        // first, and that byte has already been taken as the data by now.
+        // Nor is a buffer transfer in flight -- what the board does with a
+        // command in the middle of one is not something any source records.)
+        if self.status_byte.take().is_some() {
+            self.read_ready = false;
+        }
         let unit = ((word >> 10) & 0x03) as u8;
         self.selected = unit;
-        if std::env::var_os("CPM_HDSK_TRACE").is_some() {
+        // Read once: this runs for every disk command a booted guest issues.
+        static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *TRACE.get_or_init(|| std::env::var_os("CPM_HDSK_TRACE").is_some()) {
             eprintln!("hdsk cmd {:04x} -> {:?} unit {unit}", word, Command::of(word));
         }
 
@@ -1065,6 +1077,13 @@ impl Controller for Hdsk {
         if offset.saturating_add(len as u64) > image.len() as u64 {
             return ColdStart::NoProgram;
         }
+        // Nor is one larger than the 64 KB it is loaded into at zero.  The
+        // copy was clipped at the end of memory without a word, so a damaged
+        // label naming 300 sectors booted the first 256 of them.  The disks
+        // here name a handful.
+        if len > 0x1_0000 {
+            return ColdStart::NoProgram;
+        }
         // Both stages of every disk here are loaded at zero, which is what the
         // CP/M loader's own source says of itself: "the hard disk bootloader ROM
         // (HDBL) loads this program into memory at address zero".
@@ -1481,8 +1500,6 @@ mod tests {
             }
         );
         assert!(ready(&mut h));
-        // The whole surface and no more: 406 cylinders x 24 sectors x 256.
-        assert_eq!(CYLINDERS as u64 * SECTORS as u64 * SECTOR_LEN as u64, IMAGE_LEN / 2);
     }
 
     /// The read-only default is the blunt guard a booted disk has instead of
@@ -1678,21 +1695,17 @@ mod tests {
     /// "Read/WRITE?".
     #[test]
     fn test_the_direction_bit_is_twelve_and_bit_thirteen_selects_the_group() {
-        // Both sector commands sit in group 1, so bit 13 is set in both.
-        assert_eq!((0x2000u16 >> 13) & 7, 1, "write sector is group 1");
-        assert_eq!((0x3000u16 >> 13) & 7, 1, "read sector is group 1");
-        assert_ne!(0x2000u16 & 0x2000, 0, "and bit 13 is set in the write");
-        assert_ne!(0x3000u16 & 0x2000, 0, "and in the read");
-
-        // Only bit 12 tells them apart — for sectors and for buffers alike.
-        for (write, read) in [(0x2000u16, 0x3000u16), (0x4000, 0x5000)] {
-            assert_eq!(write ^ read, 0x1000, "the pair differs in bit 12 alone");
-            assert!(matches!(
-                (Command::of(write), Command::of(read)),
-                (Command::WriteSector, Command::ReadSector)
-                    | (Command::WriteBuffer, Command::ReadBuffer)
-            ));
-        }
+        // Each pair differs in bit 12 alone, and bit 12 clear is the write.
+        // Exact pairs, not "either pairing": a decode that swapped sector and
+        // buffer, or read and write, must fail here.
+        assert_eq!(Command::of(0x2000), Command::WriteSector);
+        assert_eq!(Command::of(0x3000), Command::ReadSector);
+        assert_eq!(Command::of(0x4000), Command::WriteBuffer);
+        assert_eq!(Command::of(0x5000), Command::ReadBuffer);
+        // Bit 13 is part of the group, set in both sector commands: clearing
+        // it is a different command, not the other direction.
+        assert_eq!(Command::of(0x2000 & !0x2000), Command::Seek);
+        assert_eq!(Command::of(0x3000 & !0x2000), Command::Seek);
     }
 
     /// The manual's own 4PIO initialisation issues a controller reset.
@@ -1836,6 +1849,27 @@ mod tests {
         over[LABEL_BOOT_SECTOR] = 7;
         over[LABEL_BOOT_COUNT] = 2;
         assert_eq!(h.cold_start(&over), ColdStart::NoProgram, "one sector past the end");
+        // On the disk, but larger than the 64 KB it would be loaded into:
+        // 256 sectors fill memory exactly, 257 do not fit.
+        let mut big = vec![0u8; 300 * SECTOR_LEN];
+        big[LABEL_BOOT_SECTOR] = 1;
+        big[LABEL_BOOT_COUNT..LABEL_BOOT_COUNT + 2].copy_from_slice(&256u16.to_le_bytes());
+        assert!(matches!(h.cold_start(&big), ColdStart::Program { len: 0x1_0000, .. }), "all of memory");
+        big[LABEL_BOOT_COUNT..LABEL_BOOT_COUNT + 2].copy_from_slice(&257u16.to_le_bytes());
+        assert_eq!(h.cold_start(&big), ColdStart::NoProgram, "more than memory holds");
+    }
+
+    /// A Read Status byte the guest never took does not outlive the command
+    /// after it: it would come out of port 165 ahead of a Read Buffer's data.
+    #[test]
+    fn test_a_new_command_drops_an_untaken_status_byte() {
+        let mut h = board();
+        let _ = h.port_in(port::STATUS);
+        command(&mut h, 0x6000); // Read Status, IV byte 0, unit 0
+        assert!(h.status_byte.is_some());
+        command(&mut h, 0x0000); // a seek, the byte never taken
+        assert_eq!(h.status_byte, None);
+        assert_eq!(h.port_in(port::READ_READY).0 & 0x80, 0, "nothing to read");
     }
 
     /// A guest waiting on a flag that never sets looks exactly like a crashed

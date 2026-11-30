@@ -864,11 +864,12 @@ pub(crate) fn submit_ask(form: &WebForm, file: Option<&[u8]>, width: usize) -> R
     request.extend_from_slice(format!("\t1\r\n+{}\r\n", data.len()).as_bytes());
     request.extend_from_slice(&data);
     let body = exchange(&g.host, g.port, &request, GOPHER_MAX_BODY, ask_secs(file), &plus_reply_complete, &|_| false)?;
+    let framed = plus_header(&body).is_none();
     let data = match split_plus_reply(&body) {
         PlusReply::Data(d) => d,
         PlusReply::Error { lines, .. } => return Err(plus_error_text(&lines)),
     };
-    let page = render_gopher_reply(&g, &data, width, g.to_url())?;
+    let page = render_gopher_reply(&g, &data, width, g.to_url(), framed)?;
     Ok((page, data))
 }
 
@@ -950,15 +951,24 @@ fn unstuff_line(line: &str) -> &str {
 }
 
 /// Draw a reply's data as the item type it is shown as (`shown_as`).
-fn render_gopher_reply(g: &GopherUrl, data: &[u8], width: usize, final_url: String) -> Result<WebPage, String> {
+///
+/// `framed` is whether the data is still as RFC 1436 sends a text file --
+/// its `.` line and doubled dots in place.  A Gopher+ reply's data is not:
+/// `split_plus_reply` has already taken a `-1` reply's framing off, and a
+/// counted or `-2` reply never had any.  Unframing it a second time cost a
+/// `..config` line its first dot and a file ending in a `.` line that line.
+fn render_gopher_reply(g: &GopherUrl, data: &[u8], width: usize, final_url: String, framed: bool) -> Result<WebPage, String> {
     let ty = g.shown_as();
+    let unstuff = |line: &'_ str| -> String {
+        if framed { unstuff_line(line).to_string() } else { line.to_string() }
+    };
     // A text file or HTML page ends with the protocol's `.` line on a
     // server that sends one (RFC 1436), and not on one that sends the file
     // as it is.  Bucktooth (Floodgap) writes `\r\n.\r\n`; SDF writes the
     // file alone (both measured).  Only that CRLF line is dropped: a file
     // whose own last line is `.` keeps it, Unix line ends and all.
     let data = match ty {
-        '0' | '4' | '6' | 'h' => strip_gopher_terminator(data),
+        '0' | '4' | '6' | 'h' if framed => strip_gopher_terminator(data),
         _ => data,
     };
     Ok(match ty {
@@ -967,7 +977,7 @@ fn render_gopher_reply(g: &GopherUrl, data: &[u8], width: usize, final_url: Stri
         '0' | '4' | '6' => {
             let lines: Vec<String> = text_lines(data)
                 .iter()
-                .flat_map(|line| wrap_line(unstuff_line(line), width))
+                .flat_map(|line| wrap_line(&unstuff(line), width))
                 .take(MAX_RENDERED_LINES)
                 .collect();
             WebPage {
@@ -1062,19 +1072,20 @@ pub(crate) fn fetch(url: &str, width: usize) -> Result<WebPage, String> {
         &|b| lined && (plus.is_none() || plus_header(b).is_none()) && ends_with_gopher_lastline(b),
     )?;
     let Some(plus) = plus else {
-        return render_gopher_reply(&g, &body, width, final_url);
+        return render_gopher_reply(&g, &body, width, final_url, true);
     };
     let attributes = plus.starts_with('!') || plus.starts_with('$');
     if attributes && plus_header(&body).is_none() && !body.starts_with(b"+INFO") {
         // A server that does not speak Gopher+ sent the item itself.
         return Err("No Gopher+ information: this server does not speak Gopher+.".into());
     }
+    let framed = plus_header(&body).is_none();
     let data = match split_plus_reply(&body) {
         PlusReply::Data(d) => d,
         PlusReply::Error { code, lines } => return render_plus_error(code, &lines, &g, width),
     };
     if !attributes {
-        return render_gopher_reply(&g, &data, width, final_url);
+        return render_gopher_reply(&g, &data, width, final_url, framed);
     }
     let items = parse_attributes(&data);
     if g.plus.as_deref() == Some("?") {
@@ -1771,6 +1782,30 @@ mod tests {
         server.join().unwrap();
         assert_eq!(page.links, vec!["gopher://new.example/0/new"]);
         assert!(page.lines.iter().any(|l| l.contains("Moved to: New home")), "{:?}", page.lines);
+    }
+
+    /// **A Gopher+ text item's dots are its own.**  `split_plus_reply`
+    /// undoes a `-1` reply's framing, so drawing it must not undo it again:
+    /// that cost `..config` a dot and a file's own last `.` line its place.
+    /// A counted or `-2` reply was never framed at all.  The plain reply
+    /// beside them still is, and is still unframed.
+    #[test]
+    fn test_a_gopher_plus_text_item_is_unframed_once() {
+        let want = vec!["..config", ".hidden", "."];
+        for reply in [
+            &b"+-1\r\n...config\r\n..hidden\r\n..\r\n.\r\n"[..],
+            &b"+22\r\n..config\r\n.hidden\r\n.\r\n"[..],
+            &b"+-2\r\n..config\r\n.hidden\r\n.\r\n"[..],
+        ] {
+            let (port, server) = serve(reply.to_vec());
+            let page = fetch(&format!("gopher://127.0.0.1:{port}/0/a%09%09+"), 72).unwrap();
+            server.join().unwrap();
+            assert_eq!(page.lines, want, "{}", String::from_utf8_lossy(reply));
+        }
+        let (port, server) = serve(b"...config\r\n..hidden\r\n..\r\n.\r\n".to_vec());
+        let page = fetch(&format!("gopher://127.0.0.1:{port}/0/a"), 72).unwrap();
+        server.join().unwrap();
+        assert_eq!(page.lines, want, "a plain reply");
     }
 
     /// A CSO query: `query` then `quit`; each entry's fields together.

@@ -663,10 +663,9 @@ mod tests {
     #[test]
     #[ignore]
     fn test_detect_every_real_image() {
-        let Ok(dir) = std::env::var("CPM_DETECT_DIR") else {
-            eprintln!("set CPM_DETECT_DIR to run this");
-            return;
-        };
+        // Ignored, so running it at all is asking for it: a missing folder is
+        // a failure, not a pass that checked nothing.
+        let dir = std::env::var("CPM_DETECT_DIR").expect("set CPM_DETECT_DIR to a folder of .dsk images");
         // What each disk is known to need, from having been booted on it —
         // keyed by the **CRC-32 of its contents**, with the name kept only so a
         // failure is readable.
@@ -739,8 +738,9 @@ mod tests {
         }
         assert!(wrong.is_empty(), "detection disagreed with what works:\n  {}", wrong.join("\n  "));
         // A folder none of the known disks is in proves nothing, and used to
-        // *look* like a pass.  Say so instead.
+        // *look* like a pass -- a line of output nobody reads.  It fails.
         println!("  ({checked} of {} images had a recorded expectation)", names.len());
+        assert!(checked > 0, "none of the {} images in {dir} is a disk with a recorded expectation", names.len());
     }
 
     /// The IMSAI signature is an `OUT` to `FDh`, not the byte `FD` lying around.

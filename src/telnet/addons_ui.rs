@@ -16,7 +16,7 @@ use crate::addons::{AddOn, Input, Manifest, Petscii};
 use super::gateway::{
     filter_gateway_output, gateway_input_for_remote, gateway_window, is_gateway_leave_key,
     normalize_gateway_input,
-    read_gateway_event, EscHold, GatewayInboundEvent, GatewayOutState, GW_FILTER_FLUSH,
+    read_gateway_event, EscHold, EscStep, GatewayInboundEvent, GatewayOutState, GW_ESC_KEY, GW_FILTER_FLUSH,
 };
 
 /// The most typed-ahead input held for an add-on that is not keeping up;
@@ -58,32 +58,45 @@ async fn read_caller_keys(
 ) -> (Box<dyn tokio::io::AsyncRead + Unpin + Send>, InboundTelnet) {
     let mut inbound = InboundTelnet::default();
     let mut esc = EscHold::new();
-    loop {
+    'read: loop {
+        // A placeholder while nothing is held; that branch is disabled.
+        esc.grace(tokio::time::Instant::now());
+        let esc_at = esc.held_until()
+            .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
         tokio::select! {
             biased;
             _ = &mut stop => break,
+            // Keys before the timer (this select is biased): a `[` already
+            // here outranks a deadline that passed while it was arriving.
             event = read_gateway_event(&mut *reader, telnet, &mut inbound) => match event {
                 Ok(GatewayInboundEvent::Data(b)) => {
-                    if is_gateway_leave_key(b, is_petscii) {
-                        if esc.press(tokio::time::Instant::now()) {
+                    let release = match esc.key(b, is_petscii, tokio::time::Instant::now()) {
+                        EscStep::Leave => {
                             let _ = state.send(CallerState::Left);
                             break;
                         }
-                    } else {
-                        esc.other();
-                    }
-                    // Straight in while there is room, which there is but
-                    // for a paste of thousands of keys during a long write.
-                    // Then this waits rather than drop keys -- a paste must
-                    // arrive whole -- and the ESCs go untimed only for that.
-                    match keys.try_send(b) {
-                        Ok(()) => {}
-                        Err(tokio::sync::mpsc::error::TrySendError::Full(b)) => tokio::select! {
-                            biased;
-                            _ = &mut stop => break,
-                            sent = keys.send(b) => if sent.is_err() { break },
-                        },
-                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
+                        EscStep::Hold => continue,
+                        EscStep::Release => true,
+                        EscStep::Pass => false,
+                    };
+                    // The held ESC, when it turned out to start a key, goes
+                    // first.
+                    let out: &[u8] = if release { &[0x1B, b] } else { &[b] };
+                    for &k in out {
+                        // Straight in while there is room, which there is but
+                        // for a paste of thousands of keys during a long
+                        // write.  Then this waits rather than drop keys -- a
+                        // paste must arrive whole -- and the ESCs go untimed
+                        // only for that.
+                        match keys.try_send(k) {
+                            Ok(()) => {}
+                            Err(tokio::sync::mpsc::error::TrySendError::Full(k)) => tokio::select! {
+                                biased;
+                                _ = &mut stop => break 'read,
+                                sent = keys.send(k) => if sent.is_err() { break 'read },
+                            },
+                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break 'read,
+                        }
                     }
                 }
                 // A pipe has no window to resize.
@@ -93,6 +106,11 @@ async fn read_caller_keys(
                     break;
                 }
             },
+            _ = tokio::time::sleep_until(esc_at), if esc.held_until().is_some() => {
+                // A pair's second ESC that no key followed: leaving.
+                let _ = state.send(CallerState::Left);
+                break;
+            }
         }
     }
     (reader, inbound)
@@ -445,7 +463,12 @@ impl TelnetSession {
         let mut inbound = InboundTelnet::default();
         let mut esc = EscHold::new();
         let closed_by_caller = loop {
+            // A placeholder while nothing is held; that branch is disabled.
+            esc.grace(tokio::time::Instant::now());
+            let esc_at = esc.held_until()
+                .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
             tokio::select! {
+                _ = tokio::time::sleep_until(esc_at), if esc.held_until().is_some() => break true,
                 changed = done.changed() => {
                     // A dropped sender is a waiter thread that has gone,
                     // which only happens once the window has.
@@ -455,10 +478,10 @@ impl TelnetSession {
                 event = read_gateway_event(&mut self.reader, local_telnet, &mut inbound) => {
                     match event {
                         Ok(GatewayInboundEvent::Data(b)) => {
-                            if is_gateway_leave_key(b, is_petscii) {
-                                if esc.press(tokio::time::Instant::now()) { break true; }
-                            } else {
-                                esc.other();
+                            // The same rule as a run: ESC then an arrow key
+                            // is not a pair.
+                            if esc.key(b, is_petscii, tokio::time::Instant::now()) == EscStep::Leave {
+                                break true;
                             }
                         }
                         Ok(GatewayInboundEvent::NawsResize(..)) => {}

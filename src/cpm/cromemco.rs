@@ -87,8 +87,10 @@
 //! through `C000h`. A ROM mapped there could not survive that, so the write to
 //! `40h` is what removes it, and by the time any loaded code runs there is no ROM
 //! in the address space to call. We never map one in, so that write has nothing
-//! to undo; port `40h` is left to the machine's unclaimed-port handling rather
-//! than modelled as a register this board does not own.
+//! ROM to undo. Port `40h` is not this board's register either: it is the
+//! bank select (`cromemco_bank::BankSelect`), which the machine wires in
+//! beside this controller on every Cromemco machine, and where `OUT 40h,1`
+//! selects bank 0.
 
 use super::controller::{ColdStart, Controller, HostRequest, Medium};
 use super::wd1771::{Need, Wd1771};
@@ -993,9 +995,10 @@ mod tests {
         assert!(c.stuck_polls() >= 40, "a driver stuck here must not look like a crash");
     }
 
-    /// A write to a protected disk is refused, and a writable one commits exactly
-    /// the sector's worth of bytes — 512 on a double-density track, so the buffer
-    /// handed back must be that long and not the chip's whole array.
+    /// A write commits exactly the sector's worth of bytes — 512 on a
+    /// double-density track, so the buffer handed back must be that long and
+    /// not the chip's whole array.  (A write-protected disk refusing the
+    /// write is not tested here, nor on the other WD1771 boards.)
     #[test]
     fn test_a_double_density_write_commits_512_bytes() {
         let mut c = board(DD);

@@ -840,10 +840,9 @@ mod live_gate {
     #[test]
     #[ignore]
     fn test_the_configured_model_answers() {
-        let Ok(key) = std::env::var("GROQ_KEY") else {
-            eprintln!("set GROQ_KEY to run this");
-            return;
-        };
+        // Ignored, so running it is asking for it: no key is a failure, not
+        // a pass that asked no model anything.
+        let key = std::env::var("GROQ_KEY").expect("set GROQ_KEY to run this");
         let model = std::env::var("GROQ_TEST_MODEL").unwrap_or_else(|_| super::GROQ_MODEL.into());
         let answer = super::ask_model(&key, "In one sentence, what is an Altair 8800?", &model)
             .unwrap_or_else(|e| panic!("{model} did not answer: {e}"));

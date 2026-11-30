@@ -542,8 +542,9 @@ fn render_response(
     }
 
     let plain = is_plain_text(&content_type);
+    let charset = charset_param(&content_type);
     let (mut page, meta_refresh) = if plain {
-        let text = String::from_utf8_lossy(&body_bytes);
+        let text = decode_page(&body_bytes, charset.as_deref(), false);
         let lines: Vec<String> = text
             .lines()
             .flat_map(|line| wrap_line(line, width))
@@ -554,7 +555,7 @@ fn render_response(
             None,
         )
     } else {
-        render_html_body(&body_bytes, final_url, width)?
+        render_html_in(&body_bytes, charset.as_deref(), final_url, width)?
     };
 
     let has_text = page
@@ -1324,7 +1325,7 @@ fn space_touching_elements(dom: &RcDom) {
 /// The `RcDom` returned is html2text's own re-exported type, so it feeds
 /// `dom_to_render_tree` unchanged -- see the pin note in `Cargo.toml` for why
 /// the html5ever version must track html2text's.
-fn parse_html_no_scripting(body_bytes: &[u8]) -> Result<RcDom, String> {
+fn parse_html_no_scripting(body_bytes: &[u8], header_charset: Option<&str>) -> Result<RcDom, String> {
     use html5ever::tendril::TendrilSink;
     let opts = html5ever::driver::ParseOpts {
         tree_builder: html5ever::tree_builder::TreeBuilderOpts {
@@ -1333,10 +1334,122 @@ fn parse_html_no_scripting(body_bytes: &[u8]) -> Result<RcDom, String> {
         },
         ..Default::default()
     };
-    html5ever::parse_document(RcDom::default(), opts)
-        .from_utf8()
-        .read_from(&mut &body_bytes[..])
-        .map_err(|e| format!("Parse error: {}", e))
+    let text = decode_page(body_bytes, header_charset, true);
+    Ok(html5ever::parse_document(RcDom::default(), opts).one(&*text))
+}
+
+/// The `charset` a `Content-Type` value names, lowercased.
+fn charset_param(content_type: &str) -> Option<String> {
+    content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("charset")
+            .then(|| v.trim().trim_matches(['"', '\'']).to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    })
+}
+
+/// A charset a page names for itself in a `<meta>` tag -- `<meta
+/// charset="...">` or the `http-equiv` form's `content="...; charset=..."` --
+/// in its first 1024 bytes, where the HTML spec's prescan looks.
+fn meta_charset(body: &[u8]) -> Option<String> {
+    let head = body[..body.len().min(1024)].to_ascii_lowercase();
+    let find = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).position(|w| w == needle);
+    let mut at = 0;
+    while let Some(i) = find(&head[at..], b"<meta") {
+        let start = at + i;
+        let end = head[start..].iter().position(|&b| b == b'>').map_or(head.len(), |e| start + e);
+        let tag = &head[start..end];
+        if let Some(c) = find(tag, b"charset") {
+            let v = tag[c + 7..].trim_ascii_start();
+            if let Some(v) = v.strip_prefix(b"=") {
+                let v = v.trim_ascii_start();
+                let v = v.strip_prefix(b"\"").or_else(|| v.strip_prefix(b"'")).unwrap_or(v);
+                let name: Vec<u8> = v
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric() || b"-_:.".contains(*b))
+                    .copied()
+                    .collect();
+                if !name.is_empty() {
+                    return String::from_utf8(name).ok();
+                }
+            }
+        }
+        at = end;
+    }
+    None
+}
+
+/// The labels the Encoding Standard reads as windows-1252, which is what
+/// "ISO-8859-1" and "US-ASCII" mean on the web.
+const WINDOWS_1252_LABELS: &[&str] = &[
+    "ansi_x3.4-1968", "ascii", "cp1252", "cp819", "csisolatin1", "ibm819", "iso-8859-1",
+    "iso-ir-100", "iso8859-1", "iso88591", "iso_8859-1", "iso_8859-1:1987", "l1", "latin1",
+    "us-ascii", "windows-1252", "x-cp1252",
+];
+const LATIN9_LABELS: &[&str] = &[
+    "csisolatin9", "iso-8859-15", "iso8859-15", "iso885915", "iso_8859-15", "l9", "latin9",
+];
+
+/// windows-1252's 0x80..=0x9F; the rest of it is Latin-1, byte for character.
+const WINDOWS_1252_HIGH: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{2C6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8D}', '\u{17D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{2DC}', '\u{2122}', '\u{161}', '\u{203A}', '\u{153}', '\u{9D}', '\u{17E}', '\u{178}',
+];
+
+fn decode_windows_1252(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| if (0x80..=0x9F).contains(&b) { WINDOWS_1252_HIGH[usize::from(b - 0x80)] } else { char::from(b) })
+        .collect()
+}
+
+/// ISO-8859-15: Latin-1 with the euro and seven letters in place of eight
+/// symbols.
+fn decode_latin9(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0xA4 => '\u{20AC}',
+            0xA6 => '\u{160}',
+            0xA8 => '\u{161}',
+            0xB4 => '\u{17D}',
+            0xB8 => '\u{17E}',
+            0xBC => '\u{152}',
+            0xBD => '\u{153}',
+            0xBE => '\u{178}',
+            b => char::from(b),
+        })
+        .collect()
+}
+
+/// A page's text, in the character set it was written in.
+///
+/// Everything used to be read as UTF-8, so an older page in Latin-1 or
+/// windows-1252 -- common on exactly the sites this browser is for -- showed
+/// `?` for every accented letter and curly quote.  The charset comes from a
+/// byte-order mark, then the `Content-Type` header, then (for HTML) a
+/// `<meta>` tag, as the HTML spec orders them.  The western single-byte sets
+/// are decoded; a page naming nothing that is not valid UTF-8 is taken as
+/// windows-1252, the web's default for an unlabelled page.  Any other named
+/// charset is read as UTF-8 as before: shown, if not well.
+fn decode_page<'a>(body: &'a [u8], header_charset: Option<&str>, html: bool) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    if let Some(rest) = body.strip_prefix(b"\xEF\xBB\xBF") {
+        return String::from_utf8_lossy(rest);
+    }
+    let label = header_charset.map(str::to_owned).or_else(|| if html { meta_charset(body) } else { None });
+    match label.as_deref() {
+        Some(l) if WINDOWS_1252_LABELS.contains(&l) => Cow::Owned(decode_windows_1252(body)),
+        Some(l) if LATIN9_LABELS.contains(&l) => Cow::Owned(decode_latin9(body)),
+        Some(_) => String::from_utf8_lossy(body),
+        None => match std::str::from_utf8(body) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => Cow::Owned(decode_windows_1252(body)),
+        },
+    }
 }
 
 /// Longest `<meta refresh>` delay we treat as a redirect, in seconds.
@@ -1407,6 +1520,21 @@ fn meta_refresh_from_dom(dom: &RcDom) -> Option<String> {
             }
         }
         None
+    }
+    walk(&dom.document)
+}
+
+/// A page's `<base href>`, the first one, as written.
+fn base_href_from_dom(dom: &RcDom) -> Option<String> {
+    fn walk(node: &Handle) -> Option<String> {
+        if let Element { ref name, .. } = node.data
+            && &*name.local == "base"
+            && let Some(href) = get_attr(node, "href")
+            && !href.trim().is_empty()
+        {
+            return Some(href.trim().to_string());
+        }
+        node.children.borrow().iter().find_map(walk)
     }
     walk(&dom.document)
 }
@@ -1709,6 +1837,16 @@ fn render_html_body(
     final_url: String,
     width: usize,
 ) -> Result<(WebPage, Option<String>), String> {
+    render_html_in(body_bytes, None, final_url, width)
+}
+
+/// `render_html_body`, for a page whose `Content-Type` named a charset.
+fn render_html_in(
+    body_bytes: &[u8],
+    header_charset: Option<&str>,
+    final_url: String,
+    width: usize,
+) -> Result<(WebPage, Option<String>), String> {
     // No table borders.  Most tables on the web are LAYOUT, not data -- a
     // search result or a news item boxed in rules -- and the boxes cost more
     // rows than the content: a DuckDuckGo result took a whole screen, with
@@ -1720,7 +1858,7 @@ fn render_html_body(
     // under another instead, which on a 40-column screen is the better
     // layout anyway.
     let cfg = config::rich().no_table_borders().min_wrap_width(LINK_WORD_ROOM);
-    let dom = parse_html_no_scripting(body_bytes)?;
+    let dom = parse_html_no_scripting(body_bytes, header_charset)?;
 
     // Guard against pathologically deep DOMs before our recursive title/form
     // extractors walk them and overflow the stack, aborting the whole process.
@@ -1733,8 +1871,8 @@ fn render_html_body(
     }
 
     let title = extract_title_from_dom(&dom);
-    let forms = extract_forms_from_dom(&dom);
-    let meta_refresh = meta_refresh_from_dom(&dom);
+    let mut forms = extract_forms_from_dom(&dom);
+    let mut meta_refresh = meta_refresh_from_dom(&dom);
     // After the forms have their options: a drop-down's choices are not page
     // text, and rendered as text they were -- DuckDuckGo's region picker put
     // sixty country names above the first search result.  They stay
@@ -1742,7 +1880,34 @@ fn render_html_body(
     prune_elements(&dom.document, &["select", "datalist"]);
     strip_mark_chars(&dom);
     space_touching_elements(&dom);
-    let links = number_links(&dom);
+    let mut links = number_links(&dom);
+    // A `<base href>` is what the page's relative links and form addresses
+    // are relative to, and was ignored: on a page that sets one, they all
+    // pointed somewhere else.  Everything else resolves against the page's
+    // own URL later, so these are made whole here.  Two exceptions: a form
+    // with no action posts to the page itself, as the HTML spec has it, and
+    // a link that is only a `#fragment` stays on this page -- strictly it
+    // names the base, but that would reload a different page to scroll.
+    // Not on a gopher `h` page: its links resolve through the item's own
+    // selector (`resolve_gopher_html_link`), which a base made into a menu
+    // address would break.
+    let base = base_href_from_dom(&dom)
+        .filter(|_| !final_url.starts_with("gopher://"))
+        .map(|b| resolve_url(&final_url, &b))
+        .filter(|b| ["http://", "https://", "gopher://"].iter().any(|s| b.starts_with(s)));
+    if let Some(base) = &base {
+        for link in &mut links {
+            if !link.starts_with('#') {
+                *link = resolve_url(base, link);
+            }
+        }
+        for form in &mut forms {
+            if !form.action.is_empty() {
+                form.action = resolve_url(base, &form.action);
+            }
+        }
+        meta_refresh = meta_refresh.map(|t| resolve_url(base, &t));
+    }
 
     // The numbers are inside the wrap now, so the wrap gets their room.
     let render = |cfg: &config::Config<html2text::render::RichDecorator>| {
@@ -2128,11 +2293,23 @@ fn get_text_content(node: &Handle) -> String {
 /// Extract all `<form>` elements from the DOM.
 fn extract_forms_from_dom(dom: &RcDom) -> Vec<WebForm> {
     let mut forms = Vec::new();
-    find_forms(&dom.document, &mut forms);
+    let mut page_labels = None;
+    find_forms(&dom.document, &dom.document, &mut forms, &mut page_labels);
     forms
 }
 
-fn find_forms(node: &Handle, forms: &mut Vec<WebForm>) {
+/// `page_labels`: the `<label for>` map of the whole page, for fields an
+/// empty form adopts -- built at most once, and only if one needs it.  Per
+/// parent it was rebuilt at every level of a nest of empty forms, and per
+/// form, once for each of thousands of `<form></form>`; both were quadratic
+/// on a hostile page (the class of `get_field_label`'s round-6 F1).  The
+/// whole page is also what `for` refers to.
+fn find_forms(
+    node: &Handle,
+    document: &Handle,
+    forms: &mut Vec<WebForm>,
+    page_labels: &mut Option<std::collections::HashMap<String, String>>,
+) {
     if let Element { ref name, .. } = node.data
         && &*name.local == "form" {
             let action = get_attr(node, "action").unwrap_or_default();
@@ -2165,9 +2342,65 @@ fn find_forms(node: &Handle, forms: &mut Vec<WebForm>) {
             forms.push(WebForm { action, method, label, fields });
             return; // don't recurse into nested forms
         }
-    for child in node.children.borrow().iter() {
-        find_forms(child, forms);
+    let children = node.children.borrow();
+    for (i, child) in children.iter().enumerate() {
+        let before = forms.len();
+        find_forms(child, document, forms, page_labels);
+        // **A form opened inside a table owns the fields after it.**  Old
+        // table layouts put `<form>` between `<table>` and `<tr>`, where the
+        // HTML parser may not leave an element: it closes the form at once,
+        // empty, and its fields land in the cells that follow -- still the
+        // form's, through the parser's form pointer, but not inside it in
+        // the tree this walks.  So an empty form takes the fields after it
+        // under the same parent, up to the next form.  The pointer itself
+        // lasts until `</form>`, which the tree does not keep.
+        if forms.len() == before + 1
+            && forms[before].fields.is_empty()
+            && matches!(&child.data, Element { name, .. } if &*name.local == "form")
+        {
+            let labels = page_labels.get_or_insert_with(|| {
+                let mut labels = std::collections::HashMap::new();
+                collect_field_labels(document, &mut labels);
+                labels
+            });
+            let mut fields = Vec::new();
+            let mut submit_label = None;
+            let mut submit_taken = false;
+            for sibling in &children[i + 1..] {
+                if !adopt_fields(sibling, &mut fields, &mut submit_label, &mut submit_taken, labels) {
+                    break;
+                }
+            }
+            let form = &mut forms[before];
+            form.fields = fields;
+            if let Some(label) = submit_label {
+                form.label = label;
+            }
+        }
     }
+}
+
+/// The fields in `node` that belong to no form element in the tree, for an
+/// empty form before them -- see `find_forms`.  `false` once another form is
+/// met: the fields from there on are that one's.
+fn adopt_fields(
+    node: &Handle,
+    fields: &mut Vec<FormField>,
+    submit_label: &mut Option<String>,
+    submit_taken: &mut bool,
+    labels: &std::collections::HashMap<String, String>,
+) -> bool {
+    if let Element { ref name, .. } = node.data {
+        match name.local.as_ref() {
+            "form" => return false,
+            "input" | "select" | "textarea" | "button" | "label" | "fieldset" => {
+                extract_form_fields(node, fields, submit_label, submit_taken, labels, None);
+                return true;
+            }
+            _ => {}
+        }
+    }
+    node.children.borrow().iter().all(|c| adopt_fields(c, fields, submit_label, submit_taken, labels))
 }
 
 /// Try to find a human-readable label for a form field, checking (in order):
@@ -2571,7 +2804,11 @@ fn save_bookmarks(bookmarks: &[Bookmark]) -> bool {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let tmp = format!("{}.{}.tmp", BOOKMARKS_FILE, std::process::id());
+    // A name of this write's own: two sessions saving at once shared one
+    // temporary file, so one could rename the other's half-written copy.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = format!("{}.{}.{}.tmp", BOOKMARKS_FILE, std::process::id(), n);
     if let Err(e) = std::fs::write(&tmp, &content).and_then(|()| std::fs::rename(&tmp, BOOKMARKS_FILE)) {
         glog!("Warning: could not save bookmarks: {}", e);
         let _ = std::fs::remove_file(&tmp);
@@ -2580,8 +2817,20 @@ fn save_bookmarks(bookmarks: &[Bookmark]) -> bool {
     true
 }
 
+/// Held across a bookmark change's read, edit and write.  Without it two
+/// sessions bookmarking at once each read the file, each added theirs, and
+/// the second write lost the first one's entry.
+static BOOKMARKS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn bookmarks_lock() -> std::sync::MutexGuard<'static, ()> {
+    // Nothing the lock guards can be left half-done by a panic: the file is
+    // replaced whole by a rename or not at all.
+    BOOKMARKS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Add a bookmark. Returns true if added, false if duplicate or at capacity.
 pub(crate) fn add_bookmark(url: &str, title: &str) -> bool {
+    let _held = bookmarks_lock();
     let mut bookmarks = load_bookmarks();
     if bookmarks.iter().any(|b| b.url == url) {
         return false; // duplicate
@@ -2598,6 +2847,7 @@ pub(crate) fn add_bookmark(url: &str, title: &str) -> bool {
 
 /// Remove a bookmark by index (0-based). Returns true if removed.
 pub(crate) fn remove_bookmark(index: usize) -> bool {
+    let _held = bookmarks_lock();
     let mut bookmarks = load_bookmarks();
     if index >= bookmarks.len() {
         return false;
@@ -3917,35 +4167,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_web_browser_menu_fits_petscii() {
-        let line = "  B  Simple Browser";
-        assert!(line.len() <= 40, "menu line too long: {}", line.len());
-    }
-
-    #[test]
-    fn test_web_browser_footer_fits_petscii() {
-        let footer = "  P=Pv N=Nx R=Re G=Go L=Lk B=Bk Q=X";
-        assert!(footer.len() <= 40, "footer too long: {} chars", footer.len());
-    }
-
-    #[test]
-    fn test_web_browser_home_lines_fit_petscii() {
-        let lines = [
-            "  WEB BROWSER",
-            "  G=Go to URL",
-            "  R=Refresh Q=Back",
-        ];
-        for line in &lines {
-            assert!(line.len() <= 40, "line too long: '{}' = {} chars", line, line.len());
-        }
-    }
-
-    #[test]
-    fn test_web_browser_status_line_fits_petscii() {
-        let status = format!("  ({}-{} of {})", 4983, 5000, 5000);
-        assert!(status.len() <= 40, "status too long: '{}' = {} chars", status, status.len());
-    }
+    // What the browser draws is measured where it is drawn: the page view
+    // by `test_the_browser_page_fills_the_screen_and_no_more` and the home
+    // screen by `test_the_browser_home_screen_fits`, both in `telnet/tests.rs`.
+    // Four tests here measured strings written inside themselves instead.
 
     #[test]
     fn test_truncate_to_width_multibyte() {
@@ -4176,6 +4401,21 @@ mod tests {
 
         // Remove out of bounds
         assert!(!remove_bookmark(999));
+
+        // Sessions bookmarking at once: every one is kept.  Without the lock
+        // each read-add-write could overwrite another's entry.
+        let _ = std::fs::remove_file(BOOKMARKS_FILE);
+        let threads: Vec<_> = (0..8)
+            .map(|t| std::thread::spawn(move || {
+                for i in 0..5 {
+                    assert!(add_bookmark(&format!("https://t{t}-{i}.test"), "x"));
+                }
+            }))
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(load_bookmarks().len(), 40, "a concurrent bookmark was lost");
 
         // Capacity test
         let _ = std::fs::remove_file(BOOKMARKS_FILE);
@@ -5263,6 +5503,89 @@ mod tests {
         assert_eq!(page.links[0], "http://example.org/");
     }
 
+    /// **A page's own charset is read.**  Everything was read as UTF-8, so a
+    /// Latin-1 or windows-1252 page -- the old web this browser is for --
+    /// lost every accented letter and curly quote to `?`.  The header names
+    /// it, or a `<meta>` tag does, or for a page naming nothing, bytes that
+    /// are not UTF-8 are windows-1252.  A UTF-8 page is untouched.
+    #[test]
+    fn test_a_page_is_read_in_its_own_charset() {
+        let latin = b"<html><body><p>Caf\xe9 \x93quoted\x94 \x80</p></body></html>";
+        // The layout draws curly quotes straight; the letter and the euro
+        // are what a wrong charset loses, so they are what is looked for.
+        let want = "Caf\u{e9} \"quoted\" \u{20ac}";
+        for ct in ["text/html; charset=ISO-8859-1", "text/html; charset=\"windows-1252\"", "text/html"] {
+            let page = fetch_and_render(&serve_raw(response("200 OK", Some(ct), latin)), 73).unwrap();
+            assert!(page.lines.iter().any(|l| l.contains(want)), "{ct}: {:?}", page.lines);
+        }
+        let meta = b"<html><head><meta http-equiv=\"Content-Type\" content=\"text/html; charset=iso-8859-1\"></head><body><p>Caf\xe9</p></body></html>";
+        let page = fetch_and_render(&serve_raw(response("200 OK", Some("text/html"), meta)), 73).unwrap();
+        assert!(page.lines.iter().any(|l| l.contains("Caf\u{e9}")), "{:?}", page.lines);
+        let page = fetch_and_render(&serve_raw(response("200 OK", Some("text/plain; charset=latin1"), b"Caf\xe9\n")), 73).unwrap();
+        assert_eq!(page.lines, vec!["Caf\u{e9}"]);
+        let utf8 = "<p>Caf\u{e9} \u{20ac}</p>";
+        let page = fetch_and_render(&serve_raw(response("200 OK", Some("text/html"), utf8.as_bytes())), 73).unwrap();
+        assert!(page.lines.iter().any(|l| l.contains("Caf\u{e9} \u{20ac}")), "{:?}", page.lines);
+        assert_eq!(decode_page(b"\x93q\x94", None, true), "\u{201c}q\u{201d}", "windows-1252's quotes");
+
+        assert_eq!(meta_charset(b"<meta charset = 'Windows-1252'>"), Some("windows-1252".into()));
+        assert_eq!(meta_charset(b"<meta name=x>"), None);
+        assert_eq!(charset_param("text/html; Charset=UTF-8"), Some("utf-8".into()));
+        assert_eq!(decode_page(b"\xa4", Some("iso-8859-15"), false), "\u{20ac}");
+        assert_eq!(decode_page(b"\xEF\xBB\xBFok", Some("latin1"), false), "ok", "a BOM outranks the header");
+    }
+
+    /// **`<base href>` is what relative links are relative to.**  It was
+    /// ignored, so every relative link and form address on a page that set
+    /// one pointed at the wrong place.  A form with no action still posts to
+    /// the page, and a `#fragment` stays on it.
+    #[test]
+    fn test_base_href_moves_relative_links_and_forms() {
+        let html = br##"<html><head><base href="/docs/v2/"><meta http-equiv="refresh" content="0; url=next.html"></head><body>
+            <p><a href="intro.html">Intro</a> <a href="/abs">Abs</a> <a href="http://o.test/x">Other</a> <a href="#top">Top</a></p>
+            <form action="find"><input name="q"></form><form><input name="r"></form></body></html>"##;
+        let (page, refresh) = render_html_body(html, "http://x.test/a/page.html".into(), 73).unwrap();
+        // `#top` gets no number at all (a fragment is a place on this page).
+        assert_eq!(page.links, vec!["http://x.test/docs/v2/intro.html", "http://x.test/abs", "http://o.test/x"]);
+        assert_eq!(page.forms[0].action, "http://x.test/docs/v2/find");
+        assert_eq!(page.forms[1].action, "");
+        assert_eq!(refresh.as_deref(), Some("http://x.test/docs/v2/next.html"));
+        // No base: links stay as written, resolved later against the page.
+        let (page, _) = render_html_body(br#"<a href="intro.html">Intro</a>"#, "http://x.test/a/page.html".into(), 73).unwrap();
+        assert_eq!(page.links, vec!["intro.html"]);
+        // A base that is not a web or gopher address is ignored (`file:` is
+        // one a join would otherwise succeed against).
+        let (page, _) = render_html_body(br#"<base href="file:///x/"><a href="i.html">I</a>"#, "http://x.test/".into(), 73).unwrap();
+        assert_eq!(page.links, vec!["i.html"]);
+        // Nor on a gopher HTML page, whose links go through its selector.
+        let (page, _) = render_html_body(br#"<base href="docs/"><a href="a.html">A</a>"#, "gopher://g.test/h/site/page.html".into(), 73).unwrap();
+        assert_eq!(page.links, vec!["a.html"]);
+    }
+
+    /// **A form in an old table layout keeps its fields.**  `<form>` between
+    /// `<table>` and `<tr>` is closed by the parser at once, empty, and its
+    /// fields sit in the cells after it -- the form's, but outside it in the
+    /// tree.  They were lost: the form showed with nothing to fill in.  A
+    /// second form after it takes its own fields, not the first one's.
+    #[test]
+    fn test_a_form_in_a_table_layout_keeps_its_fields() {
+        let html = br#"<html><body><table><form action="/find">
+            <tr><td><label for="q">Look for</label></td><td><input id="q" name="q"></td></tr>
+            <tr><td><input type="submit" value="Search"></td></tr>
+            </form></table>
+            <form action="/other"><input name="z"></form></body></html>"#;
+        let (page, _) = render_html_body(html, "http://x.test/".into(), 73).unwrap();
+        assert_eq!(page.forms.len(), 2, "{:?}", page.forms);
+        assert_eq!(page.forms[0].action, "/find");
+        let names: Vec<String> = page.forms[0].fields.iter().filter_map(|f| match f {
+            FormField::Text { name, .. } => Some(name.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(names, vec!["q"], "{:?}", page.forms[0].fields);
+        assert_eq!(page.forms[0].label, "Search");
+        assert_eq!(page.forms[1].fields.len(), 1);
+    }
+
     #[test]
     fn test_e2e_http_plain_text() {
         let port = spawn_oneshot_server(|mut stream| {
@@ -5623,7 +5946,7 @@ mod tests {
             html.push_str(&format!("<a href=/{i}>x</a>"));
             i += 1;
         }
-        let dom = parse_html_no_scripting(html.as_bytes()).unwrap();
+        let dom = parse_html_no_scripting(html.as_bytes(), None).unwrap();
         let t = std::time::Instant::now();
         strip_mark_chars(&dom);
         space_touching_elements(&dom);
