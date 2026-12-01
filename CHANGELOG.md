@@ -22,15 +22,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`telnet_gateway_cr_nul`** (off by default): the Telnet Gateway sends an
   SSH or serial caller's CR as CR NUL to a remote that has not agreed
-  BINARY, as RFC 854 asks, for strict servers. In the desktop GUI, the web
-  configuration page and the telnet Gateway Configuration menu (`N`).
+  BINARY, as RFC 854 asks, for strict servers. A NUL still waiting when
+  BINARY is agreed is dropped. In the desktop GUI, the web configuration
+  page and the telnet Gateway Configuration menu (`N`).
 - **Web browser:** pages are read in their own character set; `<base
   href>` is honoured; forms in old table layouts keep their fields;
   Gopher+ text keeps its leading dots; bookmarks saved at the same moment
   by two sessions are both kept.
 - **AI chat:** a long error message fits a 22-row screen.
 - **CP/M:** the last record of an extent leaves CR at 128, as CP/M 2.2
-  does. **88-HDSK:** an untaken status byte no longer leads the next read;
+  does, and the FCB's record count (`rc`) is kept up to date by writes and
+  random reads, as the BDOS keeps it. **88-HDSK:** an untaken status byte no longer leads the next read;
   a boot program larger than 64 KB is refused.
 
 ## [1.1.1] - 2026-11-29

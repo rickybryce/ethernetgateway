@@ -985,6 +985,17 @@ pub fn disk_info_bdos(cpm: &mut Cpm, fs: &CpmFs, func: u8) -> Option<u16> {
     }
 }
 
+/// Set `rc` to the records the FCB's current extent holds, from the file's
+/// real size: a full extent is 128, the last one the remainder.  Open (15)
+/// has the same rule.  At CR=128 the position is still the old extent's.
+/// A size that cannot be read leaves `rc` as it was: after a write that
+/// worked, zero would be a wrong answer, not a safe one.
+fn refresh_rc(fs: &CpmFs, fcb: &mut Fcb) {
+    let Some(total) = fs.file_size_records(fcb) else { return };
+    let start = fcb.seq_record() - u32::from(fcb.cr);
+    fcb.rc = total.saturating_sub(start).min(128) as u8;
+}
+
 /// `Some(return_code)` when `func` is one of these, or `None` for a
 /// console-group call the async driver must handle itself.
 ///
@@ -1174,9 +1185,7 @@ pub fn service_disk_bdos(cpm: &mut Cpm, fs: &mut CpmFs, func: u8) -> Option<u8> 
             if fcb.enter_next_extent() {
                 // The BDOS opens the next extent here, so `rc` describes
                 // it, as Open (15) has it.
-                let total = fs.file_size_records(fcb).unwrap_or(0);
-                let start = fcb.seq_record();
-                fcb.rc = total.saturating_sub(start).min(128) as u8;
+                refresh_rc(fs, fcb);
             }
             let rec = fcb.seq_record();
             match fs.read_record(fcb, rec) {
@@ -1197,6 +1206,9 @@ pub fn service_disk_bdos(cpm: &mut Cpm, fs: &mut CpmFs, func: u8) -> Option<u8> 
             match fs.write_record(fcb, rec, &data) {
                 Ok(()) => {
                     fcb.advance_record();
+                    // The extent may have grown: `rc` counts it, as the
+                    // BDOS keeps it while writing.
+                    refresh_rc(fs, fcb);
                     0x00
                 }
                 // Write sequential: 0 = OK, nonzero = error (0xFF is CP/M's
@@ -1304,6 +1316,9 @@ pub fn service_disk_bdos(cpm: &mut Cpm, fs: &mut CpmFs, func: u8) -> Option<u8> 
                 Ok(Some(buf)) => {
                     cpm.write_block(fs.dma(), &buf);
                     fcb.set_seq_record(rr);
+                    // A random access opens the record's extent: `rc` is
+                    // that extent's.
+                    refresh_rc(fs, fcb);
                     0x00
                 }
                 Ok(None) | Err(_) => 0x01,
@@ -1322,6 +1337,7 @@ pub fn service_disk_bdos(cpm: &mut Cpm, fs: &mut CpmFs, func: u8) -> Option<u8> 
             match fs.write_record(fcb, rr, &data) {
                 Ok(()) => {
                     fcb.set_seq_record(rr);
+                    refresh_rc(fs, fcb);
                     0x00
                 }
                 // Write random uses CP/M's documented error codes: 0x06 =
@@ -2703,6 +2719,60 @@ mod tests {
         assert_eq!(cpm.read_block(DMA, 128), record, "the record was overwritten");
         // And the position still advanced.
         assert_eq!(cpm.read_block(FCB + 32, 1)[0], 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **Writing keeps `rc` -- the extent's record count -- as the BDOS
+    /// does.**  It stayed at whatever Make or Open left, so a guest that
+    /// wrote a file and then read `rc` from its FCB saw 0.  Sequential writes
+    /// count up to 128, the next extent starts again from 1, and a random
+    /// write or read leaves the count of the extent it went to.
+    #[test]
+    fn test_writes_keep_the_extent_record_count() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        let base = std::env::temp_dir().join(format!("xmodem_cpm_rc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("A")).unwrap();
+        let mut fs = CpmFs::new(base.clone());
+        let mut cpm = Cpm::new();
+
+        const FCB: u16 = 0x0200;
+        let mut fcb = [0u8; FCB_SIZE];
+        fcb[1..9].copy_from_slice(b"RC      ");
+        fcb[9..12].copy_from_slice(b"DAT");
+        cpm.write_block(FCB, &fcb);
+        let call = |cpm: &mut Cpm, fs: &mut CpmFs, f: u8| {
+            cpm.set_reg16(Reg16::DE, FCB);
+            service_disk_bdos(cpm, fs, f)
+        };
+        let ex_cr_rc = |cpm: &mut Cpm| {
+            let b = cpm.read_block(FCB, FCB_SIZE);
+            (b[12], b[32], b[15])
+        };
+        assert_eq!(call(&mut cpm, &mut fs, 22), Some(0), "make");
+
+        assert_eq!(call(&mut cpm, &mut fs, 21), Some(0));
+        assert_eq!(ex_cr_rc(&mut cpm), (0, 1, 1), "one record written");
+        for _ in 1..128 {
+            assert_eq!(call(&mut cpm, &mut fs, 21), Some(0));
+        }
+        assert_eq!(ex_cr_rc(&mut cpm), (0, 128, 128), "a full extent");
+        assert_eq!(call(&mut cpm, &mut fs, 21), Some(0));
+        assert_eq!(ex_cr_rc(&mut cpm), (1, 1, 1), "the next extent counts from one");
+
+        // Random write to record 300: extent 2, CR 44, 45 records in it.
+        let mut raw = cpm.read_block(FCB, FCB_SIZE);
+        raw[33..36].copy_from_slice(&[300u32 as u8, (300u32 >> 8) as u8, 0]);
+        cpm.write_block(FCB, &raw);
+        assert_eq!(call(&mut cpm, &mut fs, 34), Some(0));
+        assert_eq!(ex_cr_rc(&mut cpm), (2, 44, 45), "random write");
+
+        // Random read back in extent 0: a full one.
+        let mut raw = cpm.read_block(FCB, FCB_SIZE);
+        raw[33..36].copy_from_slice(&[5, 0, 0]);
+        cpm.write_block(FCB, &raw);
+        assert_eq!(call(&mut cpm, &mut fs, 33), Some(0));
+        assert_eq!(ex_cr_rc(&mut cpm), (0, 5, 128), "random read");
         let _ = std::fs::remove_dir_all(&base);
     }
 

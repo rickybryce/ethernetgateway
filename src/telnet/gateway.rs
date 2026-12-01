@@ -2640,6 +2640,12 @@ impl TelnetSession {
                                 // A peer that has just shown it speaks telnet
                                 // is asked for BINARY, once.
                                 iac.ask_binary(&mut replies_to_remote);
+                                // BINARY agreed while a CR waited for its
+                                // NUL: the rule no longer applies, so the
+                                // timer must not send one into binary data.
+                                if iac.sends_binary() {
+                                    crnul.cancel();
+                                }
                                 if !replies_to_remote.is_empty() {
                                     if remote_writer.write_all(&replies_to_remote).await.is_err() { break; }
                                     if remote_writer.flush().await.is_err() { break; }
