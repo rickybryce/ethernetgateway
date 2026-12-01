@@ -8664,14 +8664,14 @@ fn feed_all(iac: &mut GatewayTelnetIac, input: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// Build a reactive-refuse (cooperate=false) parser for tests that
 /// exercise the legacy strict-refuser behavior.
 fn reactive_iac() -> GatewayTelnetIac {
-    let (parser, _) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24);
+    let (parser, _) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24, true);
     parser
 }
 
 /// Build a cooperative parser (cooperate=true) and return the initial
 /// offer bytes along with the parser.
 fn cooperative_iac() -> (GatewayTelnetIac, Vec<u8>) {
-    GatewayTelnetIac::new(true, "ANSI".into(), 80, 24)
+    GatewayTelnetIac::new(true, "ANSI".into(), 80, 24, true)
 }
 
 #[test]
@@ -8716,9 +8716,164 @@ fn test_gateway_iac_will_echo_gets_do_reply() {
 fn test_gateway_iac_will_unsupported_gets_dont_reply() {
     // Unsupported options still get refused.
     let mut iac = reactive_iac();
-    let (data, replies) = feed_all(&mut iac, &[IAC, WILL, 0x00, b'A']); // BINARY
+    let (data, replies) = feed_all(&mut iac, &[IAC, WILL, 0x22, b'A']); // LINEMODE
     assert_eq!(data, b"A");
-    assert_eq!(replies, vec![IAC, DONT, 0x00]);
+    assert_eq!(replies, vec![IAC, DONT, 0x22]);
+}
+
+// ─── Telnet Gateway: BINARY and the NVT CR rule ──────────
+
+/// **BINARY is asked for once the peer is known to speak telnet, and not
+/// before.**  A raw-TCP service never sends a negotiation, so it is never
+/// sent one; a telnet server that sends any is asked, both ways, once.
+/// With negotiation on, the ask goes out at connect with the other offers.
+#[test]
+fn test_the_telnet_gateway_asks_a_telnet_peer_for_binary() {
+    let mut iac = reactive_iac();
+    let mut replies = Vec::new();
+    iac.ask_binary(&mut replies);
+    assert!(replies.is_empty(), "nothing is known about the peer yet");
+    let (_, replies) = feed_all(&mut iac, b"plain bytes");
+    assert!(replies.is_empty());
+    let mut more = Vec::new();
+    iac.ask_binary(&mut more);
+    assert!(more.is_empty(), "a peer that only sends data may be a raw service");
+
+    let (_, _) = feed_all(&mut iac, &[IAC, WILL, OPT_ECHO]);
+    let mut asked = Vec::new();
+    iac.ask_binary(&mut asked);
+    assert_eq!(asked, vec![IAC, WILL, 0x00, IAC, DO, 0x00]);
+    let mut again = Vec::new();
+    iac.ask_binary(&mut again);
+    assert!(again.is_empty(), "once");
+    // The peer agrees: our side is binary from its DO.
+    assert!(!iac.sends_binary());
+    let (_, replies) = feed_all(&mut iac, &[IAC, DO, 0x00, IAC, WILL, 0x00]);
+    assert!(replies.is_empty(), "acks, not new requests: {replies:?}");
+    assert!(iac.sends_binary());
+
+    let (_, initial) = cooperative_iac();
+    assert!(initial.windows(3).any(|w| w == [IAC, WILL, 0x00]), "{initial:?}");
+    assert!(initial.windows(3).any(|w| w == [IAC, DO, 0x00]), "{initial:?}");
+    assert!(GatewayTelnetIac::new(false, "ANSI".into(), 80, 24, true).1.is_empty(), "reactive mode still offers nothing");
+
+    // A peer that offers it first is agreed with, either way round.
+    let mut iac = reactive_iac();
+    let (_, replies) = feed_all(&mut iac, &[IAC, WILL, 0x00, IAC, DO, 0x00]);
+    assert_eq!(replies, vec![IAC, DO, 0x00, IAC, WILL, 0x00]);
+    assert!(iac.sends_binary());
+}
+
+/// **The caller's bytes are never rewritten, whatever was agreed.**  Adding
+/// a NUL after each CR for an NVT peer, and taking one off an NVT peer's CR
+/// NUL, were tried and reviewed out: a telnet caller's XMODEM upload lost
+/// every byte after a CR, and a server that refuses BINARY yet sends raw
+/// data lost its `0D 00`s -- identically on every retry.  Data from the
+/// peer passes as it came, binary or not.
+#[test]
+fn test_the_telnet_gateway_rewrites_no_data_byte() {
+    for opening in [
+        &[][..],
+        &[IAC, WILL, OPT_ECHO, IAC, WONT, 0x00, IAC, DONT, 0x00][..],
+        &[IAC, WILL, 0x00, IAC, DO, 0x00][..],
+    ] {
+        let mut iac = reactive_iac();
+        feed_all(&mut iac, opening);
+        let (data, _) = feed_all(&mut iac, b"a\r\x00b\r\nc\r");
+        assert_eq!(data, b"a\r\x00b\r\nc\r", "{opening:?}");
+        let (data, _) = feed_all(&mut iac, &[0, b'\r', IAC, IAC]);
+        assert_eq!(data, vec![0, b'\r', 0xFF], "{opening:?}");
+    }
+}
+
+/// **A telnet caller's side stays NVT.**  Its client keeps the NVT rule
+/// itself, and most never ask our server for BINARY, so its Enter is CR LF
+/// or CR NUL -- which a binary peer would take as two keys.  Only the
+/// peer's side is asked for, and the peer asking for ours is refused, as
+/// it always was for every caller.
+#[test]
+fn test_a_telnet_callers_side_of_the_gateway_stays_nvt() {
+    let (mut iac, initial) = GatewayTelnetIac::new(true, "ANSI".into(), 80, 24, false);
+    assert!(initial.windows(3).any(|w| w == [IAC, DO, 0x00]), "the peer's side: {initial:?}");
+    assert!(!initial.windows(3).any(|w| w == [IAC, WILL, 0x00]), "not ours: {initial:?}");
+    let (_, replies) = feed_all(&mut iac, &[IAC, DO, 0x00]);
+    assert_eq!(replies, vec![IAC, WONT, 0x00]);
+    assert!(!iac.sends_binary());
+
+    let (mut iac, _) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24, false);
+    feed_all(&mut iac, &[IAC, WILL, OPT_ECHO]);
+    let mut asked = Vec::new();
+    iac.ask_binary(&mut asked);
+    assert_eq!(asked, vec![IAC, DO, 0x00]);
+}
+
+/// **CR NUL, when the operator asks for it.**  Off by default; on, an SSH or
+/// serial caller's CR gets a NUL unless LF or NUL already follows it -- RFC
+/// 854's rule, which a CR LF already keeps.  Stuffing that CR LF turned it
+/// into CR NUL LF, two Enters to a strict server (found in review).  The
+/// byte after a CR is a separate event, so a CR waits `GW_CR_NUL_WAIT` for
+/// it and the bridge's timer sends the NUL if nothing comes.
+#[test]
+fn test_cr_nul_keeps_the_nvt_rule_without_doubling_cr_lf() {
+    let t0 = tokio::time::Instant::now();
+    let enc = |c: &mut CrNul, keys: &[u8]| {
+        let mut out = Vec::new();
+        c.encode(keys, t0, &mut out);
+        out
+    };
+    let mut c = CrNul::new();
+    assert_eq!(enc(&mut c, b"ls\r"), b"ls\r", "the CR goes at once");
+    assert_eq!(c.deadline(), Some(t0 + GW_CR_NUL_WAIT), "its NUL waits for the next byte");
+    assert_eq!(enc(&mut c, b"x"), b"\x00x", "a CR then anything else: the NUL first");
+    assert_eq!(c.deadline(), None);
+
+    let mut c = CrNul::new();
+    enc(&mut c, b"\r");
+    assert_eq!(enc(&mut c, b"\n"), b"\n", "CR LF already keeps the rule");
+    enc(&mut c, b"\r");
+    assert_eq!(enc(&mut c, b"\x00"), b"\x00", "so does CR NUL");
+    assert_eq!(enc(&mut c, b"a\r\rb\r\n"), b"a\r\x00\r\x00b\r\n", "within one batch too");
+
+    let mut c = CrNul::new();
+    enc(&mut c, b"\r");
+    let mut out = Vec::new();
+    c.due(&mut out);
+    assert_eq!(out, b"\x00", "nothing followed: the timer sends it");
+    assert_eq!(enc(&mut c, b"\n"), b"\n", "and owes nothing after");
+    enc(&mut c, b"\r");
+    c.cancel();
+    assert_eq!(enc(&mut c, b"x"), b"x", "BINARY agreed: nothing owed");
+    assert!(GW_CR_NUL_WAIT > std::time::Duration::from_millis(34), "longer than a byte at 300 baud");
+
+    assert!(!crate::config::Config::default().telnet_gateway_cr_nul, "off by default");
+    // The bridge: only for a raw caller, only to a telnet peer not sending
+    // binary, writing what the encoder produced, with a timer for the NUL;
+    // raw mode decided before any of it.
+    let src = include_str!("gateway.rs");
+    assert!(src.contains("let cr_nul = cfg.telnet_gateway_cr_nul && !local_telnet;"));
+    let branch = src.find("} else if cr_nul && iac.telnet_peer && !iac.sends_binary() {").expect("the branch");
+    let body = &src[branch..branch + 400];
+    assert!(body.contains("crnul.encode(&keys"), "{body}");
+    assert!(body.contains("write_telnet_data(&mut remote_writer, &stuffed)"), "{body}");
+    assert!(body.contains("crnul.cancel();"), "{body}");
+    let raw = src.find("remote_writer.write_all(&keys).await.is_ok()").unwrap();
+    assert!(raw < branch && branch - raw < 200, "raw mode is decided first");
+    assert!(src.contains("_ = tokio::time::sleep_until(cr_at), if crnul.deadline().is_some() => {"));
+}
+
+/// The bridge asks after every read from the peer, and builds the parser
+/// with its own side binary only for a caller that is not on telnet.
+#[test]
+fn test_the_telnet_bridge_asks_for_binary_after_reading() {
+    let src = include_str!("gateway.rs");
+    let feed = src.find("iac.feed(b, &mut data_from_remote, &mut replies_to_remote);").expect("the feed loop");
+    let ask = src[feed..].find("iac.ask_binary(&mut replies_to_remote);").expect("an ask after it");
+    let write = src[feed..].find("if !replies_to_remote.is_empty()").expect("the reply write");
+    assert!(ask < write, "asked before the replies are written");
+    let new = src.find("GatewayTelnetIac::new(\n").expect("the bridge builds a parser");
+    let args = &src[new..new + 600];
+    assert!(args.contains("!local_telnet,"), "{args}");
+    assert_eq!(src.matches("GatewayTelnetIac::new(").count(), 1);
 }
 
 #[test]
@@ -8842,7 +8997,8 @@ fn test_gateway_iac_split_across_feeds() {
 #[test]
 fn test_gateway_cooperative_initial_offers() {
     // Cooperate mode advertises WILL TTYPE, WILL NAWS, and requests
-    // DO ECHO at connect so the remote echoes the user's keystrokes.
+    // DO ECHO at connect so the remote echoes the user's keystrokes --
+    // and BINARY both ways (see `ask_binary`).
     let (_, initial) = cooperative_iac();
     assert_eq!(
         initial,
@@ -8850,6 +9006,8 @@ fn test_gateway_cooperative_initial_offers() {
             IAC, WILL, OPT_TTYPE,
             IAC, WILL, OPT_NAWS,
             IAC, DO, OPT_ECHO,
+            IAC, WILL, 0x00,
+            IAC, DO, 0x00,
         ],
     );
 }
@@ -8871,7 +9029,7 @@ fn test_gateway_cooperative_will_echo_is_ack() {
 #[test]
 fn test_gateway_reactive_no_initial_offers() {
     // Reactive mode (cooperate=false) sends nothing at connect.
-    let (_, initial) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24);
+    let (_, initial) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24, true);
     assert!(initial.is_empty());
 }
 
@@ -8957,7 +9115,7 @@ fn test_gateway_cooperative_dont_ttype_withdraws() {
 #[test]
 fn test_gateway_cooperative_naws_sent_with_local_dimensions() {
     // Feed custom dimensions and verify SB NAWS reflects them.
-    let (mut iac, _) = GatewayTelnetIac::new(true, "PETSCII".into(), 40, 25);
+    let (mut iac, _) = GatewayTelnetIac::new(true, "PETSCII".into(), 40, 25, true);
     let (_, replies) = feed_all(&mut iac, &[IAC, DO, OPT_NAWS]);
     let expected = [
         IAC, SB, OPT_NAWS,
@@ -8972,7 +9130,7 @@ fn test_gateway_cooperative_naws_sent_with_local_dimensions() {
 fn test_gateway_cooperative_naws_value_ff_is_escaped() {
     // An 0xFF byte in a NAWS dimension must be IAC-doubled per RFC 854.
     // 255x255 would contain two 0xFF bytes in the size field.
-    let (mut iac, _) = GatewayTelnetIac::new(true, "ANSI".into(), 0x00FF, 0x00FF);
+    let (mut iac, _) = GatewayTelnetIac::new(true, "ANSI".into(), 0x00FF, 0x00FF, true);
     let (_, replies) = feed_all(&mut iac, &[IAC, DO, OPT_NAWS]);
     let expected = [
         IAC, SB, OPT_NAWS,
@@ -9199,6 +9357,7 @@ mod qmethod_proptest {
                 "ANSI".into(),
                 80,
                 24,
+                true,
             );
             let mut data = Vec::new();
             let mut replies = Vec::new();
@@ -9226,6 +9385,7 @@ mod qmethod_proptest {
                 "ANSI".into(),
                 80,
                 24,
+                true,
             );
             let mut data = Vec::new();
             let mut replies = Vec::new();

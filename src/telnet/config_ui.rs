@@ -3598,6 +3598,13 @@ impl TelnetSession {
             };
             self.send_line(&format!("  Cooperative: {}", coop))
                 .await?;
+            let cr_nul = if cfg.telnet_gateway_cr_nul {
+                self.green("On")
+            } else {
+                self.dim("Off")
+            };
+            self.send_line(&format!("  CR NUL:      {}", cr_nul))
+                .await?;
             let ssh_auth = if cfg.ssh_gateway_auth == "password" {
                 self.yellow("Password")
             } else {
@@ -3658,6 +3665,11 @@ impl TelnetSession {
             ))
             .await?;
             self.send_line(&format!(
+                "  {}  Toggle CR NUL (strict servers)",
+                self.cyan("N")
+            ))
+            .await?;
+            self.send_line(&format!(
                 "  {}  Toggle SSH auth (Key/Password)",
                 self.cyan("S")
             ))
@@ -3700,6 +3712,14 @@ impl TelnetSession {
                     let v = new_val.to_string();
                     tokio::task::spawn_blocking(move || {
                         config::update_config_value("telnet_gateway_raw", &v);
+                    })
+                    .await
+                    .ok();
+                }
+                "n" => {
+                    let v = (!cfg.telnet_gateway_cr_nul).to_string();
+                    tokio::task::spawn_blocking(move || {
+                        config::update_config_value("telnet_gateway_cr_nul", &v);
                     })
                     .await
                     .ok();
@@ -3777,7 +3797,7 @@ impl TelnetSession {
                 }
                 "q" => return Ok(()),
                 _ => {
-                    self.show_error("Press T, C, S, P, W, R, H, or Q.").await?;
+                    self.show_error("Press T, C, N, S, P, W, R, H, or Q.").await?;
                 }
             }
         }
@@ -3811,12 +3831,18 @@ impl TelnetSession {
                 "",
                 "  Telnet mode options:",
                 "    Cooperative - proactively offers",
-                "      TTYPE, NAWS, DO ECHO so BBSes",
-                "      that wait for the client to",
-                "      ask first still get full-",
+                "      TTYPE, NAWS, DO ECHO, BINARY so",
+                "      BBSes that wait for the client",
+                "      to ask first still get full-",
                 "      screen behavior. Enable for",
                 "      cooperative telnet servers;",
                 "      disable for raw-TCP services.",
+                "    CR NUL - an SSH or serial",
+                "      caller's CR goes as CR NUL",
+                "      to a remote that refuses",
+                "      BINARY (RFC 854). Only for",
+                "      strict servers; off by",
+                "      default.",
                 "",
                 "  SSH auth:",
                 "    Key      - offer the gateway's",
@@ -3899,13 +3925,22 @@ impl TelnetSession {
                 "",
                 "  Cooperative mode (Telnet only):",
                 "    When on, the gateway sends WILL TTYPE,",
-                "    WILL NAWS, and DO ECHO proactively so",
-                "    BBSes that wait for the client to ask",
-                "    first still get echo cooperation,",
+                "    WILL NAWS, DO ECHO and BINARY",
+                "    proactively so BBSes that wait for the",
+                "    client to ask first still get echo",
+                "    cooperation,",
                 "    terminal-type adaptation, and full-screen",
                 "    window sizing. Off by default so raw-TCP",
                 "    services aren't spammed with IAC bytes",
                 "    they can't parse.",
+                "",
+                "  CR NUL (Telnet only):",
+                "    When on, an SSH or serial caller's CR",
+                "    goes out as CR NUL to a remote that has",
+                "    refused BINARY, as RFC 854 asks. For",
+                "    strict servers only: one that does not",
+                "    remove the NUL gets it in uploads. A",
+                "    telnet caller's bytes never change.",
                 "",
                 "  SSH auth:",
                 "    Key      - offer the gateway's Ed25519",

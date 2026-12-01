@@ -599,6 +599,20 @@ pub(in crate::telnet) enum OptState {
 ///   when `cooperate == true`.  Gated because cooperation implies
 ///   proactive `WILL TTYPE` / `WILL NAWS` at connect, which raw-TCP
 ///   services would see as garbage.
+/// - **BINARY** (RFC 856) — asked for (`ask_binary`) once the peer is known
+///   to speak telnet: at connect when `cooperate` is on, else as soon as
+///   the peer sends a negotiation of its own, which a raw-TCP service never
+///   does.  The peer's side (`DO BINARY`, its downloads to us) always; our
+///   side (`WILL BINARY`) only for a caller whose bytes are raw -- SSH or
+///   serial (`binary_ours`).  A raw caller's bare CR and an upload's `0D 00`
+///   are then what the protocol says they are, where on an NVT link a CR
+///   must be followed by LF or NUL.  A telnet caller's side stays NVT, as
+///   it always was: its own client keeps that rule, and most never ask our
+///   server for BINARY.  **No byte is ever rewritten** -- a peer that
+///   refuses gets the bytes as before.  Adding or stripping NULs was tried
+///   and reviewed out: a telnet caller's XMODEM upload lost every byte after
+///   a CR, and a server that refuses BINARY yet sends raw data lost its
+///   `0D 00`s, both identically on every retry.
 /// - **Everything else** — refused: `WILL → DONT`, `DO → WONT`.
 ///
 /// The parser never initiates a TTYPE/NAWS request from the peer side;
@@ -631,6 +645,14 @@ pub(in crate::telnet) struct GatewayTelnetIac {
     /// with `IAC IAC` already unescaped to single 0xFF.
     pub(in crate::telnet) sb_option: u8,
     pub(in crate::telnet) sb_body: Vec<u8>,
+    /// The peer speaks telnet: we offered options (`cooperate`), or it has
+    /// sent a negotiation.  Until then nothing is asked and no NVT rule is
+    /// applied -- the far end may be a raw-TCP service.
+    pub(in crate::telnet) telnet_peer: bool,
+    /// `ask_binary` has run.
+    binary_asked: bool,
+    /// Our side may be binary: the caller's bytes are raw (SSH, serial).
+    binary_ours: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -660,6 +682,7 @@ impl GatewayTelnetIac {
         terminal_name: String,
         window_cols: u16,
         window_rows: u16,
+        binary_ours: bool,
     ) -> (Self, Vec<u8>) {
         let mut parser = Self {
             state: GatewayIacState::Normal,
@@ -673,6 +696,9 @@ impl GatewayTelnetIac {
             sent_wont: Box::new([false; 256]),
             sb_option: 0,
             sb_body: Vec::new(),
+            telnet_peer: cooperate,
+            binary_asked: false,
+            binary_ours,
         };
         let mut initial = Vec::new();
         if cooperate {
@@ -686,22 +712,47 @@ impl GatewayTelnetIac {
             initial.extend_from_slice(&[IAC, WILL, OPT_TTYPE]);
             initial.extend_from_slice(&[IAC, WILL, OPT_NAWS]);
             initial.extend_from_slice(&[IAC, DO, OPT_ECHO]);
+            parser.ask_binary(&mut initial);
         }
         (parser, initial)
+    }
+
+    /// Ask for BINARY, once, if the peer speaks telnet -- its side always,
+    /// ours when `binary_ours` (see the type comment).  Called at connect and
+    /// after every read from the peer.
+    pub(in crate::telnet) fn ask_binary(&mut self, replies: &mut Vec<u8>) {
+        if !self.telnet_peer || self.binary_asked {
+            return;
+        }
+        self.binary_asked = true;
+        if self.binary_ours {
+            self.request_local_enable(OPT_BINARY, replies);
+        }
+        let idx = OPT_BINARY as usize;
+        if self.him_state[idx] == OptState::No {
+            self.him_state[idx] = OptState::WantYes;
+            self.sent_dont[idx] = false;
+            replies.extend_from_slice(&[IAC, DO, OPT_BINARY]);
+        }
+    }
+
+    /// Whether what we send the peer is binary (RFC 856 agreed our way).
+    pub(in crate::telnet) fn sends_binary(&self) -> bool {
+        self.us_state[OPT_BINARY as usize] == OptState::Yes
     }
 
     /// True if we should answer the peer's `WILL <opt>` with `DO <opt>`.
     pub(in crate::telnet) fn cooperate_with_his_will(&self, opt: u8) -> bool {
         // ECHO from the server is always welcome — it means "I'll echo
         // your input," which for a retro user is what makes typing
-        // visible.  Everything else (WILL TTYPE / WILL NAWS from the
-        // server is unusual) we decline.
-        opt == OPT_ECHO
+        // visible.  BINARY too (see the type comment).  Everything else
+        // (WILL TTYPE / WILL NAWS from the server is unusual) we decline.
+        opt == OPT_ECHO || opt == OPT_BINARY
     }
 
     /// True if we should answer the peer's `DO <opt>` with `WILL <opt>`.
     pub(in crate::telnet) fn cooperate_with_his_do(&self, opt: u8) -> bool {
-        self.cooperate && (opt == OPT_TTYPE || opt == OPT_NAWS)
+        (opt == OPT_BINARY && self.binary_ours) || (self.cooperate && (opt == OPT_TTYPE || opt == OPT_NAWS))
     }
 
     pub(in crate::telnet) fn feed(&mut self, byte: u8, data: &mut Vec<u8>, replies: &mut Vec<u8>) {
@@ -720,9 +771,11 @@ impl GatewayTelnetIac {
                         self.state = GatewayIacState::Normal;
                     }
                     SB => {
+                        self.telnet_peer = true;
                         self.state = GatewayIacState::SawSbOption;
                     }
                     WILL | WONT | DO | DONT => {
+                        self.telnet_peer = true;
                         self.state = GatewayIacState::SawVerb(byte);
                     }
                     _ => {
@@ -959,10 +1012,7 @@ impl GatewayTelnetIac {
     /// Ask for our side of `opt` to be enabled (send `WILL`).  Advances
     /// the Q-method state for `us_state[opt]` per RFC 1143 §7.
     ///
-    /// Currently unused by `gateway_telnet` — we only enter `WantYes` via
-    /// the proactive offers in `new()` — but kept for symmetry and so
-    /// future active-change flows compile cleanly.
-    #[allow(dead_code)]
+    /// Used by `ask_binary`.
     pub(in crate::telnet) fn request_local_enable(&mut self, opt: u8, replies: &mut Vec<u8>) {
         let idx = opt as usize;
         match self.us_state[idx] {
@@ -1196,6 +1246,63 @@ pub(in crate::telnet) fn gateway_input_for_remote(
     }
     let b = if petscii { petscii_to_ascii_byte(byte) } else { byte };
     out.push(if b == erase_char && erase_char != 0x7F { 0x7F } else { b });
+}
+
+/// The NVT CR rule (RFC 854) for an SSH or serial caller's bytes, when the
+/// operator turns on `telnet_gateway_cr_nul`: a CR must be followed by LF or
+/// NUL, so a CR followed by anything else -- or by nothing -- gets a NUL.
+/// A CR already followed by LF or NUL is left alone: stuffing it would turn a
+/// CR LF Enter into CR NUL LF, two keys to the server (found in review).
+///
+/// CR and the byte after it arrive as separate events, so the decision waits
+/// for that byte, at most `GW_CR_NUL_WAIT`; the bridge's timer branch then
+/// sends the NUL (`due`).  Off by default because it adds a byte: a server
+/// that negotiates but does not take the NUL off would find it in uploads.
+pub(in crate::telnet) struct CrNul {
+    /// A CR has gone out and its NUL is undecided; when to send it anyway.
+    pending: Option<tokio::time::Instant>,
+}
+
+/// See `CrNul`.  Longer than a byte at 300 baud (33 ms), so a CR LF coming
+/// down a slow serial line is still seen as one; short enough not to delay
+/// an Enter noticeably.
+pub(in crate::telnet) const GW_CR_NUL_WAIT: std::time::Duration =
+    std::time::Duration::from_millis(50);
+
+impl CrNul {
+    pub(in crate::telnet) fn new() -> Self {
+        Self { pending: None }
+    }
+
+    /// `keys` as they go to the remote, the NUL rule applied.
+    pub(in crate::telnet) fn encode(&mut self, keys: &[u8], now: tokio::time::Instant, out: &mut Vec<u8>) {
+        for &k in keys {
+            if self.pending.take().is_some() && k != b'\n' && k != 0 {
+                out.push(0);
+            }
+            out.push(k);
+            if k == b'\r' {
+                self.pending = Some(now + GW_CR_NUL_WAIT);
+            }
+        }
+    }
+
+    /// When an undecided CR gets its NUL anyway.
+    pub(in crate::telnet) fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending
+    }
+
+    /// The timer ran out: the NUL, now.
+    pub(in crate::telnet) fn due(&mut self, out: &mut Vec<u8>) {
+        if self.pending.take().is_some() {
+            out.push(0);
+        }
+    }
+
+    /// The rule stopped applying (BINARY agreed): nothing is owed.
+    pub(in crate::telnet) fn cancel(&mut self) {
+        self.pending = None;
+    }
 }
 
 /// Normalize a client input byte for SSH gateway forwarding.
@@ -2338,6 +2445,9 @@ impl TelnetSession {
             terminal_name,
             cols,
             rows,
+            // Our side binary only for a caller whose bytes are raw; a
+            // telnet caller's stay on the NVT link they always had.
+            !local_telnet,
         );
         if !raw && !initial_offers.is_empty() {
             if remote_writer.write_all(&initial_offers).await.is_err() {
@@ -2356,6 +2466,12 @@ impl TelnetSession {
         }
         let mut data_from_remote: Vec<u8> = Vec::with_capacity(4096);
         let mut replies_to_remote: Vec<u8> = Vec::new();
+        // The operator's CR NUL setting, for a caller whose bytes are raw
+        // (a telnet caller's own client keeps the NVT rule).  Applied while
+        // the remote speaks telnet and our side is not binary -- see `CrNul`.
+        let cr_nul = cfg.telnet_gateway_cr_nul && !local_telnet;
+        let mut crnul = CrNul::new();
+        let mut stuffed: Vec<u8> = Vec::new();
 
         // Gateway byte-tracing (EGATEWAY_GATEWAY_DEBUG) — mirrors the SSH
         // gateway path so the Telnet Gateway can be checked for the same
@@ -2379,7 +2495,18 @@ impl TelnetSession {
             esc.grace(tokio::time::Instant::now());
             let esc_at = esc.held_until()
                 .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
+            // A placeholder while no CR waits for its NUL; that branch is
+            // disabled then.
+            let cr_at = crnul.deadline()
+                .unwrap_or_else(|| tokio::time::Instant::now() + GW_CR_NUL_WAIT);
             tokio::select! {
+                _ = tokio::time::sleep_until(cr_at), if crnul.deadline().is_some() => {
+                    // Nothing followed the CR: its NUL goes now.
+                    stuffed.clear();
+                    crnul.due(&mut stuffed);
+                    if remote_writer.write_all(&stuffed).await.is_err() { break; }
+                    if remote_writer.flush().await.is_err() { break; }
+                }
                 _ = tokio::time::sleep(idle_timeout), if !idle_timeout.is_zero() => {
                     // Idle in both directions past the timeout window —
                     // disconnect so a half-open client can't pin the
@@ -2456,7 +2583,12 @@ impl TelnetSession {
                             }
                             let write_ok = if raw {
                                 remote_writer.write_all(&keys).await.is_ok()
+                            } else if cr_nul && iac.telnet_peer && !iac.sends_binary() {
+                                stuffed.clear();
+                                crnul.encode(&keys, tokio::time::Instant::now(), &mut stuffed);
+                                write_telnet_data(&mut remote_writer, &stuffed).await.is_ok()
                             } else {
+                                crnul.cancel();
                                 write_telnet_data(&mut remote_writer, &keys).await.is_ok()
                             };
                             if !write_ok { break; }
@@ -2505,6 +2637,9 @@ impl TelnetSession {
                                 for &b in &remote_buf[..n] {
                                     iac.feed(b, &mut data_from_remote, &mut replies_to_remote);
                                 }
+                                // A peer that has just shown it speaks telnet
+                                // is asked for BINARY, once.
+                                iac.ask_binary(&mut replies_to_remote);
                                 if !replies_to_remote.is_empty() {
                                     if remote_writer.write_all(&replies_to_remote).await.is_err() { break; }
                                     if remote_writer.flush().await.is_err() { break; }

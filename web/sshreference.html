@@ -1083,6 +1083,15 @@ example.com:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
                     you out for pressing Up twice. The <code>[</code> between them is the
                     whole signal, so any other key resets the pair.
                 </div>
+                <div class="callout callout-info">
+                    <strong>Esc, then an arrow key:</strong> pressing Esc to leave
+                    <code>vi</code>'s insert mode and then Up a moment later is two Esc
+                    bytes in a row inside the half second, and used to disconnect you
+                    mid-edit. So the second Esc of a pair waits up to 150&nbsp;ms for what
+                    follows it: a <code>[</code> or <code>O</code> makes it the start of a
+                    key, and both go to the remote; anything else, or nothing, is the
+                    disconnect. A single Esc is still sent the moment you press it.
+                </div>
                 <div class="callout callout-warn">
                     <strong>Changed behaviour:</strong> the two presses must now be
                     <em>quick</em>. They previously counted as a pair however far apart,

@@ -3504,6 +3504,16 @@ impl App {
                 &mut self.cfg.telnet_gateway_negotiate,
                 "Negotiate TTYPE / NAWS with remote (Telnet mode only)",
             );
+            ui.checkbox(
+                &mut self.cfg.telnet_gateway_cr_nul,
+                "Send CR as CR NUL to a non-BINARY remote",
+            )
+            .on_hover_text(
+                "For strict telnet servers that refuse BINARY: an SSH or serial \
+                 caller's CR goes out as CR NUL, as RFC 854 asks. A telnet \
+                 caller's bytes are never changed. Leave off unless a server \
+                 needs it: one that does not remove the NUL gets it in uploads.",
+            );
         });
 
         ui.add_space(6.0);

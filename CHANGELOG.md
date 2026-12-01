@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **ESC then an arrow key no longer disconnects** from the SSH, Telnet or
+  serial gateway or an add-on (`ESC` to leave vi's insert mode, then Up).
+  The second ESC of a pair waits up to 150 ms for the rest of a key; a lone
+  ESC is still sent at once, and ESC twice still leaves.
+- **Telnet Gateway negotiates BINARY** (RFC 856) with a remote that speaks
+  telnet: the remote's side always, the gateway's side for SSH and serial
+  callers. It refused BINARY before, even from servers that offered it.
+  No byte is added or removed either way.
+
+### Added
+
+- **`telnet_gateway_cr_nul`** (off by default): the Telnet Gateway sends an
+  SSH or serial caller's CR as CR NUL to a remote that has not agreed
+  BINARY, as RFC 854 asks, for strict servers. In the desktop GUI, the web
+  configuration page and the telnet Gateway Configuration menu (`N`).
+- **Web browser:** pages are read in their own character set; `<base
+  href>` is honoured; forms in old table layouts keep their fields;
+  Gopher+ text keeps its leading dots; bookmarks saved at the same moment
+  by two sessions are both kept.
+- **AI chat:** a long error message fits a 22-row screen.
+- **CP/M:** the last record of an extent leaves CR at 128, as CP/M 2.2
+  does. **88-HDSK:** an untaken status byte no longer leads the next read;
+  a boot program larger than 64 KB is refused.
+
 ## [1.1.1] - 2026-11-29
 
 ### Added

@@ -413,6 +413,14 @@
 
         .verify p:last-child { margin-bottom: 0; }
 
+        /* ---- System requirements ---- */
+        .req-head { margin: 40px 0 16px; }
+        .req-head h3 { font-size: 22px; }
+        .req dl { margin: 0; }
+        .req dt { font-family: var(--mono); font-size: 13px; letter-spacing: 1px; text-transform: uppercase; color: var(--amber); margin-top: 14px; }
+        .req dt:first-child { margin-top: 0; }
+        .req dd { margin: 4px 0 0; color: var(--muted); font-size: 15.5px; }
+
         /* ---- Screenshot ---- */
         .shot {
             border: 1px solid var(--line-strong);
@@ -718,6 +726,43 @@ CONNECT 9600
                         first launch, the terminal types and every setting.
                     </p>
                 </div>
+
+                <div class="req-head" id="requirements">
+                    <p class="section-label">System requirements</p>
+                    <h3>What it runs on</h3>
+                </div>
+                <div class="grid grid-2">
+                    <div class="card req">
+                        <h3>To run it</h3>
+                        <dl>
+                            <dt>Raspberry&nbsp;Pi</dt>
+                            <dd>Pi&nbsp;4 or newer recommended, with a <strong>64-bit</strong> OS such as Raspberry&nbsp;Pi&nbsp;OS (64-bit). There is no 32-bit build.</dd>
+                            <dt>PC</dt>
+                            <dd>Any 64-bit Intel or AMD machine running Windows&nbsp;10/11 or a current Linux distribution.</dd>
+                            <dt>Mac</dt>
+                            <dd>Apple Silicon (M1 or later). There is no build for Intel Macs.</dd>
+                            <dt>Memory</dt>
+                            <dd>2&nbsp;GB of RAM or more.</dd>
+                            <dt>Disk</dt>
+                            <dd>The program takes about 50&nbsp;MB. Allow 1&nbsp;GB free, plus room for your transfer folder and any CP/M disk images you keep.</dd>
+                            <dt>Serial (optional)</dt>
+                            <dd>A USB-to-serial adapter or a Pi's own UART, for a computer on a cable rather than the network.</dd>
+                        </dl>
+                    </div>
+                    <div class="card req">
+                        <h3>To build it from source</h3>
+                        <dl>
+                            <dt>Toolchain</dt>
+                            <dd>Rust 1.92 or newer, installed with <a href="https://rustup.rs/">rustup</a>.</dd>
+                            <dt>Memory</dt>
+                            <dd>8&nbsp;GB of RAM recommended. With 4&nbsp;GB, add swap: linking can run out of memory.</dd>
+                            <dt>Disk</dt>
+                            <dd>About 10&nbsp;GB free for a release build (<code>cargo build --release</code>), toolchain included. Running the full test suite builds far more: allow 64&nbsp;GB.</dd>
+                            <dt>Time</dt>
+                            <dd>Minutes on a desktop; considerably longer on a Raspberry&nbsp;Pi.</dd>
+                        </dl>
+                    </div>
+                </div>
             </div>
         </section>
 
@@ -811,7 +856,7 @@ CONNECT 9600
                     <p class="section-label">About the author</p>
                     <h2>About Ricky Bryce</h2>
                     <p class="muted">
-                        Ethernet Gateway is a Rust project by Ricky Bryce. Major portions of it
+                        Ethernet Gateway is a Rust project put together by Ricky Bryce. Major portions of it
                         were developed with AI coding tools, chiefly Claude Code (Anthropic) and
                         ChatGPT (OpenAI). It is tested on real hardware, including an
                         AltairDuino, an SC126, a Commodore 64 and Raspberry Pis. Every change

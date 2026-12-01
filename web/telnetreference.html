@@ -4,7 +4,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Telnet Negotiation Reference &mdash; Ethernet Gateway v1.1.2</title>
-    <meta name="description" content="A guide to the telnet option-negotiation process in the Ethernet Gateway: the IAC command bytes, the WILL/WONT/DO/DONT verbs and what each means, the purpose of every option the gateway handles (ECHO, SGA, TTYPE, NAWS, STATUS, TIMING-MARK), subnegotiation, the RFC 1143 Q-method that prevents loops, and the inbound-server vs outbound-gateway negotiation policies.">
+    <meta name="description" content="A guide to the telnet option-negotiation process in the Ethernet Gateway: the IAC command bytes, the WILL/WONT/DO/DONT verbs and what each means, the purpose of every option the gateway handles (BINARY, ECHO, SGA, TTYPE, NAWS, STATUS, TIMING-MARK), subnegotiation, the RFC 1143 Q-method that prevents loops, and the inbound-server vs outbound-gateway negotiation policies.">
     <link rel="icon" type="image/png" href="eglogobrightsmall.png">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -991,7 +991,7 @@
                 <p class="dim-text">Where the gateway sits in the wider telnet option landscape. &ldquo;Refused&rdquo; means it is acknowledged with <code>WONT</code>/<code>DONT</code> and left off &mdash; it does no harm, the feature just isn't used.</p>
                 <table class="data-table">
                     <tr><th>Opt</th><th>Name</th><th>RFC</th><th>Gateway</th></tr>
-                    <tr><td>0</td><td>BINARY (Transmit-Binary)</td><td>856</td><td><strong>Refused</strong> &mdash; uses IAC-escaping instead (see Data Phase).</td></tr>
+                    <tr><td>0</td><td>BINARY (Transmit-Binary)</td><td>856</td><td><strong>Agreed</strong> both ways when a client asks; the Telnet Gateway asks a remote for it (see Data Phase).</td></tr>
                     <tr><td>1</td><td>ECHO</td><td>857</td><td><strong>Supported</strong></td></tr>
                     <tr><td>3</td><td>SGA (Suppress Go-Ahead)</td><td>858</td><td><strong>Supported</strong></td></tr>
                     <tr><td>5</td><td>STATUS</td><td>859</td><td><strong>Supported</strong></td></tr>
@@ -1071,14 +1071,15 @@
                     command byte, and a serial wire isn't an NVT.
                 </p>
 
-                <div class="cat">Why not BINARY mode?</div>
+                <div class="cat">BINARY mode</div>
                 <p class="dim-text">
                     The <strong>BINARY</strong> option (0, RFC&nbsp;856) formally <em>suspends</em>
                     the NVT text rules so all 256 byte values pass literally &mdash; the
-                    &ldquo;clean 8-bit pipe&rdquo; a file transfer wants. The gateway doesn't
-                    negotiate it (it refuses <code>DO BINARY</code> with <code>WONT</code>;
-                    many retro clients don't implement BINARY), but it applies the same
-                    substance on the transfer path: escape <code>IAC</code>, pass everything
+                    &ldquo;clean 8-bit pipe&rdquo; a file transfer wants. As a server the
+                    gateway agrees to it in both directions when a client asks (refusing it
+                    told a NovaTerm the opposite of what the gateway does, and its Punter
+                    upload never passed block 0). A client that never asks still gets the
+                    same substance on the transfer path: escape <code>IAC</code>, pass everything
                     else &mdash; including <code>CR</code> &mdash; literally. Earlier builds also
                     stuffed <code>CR NUL</code> there; that NVT <em>text</em> rule corrupted
                     binary transfers through telnet&harr;serial bridges (e.g. tcpser) that don't
@@ -1176,10 +1177,28 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
                 <p class="intro">When you dial a remote host through the gateway, its negotiation policy depends on the configured mode.</p>
                 <table class="data-table">
                     <tr><th>Mode</th><th>Negotiation behaviour</th></tr>
-                    <tr><td><strong>Reactive</strong> <em>(default)</em></td><td>Parse IAC both ways but send no proactive offers. Accept a remote <code>WILL ECHO</code> with <code>DO ECHO</code>; refuse every other peer-initiated option (<code>WILL &rarr; DONT</code>, <code>DO &rarr; WONT</code>); escape outbound <code>0xFF</code> as <code>IAC IAC</code>. Works with real telnet servers <em>and</em> raw-TCP services on port 23.</td></tr>
-                    <tr><td><strong>Cooperative</strong></td><td>Everything reactive does, plus proactive <code>WILL TTYPE</code> / <code>WILL NAWS</code> / <code>DO ECHO</code> at connect; answers <code>SB TTYPE SEND</code> with your terminal type (PETSCII / ANSI / DUMB) and <code>DO NAWS</code> with your real window size, forwarding live resizes. Turn this on for modern BBSes.</td></tr>
+                    <tr><td><strong>Reactive</strong> <em>(default)</em></td><td>Parse IAC both ways but send no offers at connect. Accept a remote <code>WILL ECHO</code> with <code>DO ECHO</code> and a remote <code>WILL</code>/<code>DO BINARY</code>; refuse every other peer-initiated option (<code>WILL &rarr; DONT</code>, <code>DO &rarr; WONT</code>); escape outbound <code>0xFF</code> as <code>IAC IAC</code>. Once the remote has sent a negotiation of its own &mdash; proof it speaks telnet &mdash; ask it once for <code>BINARY</code>: its own side always, and the gateway's side when you came in over SSH or a serial port. Works with real telnet servers <em>and</em> raw-TCP services on port 23, which never negotiate and so are never asked.</td></tr>
+                    <tr><td><strong>Cooperative</strong></td><td>Everything reactive does, plus proactive <code>WILL TTYPE</code> / <code>WILL NAWS</code> / <code>DO ECHO</code> / <code>DO BINARY</code> (and <code>WILL BINARY</code> for an SSH or serial caller) at connect; answers <code>SB TTYPE SEND</code> with your terminal type (PETSCII / ANSI / DUMB) and <code>DO NAWS</code> with your real window size, forwarding live resizes. Turn this on for modern BBSes.</td></tr>
                     <tr><td><strong>Raw TCP</strong></td><td>The entire IAC layer is disabled &mdash; no parsing inbound, no escaping outbound &mdash; for destinations that aren't really telnet. (Bytes to <em>your</em> local client are still IAC-escaped so your own telnet client isn't confused.)</td></tr>
                 </table>
+                <div class="callout callout-info">
+                    <strong>Why ask for BINARY, and why only sometimes for our side.</strong>
+                    Without it the link is an NVT, where a <code>CR</code> must be followed by
+                    <code>LF</code> or <code>NUL</code>. An SSH or serial caller's Enter is a
+                    bare <code>CR</code> and its uploads carry raw bytes, so for those callers
+                    the gateway asks to send binary and the bytes are then exactly what the
+                    protocol says. A telnet caller's own client keeps the NVT rule &mdash; its
+                    Enter is <code>CR LF</code> or <code>CR NUL</code>, which a binary remote
+                    would read as two keys &mdash; so its side stays NVT, as it always was.
+                    <strong>No byte is ever added or removed</strong>: a remote that refuses
+                    gets the same bytes as before &mdash; unless you turn on
+                    <code>telnet_gateway_cr_nul</code> (off by default), which sends an SSH
+                    or serial caller's <code>CR</code> as <code>CR NUL</code> to a strict
+                    telnet server that refuses BINARY (a <code>CR LF</code> already keeps
+                    the rule and is left alone). (Stuffing <code>CR NUL</code> and stripping
+                    it were tried and taken out in review: either one breaks a transfer on
+                    some real server, the same way on every retry.)
+                </div>
                 <div class="callout callout-info">
                     Set the mode from the GUI / web <em>Server &rarr; More</em> popup or the
                     telnet <em>Configuration &rarr; Gateway Configuration</em> menu &mdash; see
@@ -1190,7 +1209,9 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
                     <strong>The Esc key is shared with the SSH gateway too.</strong>
                     Every Esc is passed straight to the remote &mdash; <code>vi</code>
                     and other full-screen software need it &mdash; and what disconnects
-                    you is two of them <em>in a row and within half a second</em>. Until
+                    you is two of them <em>in a row and within half a second</em> &mdash;
+                    unless the second begins a key, as in <code>ESC</code> to leave
+                    <code>vi</code>'s insert mode and then an arrow key. Until
                     0.9.3 an Esc was held rather than sent, so a lone one never arrived
                     and a second disconnected instead; see
                     <a href="sshreference.html#esc">The Esc Key</a>.

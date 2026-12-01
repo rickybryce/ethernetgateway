@@ -184,6 +184,11 @@ const DEFAULT_TELNET_GATEWAY_NEGOTIATE: bool = false;
 /// which is the last-resort escape hatch for destinations that clearly
 /// aren't telnet at all.
 const DEFAULT_TELNET_GATEWAY_RAW: bool = false;
+/// Default for sending an SSH or serial caller's CR as CR NUL through the
+/// Telnet Gateway when the remote has not agreed BINARY.  Off: a remote that
+/// negotiates but does not take the NUL off would get it in every upload, so
+/// it is for a strict server that needs the NVT rule kept.
+const DEFAULT_TELNET_GATEWAY_CR_NUL: bool = false;
 /// Byte-level trace of the SSH/Telnet gateway proxy loops, for diagnosing
 /// input corruption and terminal-translation issues.  Off by default — it
 /// is verbose, per-byte output meant for troubleshooting.  Read fresh by
@@ -985,6 +990,11 @@ pub struct Config {
     /// BBS software).  Supersedes `telnet_gateway_negotiate` — when raw
     /// is on, there is no negotiation to do.
     pub telnet_gateway_raw: bool,
+    /// When true, the Telnet Gateway sends an SSH or serial caller's CR as
+    /// `CR NUL` while the remote has not agreed BINARY -- the NVT rule
+    /// (RFC 854), for a strict server.  A telnet caller's bytes are never
+    /// changed: its own client keeps the rule.  Inert in raw mode.
+    pub telnet_gateway_cr_nul: bool,
     /// Byte-level trace, for diagnosing input corruption and
     /// terminal-translation issues.  Read fresh by each session, so toggling
     /// it takes effect on the next one without a restart.  The
@@ -1512,6 +1522,7 @@ impl std::fmt::Debug for Config {
             .field("telnet_port", &self.telnet_port)
             .field("telnet_gateway_negotiate", &self.telnet_gateway_negotiate)
             .field("telnet_gateway_raw", &self.telnet_gateway_raw)
+            .field("telnet_gateway_cr_nul", &self.telnet_gateway_cr_nul)
             .field("gateway_debug", &self.gateway_debug)
             .field("gateway_petscii_translate", &self.gateway_petscii_translate)
             .field("gateway_term_width", &self.gateway_term_width)
@@ -1628,6 +1639,7 @@ impl Default for Config {
             telnet_port: DEFAULT_TELNET_PORT,
             telnet_gateway_negotiate: DEFAULT_TELNET_GATEWAY_NEGOTIATE,
             telnet_gateway_raw: DEFAULT_TELNET_GATEWAY_RAW,
+            telnet_gateway_cr_nul: DEFAULT_TELNET_GATEWAY_CR_NUL,
             gateway_debug: DEFAULT_GATEWAY_DEBUG,
             gateway_petscii_translate: DEFAULT_GATEWAY_PETSCII_TRANSLATE,
             gateway_term_width: DEFAULT_GATEWAY_TERM_WIDTH,
@@ -2458,6 +2470,10 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .get("telnet_gateway_raw")
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(DEFAULT_TELNET_GATEWAY_RAW),
+        telnet_gateway_cr_nul: map
+            .get("telnet_gateway_cr_nul")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(DEFAULT_TELNET_GATEWAY_CR_NUL),
         gateway_debug: map
             .get("gateway_debug")
             .map(|v| v.eq_ignore_ascii_case("true"))
@@ -3426,6 +3442,16 @@ fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
 # Toggleable from the Telnet Gateway menu.
 ");
     write_kv(&mut content, "telnet_gateway_raw", cfg.telnet_gateway_raw);
+    content.push('\n');
+
+    content.push_str("\
+# Outgoing Telnet Gateway: send an SSH or serial caller's CR as CR NUL
+# while the remote has not agreed BINARY.  That is the NVT rule (RFC 854)
+# for a strict telnet server.  Off by default: a server that negotiates but
+# does not take the NUL off would find it in every upload.  A telnet
+# caller's bytes are never changed.  No effect in raw mode.
+");
+    write_kv(&mut content, "telnet_gateway_cr_nul", cfg.telnet_gateway_cr_nul);
     content.push('\n');
 
     content.push_str("\
@@ -4671,6 +4697,9 @@ pub(crate) fn apply_config_key(cfg: &mut Config, key: &str, value: &str) {
         }
         "telnet_gateway_raw" => {
             cfg.telnet_gateway_raw = value.eq_ignore_ascii_case("true");
+        }
+        "telnet_gateway_cr_nul" => {
+            cfg.telnet_gateway_cr_nul = value.eq_ignore_ascii_case("true");
         }
         "gateway_debug" => cfg.gateway_debug = value.eq_ignore_ascii_case("true"),
         "gateway_petscii_translate" => {
@@ -6168,6 +6197,7 @@ mod tests {
         assert_eq!(cfg.telnet_port, 2323);
         assert!(!cfg.telnet_gateway_negotiate);
         assert!(!cfg.telnet_gateway_raw);
+        assert!(!cfg.telnet_gateway_cr_nul);
         assert!(cfg.enable_console);
         assert!(!cfg.security_enabled);
         assert_eq!(cfg.username, "admin");
@@ -6826,6 +6856,7 @@ mod tests {
             telnet_port: 1234,
             telnet_gateway_negotiate: true,
             telnet_gateway_raw: true,
+            telnet_gateway_cr_nul: true,
             gateway_debug: true,
             gateway_petscii_translate: false,
             gateway_term_width: 40,
@@ -6996,6 +7027,7 @@ mod tests {
             original.telnet_gateway_negotiate
         );
         assert_eq!(loaded.telnet_gateway_raw, original.telnet_gateway_raw);
+        assert_eq!(loaded.telnet_gateway_cr_nul, original.telnet_gateway_cr_nul);
         assert_eq!(loaded.gateway_debug, original.gateway_debug);
         assert_eq!(loaded.gateway_term_width, original.gateway_term_width);
         assert_eq!(loaded.gateway_term_height, original.gateway_term_height);
@@ -7196,6 +7228,7 @@ mod tests {
             "telnet_port",
             "telnet_gateway_negotiate",
             "telnet_gateway_raw",
+            "telnet_gateway_cr_nul",
             "gateway_debug",
             "enable_console",
             "setup_wizard_completed",

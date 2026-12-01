@@ -1669,6 +1669,8 @@ fn bool_checkbox_gated_off(key: &str, fields: &HashMap<String, String>) -> bool 
         // operator's setting, and turning raw mode back off would silently leave
         // negotiation disabled.
         "telnet_gateway_negotiate" => submitted("telnet_gateway_raw"),
+        // The same gate for the same reason: CR NUL is an IAC-layer rule.
+        "telnet_gateway_cr_nul" => submitted("telnet_gateway_raw"),
         _ => false,
     }
 }
@@ -1846,7 +1848,7 @@ fn collect_form_updates(
         "addons_enabled",
         "security_enabled", "disable_ip_safety", "disable_gateway_connections",
         "enable_console", "verbose", "log_to_file",
-        "telnet_gateway_negotiate", "telnet_gateway_raw", "gateway_debug",
+        "telnet_gateway_negotiate", "telnet_gateway_raw", "telnet_gateway_cr_nul", "gateway_debug",
         "gateway_petscii_translate",
         "cpm_emu_enabled",
         "cpm_screen_input",
@@ -4087,6 +4089,7 @@ fn render_more_popups(cfg: &Config) -> String {
          The server and its port take effect on restart.</div>\
          <h3>Telnet Gateway</h3>\
          <div class=\"row\">{tneg} {traw}</div>\
+         <div class=\"row\">{tcrnul}</div>\
          <h3>SSH Gateway</h3>\
          <div class=\"row\"><span class=\"label\">Auth:</span>\
          <select name=\"ssh_gateway_auth\">\
@@ -4135,6 +4138,14 @@ fn render_more_popups(cfg: &Config) -> String {
             "telnet_gateway_negotiate",
             "Negotiate TTYPE / NAWS with remote (Telnet mode only)",
             cfg.telnet_gateway_negotiate,
+            if cfg.telnet_gateway_raw { "disabled" } else { "" },
+        ),
+        // Greyed in raw mode with `tneg`, for the same reason and with the
+        // same save-side skip.
+        tcrnul = checkbox_with_attr(
+            "telnet_gateway_cr_nul",
+            "Send CR as CR NUL to a non-BINARY remote (SSH / serial callers)",
+            cfg.telnet_gateway_cr_nul,
             if cfg.telnet_gateway_raw { "disabled" } else { "" },
         ),
         // Its own heading, and deliberately NOT under "Telnet Gateway": it
@@ -5936,6 +5947,8 @@ function updateGatewayFields() {
   var raw = document.querySelector('[name=telnet_gateway_raw]');
   var neg = document.querySelector('[name=telnet_gateway_negotiate]');
   if (raw && neg) neg.disabled = raw.checked;
+  var crnul = document.querySelector('[name=telnet_gateway_cr_nul]');
+  if (raw && crnul) crnul.disabled = raw.checked;
 }
 updateGatewayFields();
 // The erase key applies to CONSOLE mode only: a modem port passes 0x08/0x7F/0x14

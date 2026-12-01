@@ -874,8 +874,9 @@ second listener cannot bind, and the startup warning says
     <tbody>
         <tr><td><code>telnet_enabled</code></td><td>bool</td><td><code>true</code></td><td>Run the telnet server. Set <code>false</code> for SSH-only mode.</td></tr>
         <tr><td><code>telnet_port</code></td><td>u16</td><td><code>2323</code></td><td>Telnet listen port. Must be &ge; 1.</td></tr>
-        <tr><td><code>telnet_gateway_negotiate</code></td><td>bool</td><td><code>false</code></td><td>Outbound gateway sends proactive <code>WILL TTYPE</code> / <code>WILL NAWS</code> / <code>DO ECHO</code>. Ignored when <code>telnet_gateway_raw</code> is set &mdash; raw TCP has no IAC layer to negotiate over &mdash; so every config surface greys this control in raw mode and leaves its stored value alone.</td></tr>
+        <tr><td><code>telnet_gateway_negotiate</code></td><td>bool</td><td><code>false</code></td><td>Outbound gateway sends proactive <code>WILL TTYPE</code> / <code>WILL NAWS</code> / <code>DO ECHO</code>, and its <code>BINARY</code> request (&sect;11.2) at connect. Ignored when <code>telnet_gateway_raw</code> is set &mdash; raw TCP has no IAC layer to negotiate over &mdash; so every config surface greys this control in raw mode and leaves its stored value alone.</td></tr>
         <tr><td><code>telnet_gateway_raw</code></td><td>bool</td><td><code>false</code></td><td>Outbound gateway bypasses all IAC parsing. Supersedes negotiate.</td></tr>
+        <tr><td><code>telnet_gateway_cr_nul</code></td><td>bool</td><td><code>false</code></td><td>Outbound gateway sends an SSH or serial caller's <code>CR</code> as <code>CR NUL</code> while the remote has not agreed <code>BINARY</code> (&sect;11.2). For strict servers only. Ignored in raw mode.</td></tr>
         <tr><td><code>gateway_debug</code></td><td>bool</td><td><code>false</code></td><td>Byte-level trace of SSH/Telnet gateway sessions, and of every key typed at a session prompt. Passwords are excluded: the trace is suppressed for the duration of any password prompt, so enabling this cannot put a credential in the log. Toggle from the GUI/web General frame or the telnet Other / Serial Configuration menus; takes effect next session. <code>EGATEWAY_GATEWAY_DEBUG</code> env var forces it on. See §16.10.</td></tr>
         <tr><td><code>gateway_petscii_translate</code></td><td>bool</td><td><code>true</code></td><td><strong>PETSCII clients only.</strong> Whether a gateway translates for the Commodore, or steps aside because the far end already understands one. <code>true</code> (default): a remote’s ANSI colour and clear-screen become PETSCII, the cursor keys and the back-arrow become ANSI on the way out, letters are case-swapped, and the C64’s erase byte becomes ASCII DEL so a unix line editor works — right for an ordinary ASCII board. <code>false</code>: the far end does its own terminal detection (telnetbible.com, or another Ethernet Gateway), so it is sent the C64’s real <code>0x14</code>, recognises the Commodore and serves native PETSCII in its own 40-column layout; translating on top of that would case-swap its text twice. Wrong for a board that cannot detect a Commodore, which then sees a <code>0x14</code> it has no meaning for and gives you no backspace. The same judgement as <code>AT+PETSCII</code> on a dialled connection, one link further out — and the only place to express it for a board reachable solely over SSH. Applies to the Telnet and SSH Gateways, not to the Serial Gateway, whose far end is a local device.</td></tr>
         <tr><td><code>gateway_term_width</code></td><td>u16</td><td><code>0</code></td><td>Columns reported to the remote host by both gateways (SSH PTY request / telnet NAWS). <code>0</code> = automatic: your client&rsquo;s NAWS if it sent one, else the terminal-type default. Set it when a client cannot report its real width &mdash; see §16.14.</td></tr>
@@ -1111,13 +1112,14 @@ their frame's <em>More&#8230;</em> button.
 
 <p>
 Mirrors the primary Server controls (so you can edit ports and toggles without
-leaving the popup) and adds two persistent outbound-gateway decisions that
+leaving the popup) and adds the persistent outbound-gateway settings, some of which
 used to be asked interactively at dial time:
 </p>
 
 <ul>
     <li><strong>Telnet Gateway → Mode</strong> — dropdown with <em>Telnet</em> or <em>Raw TCP</em>. Telnet is the default and parses IAC in both directions; Raw TCP disables the entire IAC layer for destinations that don't speak telnet at all. Sets <code>telnet_gateway_raw</code> in <code>egateway.conf</code>.</li>
     <li><strong>Negotiate TTYPE / NAWS with remote</strong> — checkbox, enabled only when Mode is <em>Telnet</em>. Turn on when you dial real telnet servers that want cooperative option negotiation. Sets <code>telnet_gateway_negotiate</code>.</li>
+    <li><strong>Send CR as CR NUL to a non-BINARY remote</strong> — checkbox, enabled only when Mode is <em>Telnet</em>. Off by default; for strict servers only (&sect;11.2). Sets <code>telnet_gateway_cr_nul</code>.</li>
     <li><strong>SSH Gateway → Auth</strong> — dropdown with <em>Key</em> or <em>Password</em>. Password is the default because it works out of the box with most remote accounts. When Key is selected the popup also displays the gateway's public key in a read-only text box below, ready to paste into the remote's <code>~/.ssh/authorized_keys</code>. Sets <code>ssh_gateway_auth</code>.</li>
 </ul>
 
@@ -5664,7 +5666,8 @@ effect on the next dial — no restart needed.
 <code>telnet_gateway_raw = false</code>. The gateway parses IAC in both
 directions but does not send proactive option offers. It silently accepts
 cooperative <code>WILL ECHO</code> from the remote (so BBSes that expect the
-server to echo work correctly), refuses every other peer-initiated option
+server to echo work correctly), agrees <code>BINARY</code> as described
+below, refuses every other peer-initiated option
 with <code>DONT</code> / <code>WONT</code>, escapes outbound <code>0xFF</code>
 data bytes as <code>IAC IAC</code>, and parses inbound IAC so protocol bytes
 don't leak to the user's terminal. Works with any real telnet server
@@ -5672,12 +5675,46 @@ don't leak to the user's terminal. Works with any real telnet server
 options.
 </p>
 
+<p>
+<strong>BINARY (RFC 856), in every mode but raw.</strong> Once the remote has
+shown it speaks telnet &mdash; it sent a negotiation of its own, or, in
+cooperative mode, at connect &mdash; the gateway asks it once for
+<code>BINARY</code>: the remote's side always, so downloads arrive as sent,
+and its own side only when you came in over SSH or a serial port, whose
+bytes are raw. A telnet caller's side stays an ordinary NVT link, as it
+always was. A remote that offers <code>BINARY</code> first is agreed with
+on the same terms. No byte is ever added or removed: a remote that refuses
+gets your bytes exactly as before. A raw-TCP service never negotiates, so
+it is never asked.
+</p>
+
+<p>
+<strong>CR NUL (<code>telnet_gateway_cr_nul</code>, off by default).</strong>
+On a link without <code>BINARY</code>, RFC 854 says a <code>CR</code> must be
+followed by <code>LF</code> or <code>NUL</code>. An SSH or serial caller's
+Enter is a bare <code>CR</code>, which nearly every server accepts. For a
+strict one that refuses <code>BINARY</code>, turn this on and the gateway
+sends that caller's <code>CR</code> as <code>CR NUL</code>, which the server
+reads back as the <code>CR</code> alone. A <code>CR</code> already followed
+by <code>LF</code> or <code>NUL</code> keeps the rule and is left alone, so a
+terminal that sends <code>CR LF</code> for Enter is not doubled. It applies
+only once the remote has shown it speaks telnet, never to a raw-TCP service.
+It is off by default because it adds a byte: a server that negotiates but does not remove the <code>NUL</code>
+would find one after every <code>0x0D</code> in an upload. A telnet caller's
+bytes are never changed &mdash; its own client keeps the rule. Switch it from
+the desktop's <em>Server &rarr; More</em> popup, the web configuration page, or
+<em>Configuration &rarr; Gateway Configuration</em> (<code>N</code>) on the
+telnet menu.
+</p>
+
+
 <h3>11.2.2 Cooperative mode</h3>
 
 <p>
 <code>telnet_gateway_negotiate = true</code>. In addition to reactive mode's
 behaviour, the gateway sends proactive <code>IAC WILL TTYPE</code>,
-<code>IAC WILL NAWS</code>, and <code>IAC DO ECHO</code> at connect time.
+<code>IAC WILL NAWS</code>, and <code>IAC DO ECHO</code> at connect time,
+with the <code>BINARY</code> request above.
 On <code>SB TTYPE SEND</code> it replies with the user's terminal type
 (<code>PETSCII</code>, <code>ANSI</code>, or <code>DUMB</code>). On
 <code>DO NAWS</code> it replies with the user's actual window dimensions, and
@@ -6809,8 +6846,9 @@ numeric values fall back to the default.
         <tr><td><code>ssh_gateway_auth</code></td><td>string</td><td><code>password</code></td><td><code>key</code> or <code>password</code></td><td>Auth mode for the outbound SSH Gateway. See §10.1.</td></tr>
         <tr><td><code>ssh_port</code></td><td>u16</td><td><code>2222</code></td><td>&ge; 1</td><td>SSH listen port.</td></tr>
         <tr><td><code>telnet_enabled</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td>Run the telnet server.</td></tr>
-        <tr><td><code>telnet_gateway_negotiate</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Outbound telnet gateway: send proactive TTYPE / NAWS / DO ECHO offers. Inert while <code>telnet_gateway_raw</code> is set (raw TCP carries no IAC layer); the control is greyed in that mode in every config surface, and saving then preserves rather than clears it.</td></tr>
+        <tr><td><code>telnet_gateway_negotiate</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Outbound telnet gateway: send proactive TTYPE / NAWS / DO ECHO offers, and the BINARY request at connect. Inert while <code>telnet_gateway_raw</code> is set (raw TCP carries no IAC layer); the control is greyed in that mode in every config surface, and saving then preserves rather than clears it.</td></tr>
         <tr><td><code>telnet_gateway_raw</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Outbound telnet gateway: raw-TCP escape hatch, no IAC layer.</td></tr>
+        <tr><td><code>telnet_gateway_cr_nul</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Outbound telnet gateway: an SSH or serial caller's CR goes as CR NUL to a remote that has not agreed BINARY. Off by default; inert in raw mode.</td></tr>
         <tr><td><code>telnet_port</code></td><td>u16</td><td><code>2323</code></td><td>&ge; 1</td><td>Telnet listen port.</td></tr>
         <tr><td><code>transfer_dir</code></td><td>string</td><td><code>ethernetgateway-data/transfer</code></td><td>non-empty</td><td>Base directory for file transfers.</td></tr>
         <tr><td><code>place_bundled_terminals</code></td><td>bool</td><td><code>true</code></td><td><code>true</code>, <code>false</code></td><td>Write <code>EGT8080.COM</code> and <code>EGT80.COM</code> into <code>transfer_dir</code> and onto CP/M drive A: when missing. Never overwrites a file that is already there.</td></tr>
