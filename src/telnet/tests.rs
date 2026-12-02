@@ -8870,7 +8870,9 @@ fn test_the_telnet_bridge_asks_for_binary_after_reading() {
     let ask = src[feed..].find("iac.ask_binary(&mut replies_to_remote);").expect("an ask after it");
     let write = src[feed..].find("if !replies_to_remote.is_empty()").expect("the reply write");
     assert!(ask < write, "asked before the replies are written");
-    let new = src.find("GatewayTelnetIac::new(\n").expect("the bridge builds a parser");
+    // No `\n` in the needle: a Windows checkout has CRLF, and `(\n` is then
+    // `(\r\n` -- this exact line failed only on windows-latest.
+    let new = src.find("GatewayTelnetIac::new(").expect("the bridge builds a parser");
     let args = &src[new..new + 600];
     assert!(args.contains("!local_telnet,"), "{args}");
     assert_eq!(src.matches("GatewayTelnetIac::new(").count(), 1);
