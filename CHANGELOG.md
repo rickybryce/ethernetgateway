@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-02
+
 ### Fixed
 
 - **ESC then an arrow key no longer disconnects** from the SSH, Telnet or
@@ -34,6 +36,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does, and the FCB's record count (`rc`) is kept up to date by writes and
   random reads, as the BDOS keeps it. **88-HDSK:** an untaken status byte no longer leads the next read;
   a boot program larger than 64 KB is refused.
+
+### Changed
+
+- The website's author section shows a photo instead of the pixel-art
+  portrait.
 
 ## [1.1.1] - 2026-11-29
 
@@ -8952,7 +8959,8 @@ Otherwise the gateway will create fresh files and SSH clients will see a
 - Windows build fix for `GetDiskFreeSpaceExW`.
 - S-register persistence via `AT&W`.
 
-[Unreleased]: https://github.com/rickybryce/ethernetgateway/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/rickybryce/ethernetgateway/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.2
 [1.1.1]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.1
 [1.1.0]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.0
 [1.0.8]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.0.8
