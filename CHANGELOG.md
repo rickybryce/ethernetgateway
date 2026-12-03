@@ -29,6 +29,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once; the MET Norway fallback still applies.
 - **Punter over telnet:** a stalled telnet subnegotiation is treated like any
   other stalled telnet command, as a pause rather than the sender hanging up.
+- **Punter receive:** a block that arrives late enough to cross the
+  gateway's repeated `S/B` no longer stalls the transfer. The sender (a C64
+  running CCGMS behaves the same) resends a block the gateway already
+  has; when the next block is the short final one, that copy failed its
+  checksum and every `BAD` drew the same block again, until the transfer
+  gave up. The gateway now recognises the copy and moves on.
 - **Startup handover:** if a new copy hits an error while waiting for the
   running copy to stand down, it withdraws its request, so the running copy
   keeps serving.

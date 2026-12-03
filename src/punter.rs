@@ -659,6 +659,9 @@ async fn receive_phase(
     // protected NUMPOS index is the sequence number that tells a fresh block
     // from a re-sent one whose index did not advance.
     let mut last_index: Option<u16> = None;
+    // The last accepted non-final block as it came off the wire, to recognise
+    // a duplicate of it that arrives framed at the wrong length (see below).
+    let mut last_raw: Option<Vec<u8>> = None;
     // Consecutive dropped-duplicate rounds.  Bounded because a dropped
     // duplicate does not grow `out`, so the MAX_FILE_SIZE backstop can't fire.
     let mut dup_rounds: u32 = 0;
@@ -757,6 +760,7 @@ async fn receive_phase(
             }
             if !final_block {
                 last_index = Some(block_index);
+                last_raw = Some(blk.clone());
             }
             next_size = blk[SIZEPOS];
             signal = Code::Goo;
@@ -789,6 +793,58 @@ async fn receive_phase(
             if (next_size as usize) < DATAPOS {
                 return Err(format!("Punter receive: bad next-block size {}", next_size));
             }
+        } else if let Some(prev) = last_raw.as_deref()
+            && (next_size as usize) != prev.len()
+            && blk.len() >= DATAPOS
+            && prev.starts_with(&blk)
+        {
+            // **The same race as the dedup above, at a size boundary.**  Our
+            // S/B resend after a blank first-byte read leaves the sender a
+            // stray S/B ahead of our GOO; it takes that as "resend" and sends
+            // the block we already accepted.  When the next block is the same
+            // size, the copy frames cleanly and the index dedup drops it.  When
+            // the next block is the short final one, the copy is read at that
+            // shorter length and fails its checksum, and BAD only asks for the
+            // same block again: the two sides never get back in step.
+            //
+            // The bytes say which case this is: they are the previous block
+            // itself, cut to the length we asked for.  A corrupted *next* block
+            // would have to reproduce the previous block's checksums and index
+            // to match.  Read off the rest of the copy so it cannot land in the
+            // next handshake wait, and GOO, which the sender takes as the
+            // acknowledgement of that block and moves on.
+            dup_rounds = dup_rounds.saturating_add(1);
+            if dup_rounds > t.max_bad_rounds {
+                return Err(format!(
+                    "Punter receive: {} repeated duplicate blocks, giving up",
+                    dup_rounds
+                ));
+            }
+            let rest = prev.len() - blk.len();
+            let byte_wait = t.block_timeout.min(t.retry_interval.max(1));
+            for _ in 0..rest {
+                let r = tokio::time::timeout(
+                    tokio::time::Duration::from_secs(byte_wait),
+                    nvt_read_byte(reader, is_tcp, state),
+                )
+                .await;
+                match r {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(e)) if e != crate::tnio::IAC_TIMEOUT_ERR => {
+                        return Err(format!("Punter receive: the sender hung up ({e})"));
+                    }
+                    _ => break,
+                }
+            }
+            if verbose {
+                glog!(
+                    "PUNTER recv: dropping duplicate block framed at {} bytes (it is {})",
+                    blk.len(),
+                    prev.len()
+                );
+            }
+            signal = Code::Goo;
+            bad_rounds = 0;
         } else {
             if verbose {
                 glog!("PUNTER recv: checksum mismatch, requesting resend");
@@ -2889,6 +2945,43 @@ mod reference_interop {
             .expect("gateway receive failed");
         assert_eq!(got, expect, "premature-retransmit duplicate must not double-append");
         assert_eq!(got_ft, ftype, "file type mismatch");
+    }
+
+    /// The same premature-retransmit race, but the duplicate is not the size of
+    /// the block expected next, so it fails its checksum rather than passing
+    /// the index dedup.  Before the fix the receiver sent BAD, the sender re-sent
+    /// the same block, and the two never got back in step until the bad-round
+    /// cap ended the transfer.  The case is a full block repeated where the
+    /// short final block is due.  (A repeated header block needs no help: read
+    /// whole, it passes its checksum and is taken as an empty block.)
+    #[tokio::test]
+    async fn gateway_dedups_a_duplicate_of_a_different_size() {
+        // Header (position 0), two full blocks (1, 2), a short final (3).
+        let data: Vec<u8> = (0..(super::MAX_PAYLOAD * 2 + 10)).map(|i| (i * 5 + 1) as u8).collect();
+        {
+            let dup_at = 2usize;
+            let expect = data.clone();
+            let data = data.clone();
+            let ftype_byte = PunterFileType::Seq.to_byte();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let gateway = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (mut rd, mut wr) = sock.into_split();
+                punter_receive(&mut rd, &mut wr, false, false, false).await
+            });
+            let reference = tokio::spawn(async move {
+                let mut sock = TcpStream::connect(addr).await.unwrap();
+                ref_send_phase(&mut sock, &build_type_blocks(ftype_byte), true, None, None).await;
+                ref_send_phase(&mut sock, &build_data_blocks(&data), false, None, Some(dup_at)).await;
+            });
+            reference.await.unwrap();
+            let (got, _) = with_timeout(gateway)
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("duplicate at position {dup_at}: {e}"));
+            assert_eq!(got, expect, "duplicate at position {dup_at}");
+        }
     }
 
     #[tokio::test]
