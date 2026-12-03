@@ -3981,6 +3981,34 @@ fn test_cpm_settings_row_count() {
     }
 }
 
+/// **Only a role change waits for a restart on the Master/Slave screen.**
+/// Every key there used to print "Restart the server for changes", and it was
+/// untrue for all but `R`: measured on a live pair 2026-12-03, a gateway
+/// switched to slave did not register until restarted, but `A`/`K` are read per
+/// relay channel and a relaying slave re-registers when the master's address or
+/// user changes.  Bounded to the function, so the screen's own arms are what is
+/// checked: exactly one restart notice, in the `"r"` arm, and `P` does not go
+/// through `config_set_port` (whose notice is right for our own listeners).
+#[test]
+fn test_master_slave_screen_says_restart_only_for_the_role() {
+    let src = include_str!("config_ui.rs").replace("\r\n", "\n");
+    let name = "async fn master_slave_config(";
+    let start = src.find(name).expect("master_slave_config");
+    let next = src[start + name.len()..].find("async fn ").expect("a following fn");
+    let body = &src[start..start + name.len() + next];
+    assert_eq!(body.matches("self.config_restart_notice()").count(), 1, "one restart notice");
+    let r_arm = body.find("\"r\" =>").expect("the R arm");
+    let k_arm = body.find("\"k\" =>").expect("the K arm");
+    let notice = body.find("self.config_restart_notice()").unwrap();
+    assert!(r_arm < notice && notice < k_arm, "the restart notice belongs to R");
+    assert!(!body.contains("self.config_set_port("), "P must not show the listener restart notice");
+    assert_eq!(body.matches("Self::RELAY_MASTER_LIVE").count(), 2, "A and K say live");
+    assert_eq!(body.matches("Self::RELAY_SLAVE_LIVE").count(), 2, "M and U say live");
+    for line in [TelnetSession::RELAY_MASTER_LIVE, TelnetSession::RELAY_SLAVE_LIVE] {
+        assert!(line.len() + 2 <= 40, "{line:?} must fit 40 columns");
+    }
+}
+
 /// **The Security and Gateway screens hint every key they draw.**  Security
 /// drew `G` (block outbound gateway connections) and Gateway drew `P` and
 /// handled both, but each wrong-key hint left its key out -- so the one line

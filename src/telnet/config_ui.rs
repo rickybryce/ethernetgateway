@@ -2894,10 +2894,12 @@ impl TelnetSession {
 
     /// Master/Slave serial-extender settings (§4.7).  Its own fresh
     /// 22-row budget.  Shows the role and the relevant master/slave
-    /// fields, and lets the operator change them.  Role / relay changes
-    /// take effect on the next server restart (the relay listener and the
-    /// slave client are started at boot from `gateway_role`), so changes
-    /// here surface a restart notice.
+    /// fields, and lets the operator change them.  Only a **role** change
+    /// waits for a restart (the slave client is started at boot from
+    /// `gateway_role`; measured on a live pair 2026-12-03), so only `R`
+    /// shows the restart notice.  Accept relays and Kermit-to-slaves are read
+    /// per relay channel, and a relaying slave re-registers when its master's
+    /// host, port or user changes -- those say so instead.
     pub(in crate::telnet) async fn master_slave_config(&mut self) -> Result<(), std::io::Error> {
         loop {
             let cfg = config::get_config();
@@ -3159,7 +3161,9 @@ impl TelnetSession {
                         })
                         .await
                         .ok();
-                        self.config_restart_notice().await?;
+                        // Live: the master reads it for every new relay
+                        // channel (ssh.rs), so no restart.
+                        self.other_saved_notice(Self::RELAY_MASTER_LIVE).await?;
                     }
                 }
                 "a" => {
@@ -3175,7 +3179,9 @@ impl TelnetSession {
                         })
                         .await
                         .ok();
-                        self.config_restart_notice().await?;
+                        // Live: the master reads it for every new relay
+                        // channel (ssh.rs), so no restart.
+                        self.other_saved_notice(Self::RELAY_MASTER_LIVE).await?;
                     }
                 }
                 "m" => {
@@ -3195,7 +3201,10 @@ impl TelnetSession {
                         )
                         .await?
                     {
-                        self.config_restart_notice().await?;
+                        // Live: a relaying port's registration fingerprint
+                        // includes the master's address and user, so it
+                        // re-registers within a second -- no restart.
+                        self.other_saved_notice(Self::RELAY_SLAVE_LIVE).await?;
                     }
                 }
                 "p" => {
@@ -3205,14 +3214,9 @@ impl TelnetSession {
                         )
                         .await?;
                     } else {
-                        // config_set_port shows its own restart notice on a
-                        // successful change, so this branch must not add one.
-                        self.config_set_port(
-                            "Master",
-                            "slave_master_port",
-                            cfg.slave_master_port,
-                        )
-                        .await?;
+                        // Not `config_set_port`: that one is for this
+                        // gateway's own listeners, which do need a restart.
+                        self.relay_master_port_prompt(cfg.slave_master_port).await?;
                     }
                 }
                 "u" => {
@@ -3230,7 +3234,10 @@ impl TelnetSession {
                         )
                         .await?
                     {
-                        self.config_restart_notice().await?;
+                        // Live: a relaying port's registration fingerprint
+                        // includes the master's address and user, so it
+                        // re-registers within a second -- no restart.
+                        self.other_saved_notice(Self::RELAY_SLAVE_LIVE).await?;
                     }
                 }
                 "w" => {
@@ -3304,9 +3311,9 @@ impl TelnetSession {
             "  K Serve Kermit to slave ports",
             "  M Host  P Port  U User  W Pass",
             "",
-            "  Slave logs in with the master's",
-            "  username/password.  Restart to",
-            "  apply.",
+            "  Slave logs in as the master's user.",
+            "  A role change needs a restart;",
+            "  the rest apply at once.",
         ]
     }
 
@@ -4093,6 +4100,47 @@ impl TelnetSession {
         self.send("  Press any key to continue.").await?;
         self.flush().await?;
         let _ = self.wait_for_key().await;
+        Ok(())
+    }
+
+    /// What `A`/`K` say on the Master/Slave screen: both are read for every
+    /// new relay channel, so they are live.  Fits 40 columns with the indent.
+    pub(in crate::telnet) const RELAY_MASTER_LIVE: &'static str = "Saved. Live for new relays.";
+
+    /// What `M`/`P`/`U` say: a relaying slave's ports re-register within a
+    /// second of the master's address or user changing.
+    pub(in crate::telnet) const RELAY_SLAVE_LIVE: &'static str = "Saved. Relaying ports re-register.";
+
+    /// `P` on the Master/Slave screen: the master's SSH port, as the slave
+    /// dials it.  Not a listener of ours, so no clash check and no restart.
+    pub(in crate::telnet) async fn relay_master_port_prompt(
+        &mut self,
+        current: u16,
+    ) -> Result<(), std::io::Error> {
+        self.send_line("").await?;
+        self.send_line(&format!(
+            "  Current Master port: {}",
+            self.amber(&current.to_string())
+        ))
+        .await?;
+        self.send("  New port (1-65535): ").await?;
+        self.flush().await?;
+        let input = match self.get_line_input().await? {
+            Some(s) if !s.is_empty() => s,
+            _ => return Ok(()),
+        };
+        match input.parse::<u16>() {
+            Ok(port) if port >= 1 => {
+                let v = port.to_string();
+                tokio::task::spawn_blocking(move || {
+                    config::update_config_value("slave_master_port", &v);
+                })
+                .await
+                .ok();
+                self.other_saved_notice(Self::RELAY_SLAVE_LIVE).await?;
+            }
+            _ => self.show_error("Invalid port number.").await?,
+        }
         Ok(())
     }
 
