@@ -947,19 +947,23 @@
 
                 <div class="cat">Step 1 &mdash; Pick the file and protocol</div>
                 <p class="dim-text">
-                    From the File Transfer menu press <strong>U</strong>, type a filename,
-                    and choose <strong>X</strong> on the upload-protocol screen. The single
+                    From the File Transfer menu press <strong>U</strong> and choose
+                    <strong>X</strong> on the upload-protocol screen, then type a filename
+                    (the gateway asks whether to overwrite one that exists). The
                     <strong>X</strong> entry accepts plain XMODEM, XMODEM-1K, and YMODEM &mdash;
-                    the gateway auto-detects which one your terminal actually uses.
+                    the gateway auto-detects which one your terminal actually uses, and a
+                    YMODEM sender's first file takes the name you typed. Choose
+                    <strong>Y</strong> instead to keep the names a YMODEM sender sends.
                 </p>
                 <div class="menu-block">
                     <div class="sep">------------------------------------</div>
                     <div>&nbsp;&nbsp;<span class="title">SELECT UPLOAD PROTOCOL</span></div>
                     <div class="sep">------------------------------------</div>
                     <br>
-                    <div>&nbsp;&nbsp;<span class="key">X</span>&nbsp;&nbsp;<span class="label">XMODEM/YMODEM&nbsp;&nbsp;128/1K, auto</span></div>
-                    <div>&nbsp;&nbsp;<span class="key">Z</span>&nbsp;&nbsp;<span class="label">ZMODEM&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;1K, autostart</span></div>
-                    <div>&nbsp;&nbsp;<span class="key">K</span>&nbsp;&nbsp;<span class="label">KERMIT&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;any flavor, auto</span></div>
+                    <div>&nbsp;&nbsp;<span class="key">X</span>&nbsp;&nbsp;<span class="label">XMODEM&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;you name the file</span></div>
+                    <div>&nbsp;&nbsp;<span class="key">Y</span>&nbsp;&nbsp;<span class="label">YMODEM&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;sender's names</span></div>
+                    <div>&nbsp;&nbsp;<span class="key">Z</span>&nbsp;&nbsp;<span class="label">ZMODEM&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;sender's names</span></div>
+                    <div>&nbsp;&nbsp;<span class="key">K</span>&nbsp;&nbsp;<span class="label">KERMIT&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;sender's names</span></div>
                     <div>&nbsp;&nbsp;<span class="key">P</span>&nbsp;&nbsp;<span class="label">PUNTER&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;C1 CCGMS/Novaterm</span></div>
                 </div>
 
@@ -1003,7 +1007,7 @@
                 <div class="instructions">
                     <h3>EOT and saving</h3>
                     <ol>
-                        <li>When the file is done the sender transmits <code>EOT</code> (0x04); the gateway answers with a final <code>ACK</code>.</li>
+                        <li>When the file is done the sender transmits <code>EOT</code> (0x04). On plain XMODEM the gateway <code>NAK</code>s the first one to make sure it is not line noise, and <code>ACK</code>s the repeated <code>EOT</code> (or accepts the file if the sender goes quiet after that <code>NAK</code>).</li>
                         <li><strong>YMODEM only:</strong> the gateway then sends one more <code>C</code> and consumes the end-of-batch &ldquo;null block 0&rdquo; (an all-zero filename) that signals &ldquo;no more files,&rdquo; and <code>ACK</code>s it.</li>
                         <li>The file is written to the transfer directory. <strong>YMODEM</strong> truncates to the exact size from block 0; <strong>plain XMODEM / XMODEM-1K</strong> have no size field, so trailing <code>SUB</code> (0x1A) padding is stripped.</li>
                     </ol>
@@ -1132,7 +1136,7 @@
                     <tr><td>Too many retries</td><td>The transfer is cancelled with three <code>CAN</code> (0x18) bytes.</td></tr>
                     <tr><td>Deliberate abort</td><td><strong>Two</strong> consecutive <code>CAN</code> bytes from either side abort the session (a lone <code>CAN</code> is treated as line noise).</td></tr>
                     <tr><td>File exceeds 8&nbsp;MB</td><td>The receiver aborts with three <code>CAN</code> bytes.</td></tr>
-                    <tr><td>Telnet binary data</td><td>Over telnet, <code>0xFF</code> (IAC) and bare <code>CR</code> are escaped per RFC&nbsp;854 when IAC mode is on &mdash; toggle it with <strong>I</strong> on the File Transfer menu. SSH and serial links skip this.</td></tr>
+                    <tr><td>Telnet binary data</td><td>Over telnet, <code>0xFF</code> (IAC) is doubled per RFC&nbsp;854 when IAC mode is on; <code>CR</code> passes through literally (no CR&nbsp;NUL stuffing) &mdash; toggle it with <strong>I</strong> on the File Transfer menu. SSH and serial links skip this.</td></tr>
                 </table>
             </div>
 

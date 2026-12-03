@@ -273,13 +273,21 @@ jobs:
       - name: SHA-256 checksum
         shell: bash
         run: |
+          # Hash from inside the file's own folder, so the .sha256 names the
+          # bare file and `sha256sum -c NAME.sha256` works in a downloads
+          # folder.  Hashed as dist/NAME, every check failed with "No such
+          # file" (v1.1.2 shipped that way).
           sha() {
-            if command -v sha256sum >/dev/null 2>&1; then
-              sha256sum "$1" > "$1.sha256"
-            else
-              # macOS / Windows (git-bash): shasum is present on both.
-              shasum -a 256 "$1" > "$1.sha256"
-            fi
+            (
+              cd "$(dirname "$1")" || exit 1
+              f="$(basename "$1")"
+              if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "$f" > "$f.sha256"
+              else
+                # macOS / Windows (git-bash): shasum is present on both.
+                shasum -a 256 "$f" > "$f.sha256"
+              fi
+            )
           }
           sha "${ARTIFACT}"
           if [ -n "${APPIMAGE:-}" ] && [ -f "${APPIMAGE}" ]; then

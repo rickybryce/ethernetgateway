@@ -926,7 +926,7 @@
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">The disk's own Disk Parameter Block</h3>
                 <p>
                     Found in the BIOS on the boot tracks, at offset <code>0x1CA9</code> of the
-                    de-framed image &mdash; fourteen bytes before the sector-translation table,
+                    de-framed image &mdash; immediately before the sector-translation table (one fifteen-byte DPB earlier),
                     which is the usual BIOS arrangement of DPB then XLT.
                 </p>
                 <pre><code>SPT 32   BSH 4   BLM 15   EXM 0
@@ -1105,8 +1105,6 @@ DSM 149  DRM 63  AL0 0xC0  AL1 0x00  OFF 2</code></pre>
 
             <hr class="divider">
 
-            <hr class="divider">
-
             <!-- ══════════════════════════════════════════════ -->
             <!-- BLANK DISKS                                   -->
             <!-- ══════════════════════════════════════════════ -->
@@ -1117,7 +1115,7 @@ DSM 149  DRM 63  AL0 0xC0  AL1 0x00  OFF 2</code></pre>
                 <p>
                     So the blank was measured too, the same way everything else
                     on this page was. A booted Altair CP/M was pointed at
-                    337,568 bytes of nothing in drive B: and told to run its own
+                    337,568 bytes of nothing in its second unit and told to run its own
                     <code>FORMAT.COM</code>:
                 </p>
                 <pre><code>A&gt;FORMAT
@@ -1198,24 +1196,24 @@ NO ERRORS FOUND ON THIS DISKETTE.</code></pre>
                 <table class="data-table">
                     <thead><tr><th>Where</th><th>How</th></tr></thead>
                     <tbody>
-                        <tr><td>Telnet / SSH</td><td>Settings &rarr; CP/M Emulator &rarr; <code>I</code> &rarr; <code>N</code></td></tr>
+                        <tr><td>Telnet / SSH</td><td>Configuration &rarr; C CP/M Settings &rarr; <code>I</code> &rarr; <code>N</code></td></tr>
                         <tr><td>Web</td><td>AI, Browser, Weather &amp; CP/M &rarr; More &rarr; <strong>Mount CP/M drives</strong> &rarr; <em>New blank disk</em></td></tr>
                         <tr><td>Desktop</td><td>Same group &rarr; More &rarr; <strong>Mount CP/M Drives</strong> &rarr; <em>New blank disk</em></td></tr>
                     </tbody>
                 </table>
                 <p>
                     You name the <em>disk</em>, not the file: the gateway writes
-                    <code>&lt;format&gt;_&lt;name&gt;.dsk</code>, because the
-                    format prefix is what makes an image mount read-write. A
-                    blank disk you could not write to would be a puzzle rather
-                    than a feature. Nothing is ever overwritten &mdash; a name
+                    <code>&lt;format&gt;_&lt;name&gt;.dsk</code>, so a created image
+                    always says outright what format it is, and it mounts
+                    read-write like any other. Nothing is ever overwritten &mdash; a name
                     already in use is refused, since there is no undo for the
                     disk that used to have it.
                 </p>
                 <p class="dim-text">
-                    All three formats can be created. The two unframed ones are
-                    trivial &mdash; a formatted <code>ibm3740</code> or
-                    <code>altairhd</code> really is nothing but <code>0xE5</code>,
+                    All six formats can be created. The five unframed ones are
+                    trivial &mdash; a formatted <code>ibm3740</code>,
+                    <code>altairhd</code>, <code>z80packhd</code>, <code>cromemcodd</code> or
+                    <code>cromemcodsdd</code> really is nothing but <code>0xE5</code>,
                     because those images have no per-sector headers to author.
                     The Altair is the one that needed measuring. A format whose
                     blank layout had <em>not</em> been measured would simply not
@@ -1329,7 +1327,7 @@ NO ERRORS FOUND ON THIS DISKETTE.</code></pre>
                 <table class="data-table">
                     <thead><tr><th>Part</th><th>What it is</th></tr></thead>
                     <tbody>
-                        <tr><td>CPU</td><td>A Z80 by default, or an 8080 &mdash; <code>cpm_cpu</code>, and the same key serves the emulator next door. The Altair shipped with an 8080, but the Z80 is the default because it is a superset that runs all of it, Altairs were commonly fitted with Z80 upgrade boards, and the emulator next door is on the same setting. The 8080 no longer costs the terminal: <code>EGT8080.COM</code> is placed on drive A: beside <code>EGT8080.COM</code> and runs on either processor. Choose the 8080 when you are running period 8080 software &mdash; notably diagnostics that identify the CPU from <code>DCR A</code> setting parity rather than overflow, which are <em>right</em> to fail on a Z80.</td></tr>
+                        <tr><td>CPU</td><td>A Z80 by default, or an 8080 &mdash; <code>cpm_cpu</code>, and the same key serves the emulator next door. The Altair shipped with an 8080, but the Z80 is the default because it is a superset that runs all of it, Altairs were commonly fitted with Z80 upgrade boards, and the emulator next door is on the same setting. The 8080 no longer costs the terminal: <code>EGT8080.COM</code> is placed on drive A: beside <code>EGT80.COM</code> and runs on either processor. Choose the 8080 when you are running period 8080 software &mdash; notably diagnostics that identify the CPU from <code>DCR A</code> setting parity rather than overflow, which are <em>right</em> to fail on a Z80.</td></tr>
                         <tr><td>Memory</td><td>A flat 64&nbsp;KB. The guest's operating system owns all of it.</td></tr>
                         <tr><td>Console</td><td>An 88-2SIO at <code>10h</code>/<code>11h</code>, bridged to the session both ways.</td></tr>
                         <tr><td>Sense switches</td><td>Port <code>FFh</code>, reading <code>0x00</code> &mdash; see the warning below.</td></tr>
@@ -1569,8 +1567,6 @@ CROMEMCO_DSDD_SKEW   (32 sectors: an interleave of 4 within each side)
 
             <hr class="divider">
 
-            <hr class="divider">
-
             <!-- ══════════════════════════════════════════════ -->
             <!-- SHARING                                       -->
             <!-- ══════════════════════════════════════════════ -->
@@ -1668,26 +1664,23 @@ CROMEMCO_DSDD_SKEW   (32 sectors: an interleave of 4 within each side)
             <!-- ══════════════════════════════════════════════ -->
             <div class="section" id="hdsk">
                 <div class="section-title">The MITS 88-HDSK Interface</div>
-                <p class="intro">Groundwork for booting the 4.9&nbsp;MB hard-disk images. Taken from the published manual, which — unlike the floppy one — <em>does</em> document the programming interface.</p>
+                <p class="intro">How the 88-HDSK that boots the 4.9&nbsp;MB hard-disk images works. Taken from the published manual, which — unlike the floppy one — <em>does</em> document the programming interface.</p>
 
                 <div class="callout callout-info">
                     <p>
-                        <strong>Status: it boots and reads; writing is not
-                        finished.</strong> A saved file's data and directory
-                        sectors do reach the platter in plausible places, but the
-                        guest's own <code>DIR</code> does not list it afterwards
-                        &mdash; one step still to find. Read-only use is solid. An Altair hard disk
+                        <strong>Status: it boots, reads and writes.</strong> A file
+                        written in a booted hard disk survives a reboot (see the
+                        write gate <a href="#hdsk-write">below</a>). An Altair hard disk
                         runs its own CP/M off a 4.9&nbsp;MB image —
                         <code>63K CP/M 2.2b ver 1.5 / For MITS 88-HDSK</code>,
                         then an <code>A&gt;</code> prompt, <code>DIR</code>
                         listing all 48 files and <code>STAT</code> reporting
-                        3744k free. HDSK03 and HDSK04 both. The two non-CP/M
-                        hard disks (Disk BASIC and the Accounting system) do not,
-                        which is expected — they are not booted the same way. This section exists so
-                        the reading does not have to be done twice. Nothing in
-                        the gateway speaks this protocol yet; `HDSK*.DSK` images
-                        still <a href="#others">mount</a> as <code>altairhd</code>
-                        and do not boot.
+                        3744k free on HDSK03. All seven HDSK images boot: HDSK03&ndash;07
+                        into CP/M, and HDSK01 and HDSK02 into their own non-CP/M
+                        systems (Disk BASIC and the Accounting system). This section exists so
+                        the reading does not have to be done twice. Mounted rather
+                        than booted, an <code>HDSK*.DSK</code> image
+                        <a href="#others">mounts</a> as <code>altairhd</code>.
                     </p>
                 </div>
 
@@ -1715,16 +1708,14 @@ CROMEMCO_DSDD_SKEW   (32 sectors: an interleave of 4 within each side)
                 </p>
                 <div class="callout callout-info">
                     <p>
-                        <strong>One thing is deliberately still board-specific:
-                        cold-starting a disk.</strong> The floppy bootstrap is
-                        the sequence a PROM would run, driving the controller's
-                        port state machine directly; the hard disk's is a
-                        different sequence through its command protocol. Folding
-                        both behind one method before the second exists would
-                        mean designing an abstraction from a single example,
-                        which is how the wrong one gets made. It stays as an
-                        explicit, documented escape hatch until there are two
-                        bootstraps to generalise against.
+                        <strong>Cold-starting a disk became a controller method
+                        once there were two bootstraps to generalise from.</strong>
+                        The hard disk, Tarbell, Cromemco and z80pack boards each implement
+                        <code>cold_start</code>; only the 88-DCDD floppy still has
+                        its PROM sequence driven directly, through the
+                        controller's port state machine. Folding them together
+                        before the second board existed would have meant
+                        designing an abstraction from a single example.
                     </p>
                 </div>
                 <p class="dim-text">
@@ -1776,7 +1767,7 @@ CROMEMCO_DSDD_SKEW   (32 sectors: an interleave of 4 within each side)
                 </blockquote>
                 <p>
                     So the hard disk has its own boot PROM at octal 176000 =
-                    <code>0xFE00</code>, separate from the floppy's, and on a
+                    <code>0xFC00</code>, separate from the floppy's, and on a
                     Turnkey&nbsp;B the machine auto-starts there at power-on. No
                     floppy is involved.
                 </p>
@@ -1892,10 +1883,11 @@ in   161                            ; clears ready, returns the error byte
                 </table>
                 <p>
                     <strong>The equate names in that table are the disks' own.</strong>
-                    Four of the hard-disk images carry the assembler source of the
-                    88-HDSK software itself &mdash; the CP/M BIOS on HDSK03/04, and on
-                    HDSK08&ndash;0B a controller diagnostic with <code>IR</code>/<code>IW</code>
-                    commands for reading and writing IV bytes and a platter formatter.
+                    Two of the hard-disk images, HDSK03 and HDSK04, carry the assembler
+                    source of the 88-HDSK software itself &mdash; the CP/M BIOS, a
+                    controller diagnostic (<code>ADEXER.ASM</code>) with <code>IR</code>/<code>IW</code>
+                    commands for reading and writing IV bytes, and a platter formatter
+                    (<code>AFORMAT.ASM</code>).
                     It states the command set outright, which is how this table came
                     to have nine rows. The manual has <em>seven</em>: &ldquo;There
                     are seven <strong>currently</strong> defined commands which may
@@ -1922,7 +1914,7 @@ in   161                            ; clears ready, returns the error byte
                     doing nothing</em>. A format that reports success and erases nothing
                     is the same failure as the write bit below, from the same cause:
                     reasoning from a bit condition instead of reading what the
-                    software sends. Decode the whole four-bit nibble.
+                    software sends. (What it sends was settled later, from the firmware: a three-bit command index with bit&nbsp;12 spare &mdash; see below.)
                 </p>
                 <p class="dim-text">
                     A transfer length of <strong>0 means 256 bytes</strong>, not
@@ -2032,9 +2024,9 @@ in   161                            ; clears ready, returns the error byte
                     122) while sharing a label, which no constant can express.
                 </p>
                 <p>
-                    So <code>Controller::boot_program</code> is handed the image
+                    So <code>Controller::cold_start</code> is handed the image
                     and returns <em>(offset, length, load address)</em> read out
-                    of it. All four hard disks boot from one code path: the CP/M
+                    of it. Every hard disk boots from one code path: the CP/M
                     pair to <code>A&gt;</code>, the BASIC pair to
                     <code>MEMORY SIZE?</code> &mdash; and HDSK01 names itself
                     <em>ALTAIR HARD DISK BASIC VERSION 300-5-F [16MAY79]</em>,
@@ -2056,10 +2048,9 @@ in   161                            ; clears ready, returns the error byte
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">What booting it took</h3>
                 <p>
                     Very little, once the disk had been asked. The PROM's job is
-                    just <em>read one sector and jump</em>, so the emulated
-                    HDBL copies cylinder 0 head 0 <strong>sector 7</strong> to
-                    address <code>0000</code> and sets the program counter
-                    there. Everything after that is the disk's own code driving
+                    just <em>load the boot program and jump</em>, so the emulated
+                    HDBL loads the run of sectors the volume label names (above)
+                    to its load address and sets the program counter there. Everything after that is the disk's own code driving
                     the controller.
                 </p>
                 <p>
@@ -2161,7 +2152,7 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     registers, which MITS calls <strong>IV bytes</strong>. No
                     guest operating system here uses either &mdash; seeking goes
                     through <code>CSEEK</code> &mdash; but the diagnostic on
-                    HDSK08&ndash;0B is built almost entirely out of them, and it
+                    HDSK03&ndash;07 (ADEXER) is built almost entirely out of them, and it
                     is the only software that exercises this corner at all.
                 </p>
                 <p>
@@ -2223,9 +2214,10 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     input, so this test&hellip;&rdquo;), and others drive the head
                     positioner directly &mdash; IV 18 and 19 are the cylinder
                     latches, and the cylinder bits there are <em>inverted</em>.
-                    Nothing we have says which address is which, so the store is
-                    real and the meanings are absent, and the head-positioning
-                    parts of that diagnostic will not behave like the real board.
+                    Which address is which was read out of ADEXER later (see
+                    below): IV&nbsp;17&ndash;19 are now modelled, inverted cylinder
+                    bits and restore included, and the other IV bytes remain a plain
+                    store.
                 </p>
                 <div class="callout callout-info">
                     <p>
@@ -2241,9 +2233,9 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                         the byte it wrote. Adding a reversal to Set Byte or Read
                         Status would break the one thing this store is for. The
                         inversion on IV 17&ndash;19 is a different matter, and a
-                        real one &mdash; but it belongs to what those latches
-                        <em>mean</em> to the drive, which is the part deliberately
-                        not modelled.
+                        real one &mdash; it belongs to what those latches
+                        <em>mean</em> to the drive, and is modelled there, from
+                        ADEXER, not in the store.
                     </p>
                 </div>
 
@@ -2281,7 +2273,7 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     both heads, and pass any check that only looked at the front.
                 </p>
 
-                <h3 style="color: var(--cyan); margin: 22px 0 10px;">Proving the write path needs <em>two</em> sessions</h3>
+                <h3 id="hdsk-write" style="color: var(--cyan); margin: 22px 0 10px;">Proving the write path needs <em>two</em> sessions</h3>
                 <p>
                     Two real bugs sat in Write Sector, and both were found by
                     watching the guest rather than by reading the code: the
@@ -2391,7 +2383,7 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     The interrupt flag also moved from the drive to the
                     controller, where the manual puts it: held per drive,
                     selecting another drive appeared to change the setting, which
-                    no real board does. None of this was reachable by the 24
+                    no real board does. None of this was reachable by the
                     images that boot &mdash; which is the point of reading the
                     document even after the thing works.
                 </p>
@@ -2413,9 +2405,9 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                         state &mdash; we track the flag and report it faithfully,
                         but we never raise an interrupt, because nothing here has
                         an interrupt path. Software that enables disk interrupts
-                        and then waits for one would hang. None of the 24 images
+                        and then waits for one would hang. None of the images
                         that boot does so; they all poll. Worth knowing before
-                        adding a 25th.</li>
+                        adding another.</li>
                 </ul>
                 <p class="dim-text">
                     The same document also confirms the sector length from the
@@ -2515,13 +2507,11 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     <li><strong>Read Status rewrites seven bits of IV byte 17</strong>
                         as a side effect &mdash; user bits 4&ndash;7 from the
                         command's unit bits, user bits 1&ndash;3 always
-                        <code>011b</code>, user bit 0 untouched. Not modelled, and
-                        deliberately not guessed at: how two unit bits become four
-                        is not stated anywhere we have, and inventing a mapping is
-                        precisely how the sector layout went wrong four times. A
-                        guest that writes IV 17, reads status, and reads IV 17 back
-                        sees what it wrote here and something else on real
-                        hardware.</li>
+                        <code>011b</code>, user bit 0 untouched. Modelled from ADEXER's own
+                        <code>IVHUS1</code>&ndash;<code>IVHUS4</code> equates, a
+                        one-hot decode of the two unit bits &mdash; taken from the
+                        disk, not guessed, which is how the sector layout went
+                        wrong four times.</li>
                 </ul>
                 <p class="dim-text">
                     One more contradiction, quoted in the code so nobody has to
@@ -2551,7 +2541,7 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
 
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">ADEXER: the oracle that was on the disk all along</h3>
                 <p>
-                    Four of the hard-disk images carry <strong>ADEXER</strong>, the
+                    Five of the hard-disk images, HDSK03&ndash;07, carry <strong>ADEXER</strong>, the
                     Altair Datakeeper Exerciser &mdash; Martin Eberhard's
                     diagnostic, version 1.14, September 2017. It was written to
                     exercise this controller against <em>real hardware</em>, which
@@ -2832,14 +2822,11 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                 </div>
                 <p class="dim-text">
                     Same clean-room posture as everything else here: this comes
-                    from the published manual and will be cross-checked against
-                    observed behaviour, not transcribed from another emulator.
+                    from the published manual and has since been cross-checked against
+                    observed behaviour (ADEXER and the boots above), not transcribed from another emulator.
                 </p>
             </div>
 
-            <!-- ══════════════════════════════════════════════ -->
-            <!-- STILL OPEN                                    -->
-            <!-- ══════════════════════════════════════════════ -->
             <!-- ══════════════════════════════════════════════ -->
             <!-- TARBELL                                       -->
             <!-- ══════════════════════════════════════════════ -->
@@ -3219,7 +3206,7 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                         <tr><td><code>TDISK05</code></td><td>CP/M 2.2 for VDM-1</td><td><code>04h</code>/<code>05h</code>, ready-low</td><td><code>CALL 0C019h</code> &mdash; CUTER ROM</td><td><strong>Boots</strong> &mdash; <code>Tarbell 48K CPM 2.2</code>, <code>DIR</code>, <code>STAT</code></td></tr>
                         <tr><td><code>TDISK04</code></td><td>CP/M 1.4 for VDM-1</td><td><code>04h</code>/<code>05h</code>, ready-low</td><td>memory-mapped VDM-1 at <code>CC00</code></td><td><strong>Boots</strong> &mdash; <code>TARBELL 48K CPM V1.4 OF 2-15-78</code>, <code>DIR</code>; its screen is in the web UI</td></tr>
                         <tr><td><code>TDISK03</code></td><td>Comal 80</td><td><code>00h</code>/<code>01h</code></td><td><code>OUT 01h</code></td><td>Not a Tarbell disk at all &mdash; see below</td></tr>
-                        <tr><td><code>TDISK06</code></td><td>VDM-1 programs</td><td>&mdash;</td><td>&mdash;</td><td>Correctly refused: 256,256 bytes of <code>E5h</code>, a blank</td></tr>
+                        <tr><td><code>TDISK06</code></td><td>VDM-1 programs</td><td>&mdash;</td><td>&mdash;</td><td>Correctly refused: a programs disk (26 files) with no boot sector &mdash; mount it rather than boot it</td></tr>
                     </tbody>
                 </table>
 
@@ -3276,7 +3263,7 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     the boot screen reports which of the two happened.
                 </p>
 
-                <h3 style="color: var(--cyan); margin: 22px 0 10px;">Why this is a setting and never a detection</h3>
+                <h3 style="color: var(--cyan); margin: 22px 0 10px;">Why detection reads only what the disk states</h3>
                 <p>
                     Because guessing is the mistake this path has already made. The
                     sector step was briefly autodetected by trying four candidates
@@ -3287,8 +3274,10 @@ CWRSEC  equ 20h     ;same bit fields as CRDSECT</code></pre>
                     <code>IN 04h</code> for ever, but so would any program waiting
                     on a keyboard that happens to be at <code>04h</code> on some
                     other machine, and there is no reply we could send that tells
-                    the two apart. The operator says which machine, once, and we
-                    are simply that machine.
+                    the two apart. So <code>auto</code> reads only what the disk
+                    itself states &mdash; the board it was built for &mdash; and
+                    where that is not enough the operator says which machine, once,
+                    and we are simply that machine.
                 </p>
                 <p>
                     Confirmation that the setting does something real: with
@@ -3485,9 +3474,9 @@ db 0e           IN   (0Eh)     ; status, 0 = OK</code></pre>
                 <p>
                     It is <strong>DMA</strong>, which no board here is: the sector
                     lands directly in guest memory at an address the guest latched,
-                    with no data port. Our <code>Controller</code> trait cannot
+                    with no data port. Our <code>Controller</code> trait could not
                     express that &mdash; <code>HostRequest::Read</code> fills the
-                    controller's own buffer &mdash; so it would need a new
+                    controller's own buffer &mdash; so it gained a
                     <code>Dma</code> variant alongside <code>Fill</code>. The board
                     itself is the simplest here by a distance: no rotation, no status
                     typing, no wait port, no latch polarity.
@@ -3613,8 +3602,8 @@ db 0e           IN   (0Eh)     ; status, 0 = OK</code></pre>
                                 <code>cpm14-vdm</code>; TDISK05 reaches its prompt through the CUTER
                                 stub without any VDM-1 at all, no Cromemco disk uses one (checked:
                                 zero <code>OUT C8h</code> across all three whole images), and
-                                <code>DISK11</code> still stays dark because its VDM driver is in a
-                                CUTER ROM we do not have rather than on the disk.</td>
+                                <code>DISK11</code> keeps its VDM driver in a CUTER monitor ROM rather than
+                                on the disk, and boots with <code>cpm_boot_rom = cuter_vdm</code>.</td>
                         </tr>
                         <tr>
                             <td>The Cromemco bank select, and Cromix</td>
@@ -3651,8 +3640,8 @@ db 0e           IN   (0Eh)     ; status, 0 = OK</code></pre>
                         <tr>
                             <td>88-HDSK corners &mdash; now closed, by asking the disks</td>
                             <td>The three corners recorded here as &ldquo;reasoned rather than
-                                run&rdquo; turned out to be findable after all, because four of the
-                                hard disks carry the 88-HDSK source and a controller diagnostic.
+                                run&rdquo; turned out to be findable after all, because five of the
+                                hard disks carry a controller diagnostic (ADEXER) and two carry the 88-HDSK source.
                                 <em>Read Status</em> and <em>Set Byte</em> are implemented against
                                 that source, including the 256-byte IV store and the rule that Read
                                 Status refuses an unready unit; <em>Format</em> and
@@ -3664,10 +3653,10 @@ db 0e           IN   (0Eh)     ; status, 0 = OK</code></pre>
                                 correctly, its restore works, and a ninth command turned up.
                                 What stays open is now small and stated: the IV bytes have no
                                 hardware meanings <em>beyond</em> the position and restore lines, the
-                                cylinder strobe is not modelled (nothing needs it), the head count is
-                                still 2 (what the Datakeeper had, and what these images are), and no
-                                guest here reaches a second hard disk to try &mdash; stock Altair
-                                CP/M only addresses four drives at all.</td>
+                                cylinder strobe is not modelled (nothing needs it), and four platters per
+                                unit (heads 0&ndash;7) are modelled, so a second platter is reachable
+                                &mdash; Hard Disk BASIC's <code>MOUNT 1</code> and CP/M's fixed
+                                platter both reach a second image (see above).</td>
                         </tr>
                         <tr>
                             <td>Boot coverage as it stands</td>
@@ -3675,10 +3664,9 @@ db 0e           IN   (0Eh)     ; status, 0 = OK</code></pre>
                                 on <em>with nothing configured</em> &mdash; the machine setting
                                 defaults to <code>auto</code> and the disk names its own board. By
                                 family: 19 of 22 <code>DISK*</code>; all 3 <code>HDSK*</code> here,
-                                and separately <strong>all eleven</strong> once the removable backup
-                                volume is included (the working set stops at HDSK03; HDSK05&ndash;0B
-                                had never been tried before and all reach
-                                <code>63K CP/M 2.2b</code>); <strong>5 of 6</strong>
+                                and separately <strong>all seven</strong> once McNeely's HDSK04&ndash;07,
+                                which the sample download also fetches, are included (the CP/M
+                                ones all reach <code>63K CP/M 2.2b</code>); <strong>5 of 6</strong>
                                 <code>TDISK*</code> &mdash; the fifth being TDISK04, which signs on
                                 to a screen rather than to a port; and <strong>all 3</strong>
                                 <code>CDISK*</code>.
@@ -3688,7 +3676,7 @@ db 0e           IN   (0Eh)     ; status, 0 = OK</code></pre>
                                 correctly refused. <code>TDISK04</code>, which used to be the fifth
                                 and the only one that <em>was</em> work, waited on the VDM-1 and now
                                 has it, painting into the web UI rather than into the session.
-                                <code>TDISK06</code> is a blank, and <code>DISK0D</code>,
+                                <code>TDISK06</code> is a programs disk with no boot sector (26 files), and <code>DISK0D</code>,
                                 <code>DISK0B</code> and <code>DISK0F</code> are the <em>data</em>
                                 companions of disks that do boot, carrying no boot program at all.
                                 The last two of those used to load and go quiet, which read like a

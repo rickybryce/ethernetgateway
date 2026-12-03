@@ -45,15 +45,14 @@ proposing anything large.
 first two with `-D warnings`, and all three must be clean.
 
 **Do not run `cargo fmt`.** This codebase is deliberately hand-formatted and
-has never been rustfmt-formatted. Measured on the current tree, `cargo fmt
---check` disagrees with it at **3139 locations across 77 of the 79 `.rs`
-files** — so a single run rewrites essentially the whole codebase and flattens
+has never been rustfmt-formatted. `cargo fmt --check` disagrees with it in
+**nearly every `.rs` file**, thousands of places in all — so a single run rewrites essentially the whole codebase and flattens
 alignment that is there on purpose. CI's `rustfmt` job is advisory
 (`continue-on-error`) and never gates a build. Match the formatting of the code
 around your change.
 
 That rule is not only about taste. **This repo reads its own Rust source with
-`include_str!` at 59 places and parses it line by line** — proving
+`include_str!` in a couple of hundred places and parses it line by line** — proving
 there is exactly one caller of a function, that a hand-written list has not
 drifted from the struct beside it, that no second path writes guest memory,
 that a label fits its column. Those parsers assume the current line structure.

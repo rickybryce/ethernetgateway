@@ -938,7 +938,7 @@
                 <div class="instructions">
                     <h3>Step by step</h3>
                     <ol>
-                        <li>Start the receive: press <strong>U</strong> on the File Transfer menu, enter a name, and choose <strong>K</strong> &mdash; or use the gateway's <strong>Kermit server mode</strong> and have the peer <code>SEND</code> to it.</li>
+                        <li>Start the receive: press <strong>U</strong> on the File Transfer menu and choose <strong>K</strong> (no filename is asked: each file keeps the name the peer sends) &mdash; or use the gateway's <strong>Kermit server mode</strong> and have the peer <code>SEND</code> to it.</li>
                         <li>The peer sends an <code>S</code> (Send-Init) with its parameters. The gateway replies with a <code>Y</code> (ACK) carrying its own params; both sides settle on the common subset (block-check type, packet length, window size, capabilities).</li>
                         <li>The peer sends an <code>F</code> packet with the filename; the gateway validates the path (no traversal) and <code>ACK</code>s.</li>
                         <li>If the peer supports attributes it sends an <code>A</code> packet (size, modification time, mode); the gateway records it and <code>ACK</code>s.</li>
@@ -985,7 +985,8 @@
                 <div class="section-title">Download &mdash; Gateway as Sender</div>
                 <p class="intro">You pull a file from the gateway with Kermit. The gateway initiates the Send-Init and pushes the file.</p>
 
-                <pre><code><span class="prompt-char">gateway</span>  -> S  (Send-Init: gateway's params)
+                <pre><code><span class="prompt-char">term</span>     -> N  (receiver ready; awaited when kermit_wait_for_receiver is on)
+<span class="prompt-char">gateway</span>  -> S  (Send-Init: gateway's params)
 <span class="prompt-char">term</span>     &lt;- Y  (ACK: peer's params -> common subset)
 <span class="prompt-char">gateway</span>  -> F  (filename)          <span class="output-text">term -> Y</span>
 <span class="prompt-char">gateway</span>  -> A  (size, mtime, mode) <span class="output-text">term -> Y</span>  (if attributes negotiated)
@@ -997,6 +998,7 @@
                     <h3>Step by step</h3>
                     <ol>
                         <li>Press <strong>D</strong>, pick the file, and choose <strong>K</strong>. (From server mode, the peer issues a <code>GET</code> and the gateway sends in response &mdash; same data flow.)</li>
+                        <li>With <code>kermit_wait_for_receiver</code> on (the default) the gateway first waits for the receiver's <code>NAK</code>, so the Send-Init doesn't land on a screen whose client isn't receiving yet; it sends anyway when the negotiation timeout passes.</li>
                         <li>The gateway sends an <code>S</code> (Send-Init) advertising its parameters and capabilities. The receiver <code>ACK</code>s with its own; the gateway adopts the common subset.</li>
                         <li>The gateway sends an <code>F</code> packet with the filename, then &mdash; if attributes were negotiated &mdash; an <code>A</code> packet with the size, mtime, and mode.</li>
                         <li>The gateway sends <code>D</code> (data) packets, quoting bytes as the negotiated <code>QCTL</code> / <code>QBIN</code> / <code>REPT</code> require. On a reliable link with <strong>streaming</strong> negotiated it does not pause for per-packet ACKs; otherwise it waits for each <code>Y</code> (or keeps a sliding window of them in flight).</li>
@@ -1039,7 +1041,7 @@
             <!-- ══════════════════════════════════════════════ -->
             <div class="section" id="tunables">
                 <div class="section-title">Tunables</div>
-                <p class="intro">The core transfer keys. The full <code>kermit_*</code> family (18 keys, including the quoting and server-mode settings) is documented on the <a href="kermit.html">full reference</a>.</p>
+                <p class="intro">The core transfer keys. The full <code>kermit_*</code> family (19 keys, including the quoting and server-mode settings) is documented on the <a href="kermit.html">full reference</a>.</p>
                 <table class="data-table">
                     <tr><th>Key</th><th>Default</th><th>Meaning</th></tr>
                     <tr><td><code>kermit_negotiation_timeout</code></td><td>300 s</td><td>Time to complete the Send-Init handshake.</td></tr>

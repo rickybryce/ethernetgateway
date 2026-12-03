@@ -19,14 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   telnet: the remote's side always, the gateway's side for SSH and serial
   callers. It refused BINARY before, even from servers that offered it.
   No byte is added or removed either way.
-
-### Added
-
-- **`telnet_gateway_cr_nul`** (off by default): the Telnet Gateway sends an
-  SSH or serial caller's CR as CR NUL to a remote that has not agreed
-  BINARY, as RFC 854 asks, for strict servers. A NUL still waiting when
-  BINARY is agreed is dropped. In the desktop GUI, the web configuration
-  page and the telnet Gateway Configuration menu (`N`).
 - **Web browser:** pages are read in their own character set; `<base
   href>` is honoured; forms in old table layouts keep their fields;
   Gopher+ text keeps its leading dots; bookmarks saved at the same moment
@@ -37,10 +29,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   random reads, as the BDOS keeps it. **88-HDSK:** an untaken status byte no longer leads the next read;
   a boot program larger than 64 KB is refused.
 
+### Added
+
+- **`telnet_gateway_cr_nul`** (off by default): the Telnet Gateway sends an
+  SSH or serial caller's CR as CR NUL to a remote that has not agreed
+  BINARY, as RFC 854 asks, for strict servers. A NUL still waiting when
+  BINARY is agreed is dropped. In the desktop GUI, the web configuration
+  page and the telnet Gateway Configuration menu (`N`).
+
 ### Changed
 
-- The website's author section shows a photo instead of the pixel-art
-  portrait.
+- The website's landing page and reference pages are redesigned, and the
+  author section shows a photo instead of the pixel-art portrait.
 
 ## [1.1.1] - 2026-11-29
 

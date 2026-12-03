@@ -810,7 +810,7 @@
                     SSH) and supplies the policy around it: host keys, authentication, the
                     bridge into a terminal session, and trust decisions when dialing out.
                     Everything here lives in <code>src/ssh.rs</code> (the inbound server and
-                    key management) and the gateway driver in <code>src/telnet.rs</code>
+                    key management) and the gateway driver in <code>src/telnet/gateway.rs</code>
                     (the outbound proxy).
                 </p>
 
@@ -871,7 +871,7 @@
                     <ol>
                         <li>The client connects; the server presents the Ed25519 <strong>host key</strong> so the client can verify it (and pin it in their own <code>~/.ssh/known_hosts</code>).</li>
                         <li><code>auth_password</code> runs the per-IP lockout check, then a constant-time compare of the username and password, and &mdash; only on a successful match &mdash; claims a session slot, rejecting if the server is already at <code>max_sessions</code>. Claiming the slot at successful login (rather than at connect) means an unauthenticated peer that opens many connections and stalls can't exhaust the session cap. The credentials are <strong>snapshotted at connect time</strong>, so saving a new password mid-session never invalidates an already-authenticated connection.</li>
-                        <li>On a <code>shell_request</code> the server opens <strong>one</strong> shell per connection and builds a <strong>duplex bridge</strong> to a <code>TelnetSession</code> (started in ANSI mode). SSH input is forwarded into the bridge; the session's output is read back out and sent to the client as channel data.</li>
+                        <li>On a <code>shell_request</code> the server opens <strong>one</strong> shell per connection and builds a <strong>duplex bridge</strong> to a <code>TelnetSession</code> (its terminal type taken from the client's <code>TERM</code> in the pty request; ANSI when no pty was requested). SSH input is forwarded into the bridge; the session's output is read back out and sent to the client as channel data.</li>
                         <li>The session writer joins the shared broadcast list, so a server-wide shutdown notice reaches SSH clients too.</li>
                         <li>Client EOF (or disconnect) tears the bridge down and the session count is released.</li>
                     </ol>
@@ -1007,9 +1007,11 @@ example.com:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
 
                 <div class="cat">Into the server (inbound)</div>
                 <p class="dim-text">
-                    Password only, against the unified <code>username</code> /
-                    <code>password</code> shared across telnet, SSH, and the web UI, compared
-                    in constant time, behind the shared per-IP lockout.
+                    Every client logs in with the unified <code>username</code> /
+                    <code>password</code> shared across telnet, SSH, FTP and the web UI,
+                    verified against its PBKDF2 hash, behind the shared per-IP lockout. The
+                    one exception is an enrolled slave, which may log in with its public key
+                    &mdash; for the relay only, never a shell.
                 </p>
 
                 <div class="cat">Out through the gateway (outbound)</div>

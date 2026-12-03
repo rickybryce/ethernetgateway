@@ -17,7 +17,7 @@ It ships as **two binaries from one source**:
 | File | Runs on | Notes |
 |---|---|---|
 | `EGT8080.COM` | **Both** — `cpm_cpu = z80` *and* `= 8080` | Built to the 8080's instruction set, which is a strict subset of the Z80's. The one to reach for. **Derived** from `EGT80.Z80` by `tools/port8080.py`. |
-| `EGT80.COM` | The Z80 (and Z180) only | The source build. Smaller, and it uses the Z80's relative jumps and `IN A,(C)`. On an 8080 it takes CP/M down with it — but it is the only one that can drive the **Z180 ASCI** ports. |
+| `EGT80.COM` | The Z80 (and Z180) only | The source build. Smaller, and it uses the Z80's relative jumps and `IN A,(C)`. On an 8080 it refuses to start and returns to CP/M — but it is the only one that can drive the **Z180 ASCI** ports. |
 
 **Why two, when one runs everywhere.** 0.9.2's cycle retired the Z80 build on
 exactly that reasoning, and it was right about every machine except one: a Z180
@@ -42,7 +42,7 @@ configuration inside its own `.COM`, and an operator who upgraded from before
 placement will not overwrite. `test_each_shipped_terminal_carries_its_own_name`
 holds the FCB names apart in both directions.
 
-**Status: complete (v0.7)** — a working terminal with all five port families,
+**Status: complete (v0.7)** — a working terminal with all six port families,
 settings that survive a restart, and XMODEM file transfer in both directions.
 
 Verified in the gateway's CP/M emulator, each family against the matching
@@ -151,10 +151,10 @@ records, the `JP` over the patch area, the `EGT80CFG` signature at file offset
 own source declares. The version check catches the realistic mistake of bumping
 the version without rebuilding.
 
-`test_the_shipped_terminal_carries_its_own_name` reads the filename compiled
-into the settings FCB. It has to be this program's own — a build carrying
-`EGT80   COM` would save its configuration into the retired Z80 build's file,
-which an upgrader still has on drive A: because placement never overwrites.
+`test_each_shipped_terminal_carries_its_own_name` reads the filename compiled
+into each build's settings FCB. Each has to be its own — a build carrying the
+other's name would save its configuration into the other shipped terminal's
+file.
 `test_bundled_terminals_match_pinned_hashes` covers what the shape checks
 cannot: a code change made *without* touching the version. It asserts an
 explicit `sha256` of the committed binary, so the bytes users run cannot change
@@ -208,7 +208,7 @@ before executing it. That is self-modifying code, and it is the idiom this
 program already used twice — `PSSET2` patches the four port vectors, `ASCPAT`
 patches the ASCI register addresses.
 
-The Z180 ASCI family leaves the port menu. Its probe is `MLT BC`, laid down as
+The Z180 ASCI family stays on the port menu and is refused when chosen. Its probe is `MLT BC`, laid down as
 `DB 0EDH,4CH` because no Z80 assembler encodes it, and on an 8080 that `ED` is
 an undocumented `CALL` — so the probe would not fail, it would jump into the
 weeds. `ISZ180` answers "not a Z180" outright, which is the answer all three of
@@ -222,7 +222,7 @@ build-time overlays use. Cost is one `CALL` per byte with no dispatch logic, and
 each driver body is around 40 bytes, which is what makes a menu of ports
 affordable on a Z80.
 
-Planned drivers:
+Drivers:
 
 | Driver | Selection | Verified |
 |--------|-----------|----------|
@@ -274,7 +274,7 @@ than by running:
 - **The internal I/O base is offered by name, not just as hex.** The Z180's
   serial registers live inside the CPU and the whole internal register block is
   relocatable — the ICR decides where. RomWBW moves it to `C0` on Small Computer
-  Central boards (`cfg_SCZ180.asm`), so EGT8080's default of `00` addresses nothing
+  Central boards (`cfg_SCZ180.asm`), so EGT80's default of `00` addresses nothing
   there and the symptom is this family's usual silence. The ASCI menu therefore
   offers `C0` as a labelled choice: knowing that number is knowledge about
   someone else's firmware, not something a user should have to look up to type
@@ -283,9 +283,10 @@ than by running:
 - **The CPU is checked before the family is accepted.** The ASCI is inside the
   Z180, so on a plain Z80 those opcodes are undefined and the driver would read
   whatever they leave behind. `MLT` tells the two apart — on a Z180 `ED 4C`
-  multiplies `B` by `C`, on a Z80 it is a two-byte no-op — so `2 × 2 = 4`
-  identifies the processor with no side effects either way. This half *is*
-  testable here: the emulator has no `MLT`, and EGT8080 duly refuses ASCI and
+  multiplies `B` by `C`, on a Z80 it is an undocumented duplicate of `NEG`,
+  which changes `A` and the flags but leaves `BC` alone — so `2 × 2 = 4`
+  identifies the processor, and `A` is reloaded afterwards. This half *is*
+  testable here: the emulator has no `MLT`, and EGT80 duly refuses ASCI and
   keeps the previous port.
 - **Latched receive errors are cleared.** `STAT` carries OVRN/PE/FE, and on the
   Z180 an overrun stops the receiver until the error is reset via CNTLA's `EFR`
@@ -339,8 +340,8 @@ falls back to defaults with a message, so a damaged copy still starts usable.
 sequences through to your terminal, ASCII strips CSI sequences and
 non-printables so a dumb console isn't littered.
 
-Buffers are deliberately fixed (256-byte receive ring, one 128-byte XMODEM
-sector, one 128-byte disk record) rather than "whatever memory is free". A
+Buffers are deliberately fixed (one 128-byte XMODEM block, which is also the
+disk record, and short line buffers) rather than "whatever memory is free". A
 terminal does not need to claim the TPA, and a known size is a known worst case
 on a machine that may only have 32 KB of it.
 
@@ -441,7 +442,7 @@ the only feedback — a damaged settings block, a save, a refused port family �
 now pause for a keypress.
 
 **The port entry points save registers; the drivers are not all alike.** Three of
-the five drivers touch only `A` and `BC`, so it appeared safe to hold a buffer
+the six drivers touch only `A` and `BC`, so it appeared safe to hold a buffer
 pointer in `HL` across a port call — and for those three it was. HBIOS is an
 `RST 8` into RomWBW's firmware and `AUX:` is a BDOS call, and neither preserves
 anything beyond its documented returns. Both XMODEM loops walk the buffer with
@@ -460,7 +461,7 @@ screen — so defaulting to ANSI costs *that* user a program they cannot read we
 enough to find the setting that would fix it. The default therefore goes to the
 reading that is merely plainer rather than the one that is broken. (Note the
 clear-screen dialect is a separate setting, and defaults to the ADM-3A `^Z` to
-match — see below.)
+match — see above.)
 
 **The terminal-mode menu deliberately does not offer Settings.** The menu key
 gets you `M)ain menu`, `H)elp`, `U)pload` and `D)ownload`, and that is all. Settings
@@ -496,9 +497,9 @@ inside menu text, so the screen-fit test still measures real printable width.
 directly instead of cycling three fixed choices, because which key is free
 depends on the remote system rather than on us (`^Y` is WordStar's delete-line,
 `^]` is telnet's escape, `^\` is Kermit's, and something wants each of them).
-Five are refused and the refusal says why: `^C` backs out of every screen here,
-CR/LF/TAB are ordinary typing, and `ESC` begins the arrow-key sequences, so a
-cursor key would open the menu. A saved key is validated on startup too — an
+Eight are refused and the refusal says why: `^C` backs out of every screen here,
+CR, LF, TAB and backspace are ordinary typing, `^S` and `^Q` are flow control,
+and `ESC` begins the arrow-key sequences, so a cursor key would open the menu. A saved key is validated on startup too — an
 invalid one would trap that key for ever.
 
 **`^C`** gets you out — of any menu (the port list, every per-family prompt,
@@ -606,7 +607,7 @@ block being transferred instead of failing where it happened. Now 64 levels.
 
 ## Three things learned the hard way
 
-Both are worth knowing before touching this code.
+All three are worth knowing before touching this code.
 
 **A CP/M console call may destroy any register.** `CONOUT` is not required to
 preserve HL, and our own emulator's BIOS return even mirrors its result into `L`.

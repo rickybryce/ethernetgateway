@@ -1099,7 +1099,7 @@ for b in bytes[4..end]:
                 <div class="instructions">
                     <h3>Step by step</h3>
                     <ol>
-                        <li>Press <strong>U</strong>, enter the filename (max 64 chars; no path traversal), confirm overwrite if needed, then press <strong>P</strong> for Punter.</li>
+                        <li>Press <strong>U</strong>, press <strong>P</strong> for Punter, then enter the filename (max 64 chars; no path traversal) and confirm overwrite if needed.</li>
                         <li>The gateway sends the opening <code>GOO</code>; the sender answers <code>ACK</code>; the gateway sends <code>S/B</code> and reads the fixed 8-byte <strong>type block</strong>, recording the file type (PRG / SEQ / USR / Unknown).</li>
                         <li>For each data block the gateway sends <code>GOO</code>, the sender answers <code>ACK</code>, the gateway sends <code>S/B</code>, and the sender transmits the block. The gateway reads exactly the number of bytes announced by the previous block's next-block-size field.</li>
                         <li>The gateway recomputes <strong>both</strong> checksums over bytes 4&hellip;end. If either fails it answers <code>BAD</code> and the sender re-sends the same block; a good block clears the count. Up to <code>punter_max_bad_rounds</code> (default 30) consecutive bad rounds are tolerated before giving up.</li>
@@ -1136,11 +1136,13 @@ for b in bytes[4..end]:
                 </div>
 
                 <div class="callout callout-tip">
-                    <strong>Receiver tolerance.</strong> The gateway's <em>receiver</em> does
-                    <em>not</em> mirror the three-<code>S/B</code> rule with fixed drain-reads.
-                    It runs a tolerant best-effort re-handshake and lets its resync window
-                    harmlessly slide past any extra <code>S/B</code>. Blind drain-reads would
-                    swallow the opening signal of whatever comes next.
+                    <strong>Receiver end-off.</strong> The gateway's <em>receiver</em> mirrors
+                    the sender's three <code>S/B</code>: it consumes one to finish the
+                    <code>SYN</code>/<code>S/B</code> exchange, then drains two more, each
+                    bounded by the retry interval. Left on the wire, a stray <code>S/B</code>
+                    reached the menu that follows an upload, where its <code>B</code> is
+                    "Back" &mdash; measured on a C64, the menus walked on their own. A sender
+                    that closes with fewer simply times the drains out.
                 </div>
             </div>
 

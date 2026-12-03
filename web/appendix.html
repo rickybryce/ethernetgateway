@@ -820,7 +820,7 @@
 
 <h3>Sequence Format</h3>
 <p>The general format is: <code>ESC [ &lt;parameters&gt; &lt;command&gt;</code></p>
-<p>Where ESC is 0x1B (decimal 27), parameters are optional numbers separated by semicolons, and the command is a single letter.</p>
+<p>Where ESC is 0x1B (decimal 27), parameters are optional numbers separated by semicolons, and the command is a single final character (usually a letter).</p>
 
 <h3>Cursor Control</h3>
 <div class="table-wrap">
@@ -1173,7 +1173,7 @@
 </div>
 
 <h3>PETSCII Uppercase Letters (0x40-0x5F)</h3>
-<p><em>Note: In PETSCII uppercase mode, these are uppercase letters. In lowercase mode, these become graphics characters.</em></p>
+<p><em>Note: In PETSCII uppercase mode, these are uppercase letters. In lowercase mode, 0x41-0x5A display as lowercase a-z.</em></p>
 <div class="table-wrap">
 <table>
     <tr><th>Hex</th><th>Dec</th><th>Char</th><th>Description</th></tr>
@@ -1213,42 +1213,42 @@
 </div>
 
 <h3>PETSCII Graphics/Lowercase (0x60-0x7F)</h3>
-<p><em>Note: In uppercase mode, these are graphics characters. In lowercase mode, 0x61-0x7A become lowercase letters.</em></p>
+<p><em>Note: In uppercase mode, these are graphics characters. In lowercase mode, 0x61-0x7A display as uppercase A-Z. The same glyphs appear at 0xC0-0xDF. Glyph columns use Unicode block and legacy-computing characters, which some fonts lack.</em></p>
 <div class="table-wrap">
 <table>
-    <tr><th>Hex</th><th>Dec</th><th>Upper Mode</th><th>Lower Mode</th></tr>
-    <tr><td>0x60</td><td>96</td><td>Horizontal Line</td><td>Horizontal Line</td></tr>
-    <tr><td>0x61</td><td>97</td><td>Spade</td><td>a</td></tr>
-    <tr><td>0x62</td><td>98</td><td>Vertical Line Left</td><td>b</td></tr>
-    <tr><td>0x63</td><td>99</td><td>Horizontal Line Bottom</td><td>c</td></tr>
-    <tr><td>0x64</td><td>100</td><td>Horizontal Line Top/Bottom</td><td>d</td></tr>
-    <tr><td>0x65</td><td>101</td><td>Horizontal Line Top</td><td>e</td></tr>
-    <tr><td>0x66</td><td>102</td><td>Vertical Line Right Top</td><td>f</td></tr>
-    <tr><td>0x67</td><td>103</td><td>Vertical Line Right Bottom</td><td>g</td></tr>
-    <tr><td>0x68</td><td>104</td><td>Vertical Line Left Bottom</td><td>h</td></tr>
-    <tr><td>0x69</td><td>105</td><td>Corner Round Right Bottom</td><td>i</td></tr>
-    <tr><td>0x6A</td><td>106</td><td>Corner Round Right Top</td><td>j</td></tr>
-    <tr><td>0x6B</td><td>107</td><td>Corner Round Left Top</td><td>k</td></tr>
-    <tr><td>0x6C</td><td>108</td><td>Half Block Bottom Right</td><td>l</td></tr>
-    <tr><td>0x6D</td><td>109</td><td>Corner Round Left Bottom</td><td>m</td></tr>
-    <tr><td>0x6E</td><td>110</td><td>Half Block Upper Right</td><td>n</td></tr>
-    <tr><td>0x6F</td><td>111</td><td>Half Block Lower Left</td><td>o</td></tr>
-    <tr><td>0x70</td><td>112</td><td>Half Block Lower Right</td><td>p</td></tr>
-    <tr><td>0x71</td><td>113</td><td>Circle</td><td>q</td></tr>
-    <tr><td>0x72</td><td>114</td><td>Half Block Upper Left</td><td>r</td></tr>
-    <tr><td>0x73</td><td>115</td><td>Heart</td><td>s</td></tr>
-    <tr><td>0x74</td><td>116</td><td>Vertical Line Left Top</td><td>t</td></tr>
-    <tr><td>0x75</td><td>117</td><td>Cross</td><td>u</td></tr>
-    <tr><td>0x76</td><td>118</td><td>Diamond</td><td>v</td></tr>
-    <tr><td>0x77</td><td>119</td><td>Cross</td><td>w</td></tr>
-    <tr><td>0x78</td><td>120</td><td>Vertical Line</td><td>x</td></tr>
-    <tr><td>0x79</td><td>121</td><td>Club</td><td>y</td></tr>
-    <tr><td>0x7A</td><td>122</td><td>Vertical Line Right</td><td>z</td></tr>
-    <tr><td>0x7B</td><td>123</td><td>Cross</td><td>Cross</td></tr>
-    <tr><td>0x7C</td><td>124</td><td>Half Block Upper</td><td>Half Block Upper</td></tr>
-    <tr><td>0x7D</td><td>125</td><td>Pi Symbol</td><td>Pi Symbol</td></tr>
-    <tr><td>0x7E</td><td>126</td><td>Half Block Lower</td><td>Half Block Lower</td></tr>
-    <tr><td>0x7F</td><td>127</td><td>Half Block Left</td><td>Half Block Left</td></tr>
+    <tr><th>Hex</th><th>Dec</th><th>Glyph</th><th>Upper Mode</th><th>Lower Mode</th></tr>
+    <tr><td>0x60</td><td>96</td><td>&#x2500;</td><td>Horizontal line</td><td>Horizontal line</td></tr>
+    <tr><td>0x61</td><td>97</td><td>&#x2660;</td><td>Spade</td><td>A</td></tr>
+    <tr><td>0x62</td><td>98</td><td>&#x1FB72;</td><td>Vertical line (column 4 of 8)</td><td>B</td></tr>
+    <tr><td>0x63</td><td>99</td><td>&#x1FB78;</td><td>Horizontal line (row 4 of 8)</td><td>C</td></tr>
+    <tr><td>0x64</td><td>100</td><td>&#x1FB77;</td><td>Horizontal line (row 3 of 8)</td><td>D</td></tr>
+    <tr><td>0x65</td><td>101</td><td>&#x1FB76;</td><td>Horizontal line (row 2 of 8)</td><td>E</td></tr>
+    <tr><td>0x66</td><td>102</td><td>&#x1FB7A;</td><td>Horizontal line (row 6 of 8)</td><td>F</td></tr>
+    <tr><td>0x67</td><td>103</td><td>&#x1FB71;</td><td>Vertical line (column 3 of 8)</td><td>G</td></tr>
+    <tr><td>0x68</td><td>104</td><td>&#x1FB74;</td><td>Vertical line (column 6 of 8)</td><td>H</td></tr>
+    <tr><td>0x69</td><td>105</td><td>&#x256E;</td><td>Rounded corner, upper right</td><td>I</td></tr>
+    <tr><td>0x6A</td><td>106</td><td>&#x2570;</td><td>Rounded corner, lower left</td><td>J</td></tr>
+    <tr><td>0x6B</td><td>107</td><td>&#x256F;</td><td>Rounded corner, lower right</td><td>K</td></tr>
+    <tr><td>0x6C</td><td>108</td><td>&#x1FB7C;</td><td>Corner bracket, lower left</td><td>L</td></tr>
+    <tr><td>0x6D</td><td>109</td><td>&#x2572;</td><td>Diagonal, upper left to lower right</td><td>M</td></tr>
+    <tr><td>0x6E</td><td>110</td><td>&#x2571;</td><td>Diagonal, upper right to lower left</td><td>N</td></tr>
+    <tr><td>0x6F</td><td>111</td><td>&#x1FB7D;</td><td>Corner bracket, upper left</td><td>O</td></tr>
+    <tr><td>0x70</td><td>112</td><td>&#x1FB7E;</td><td>Corner bracket, upper right</td><td>P</td></tr>
+    <tr><td>0x71</td><td>113</td><td>&#x2022;</td><td>Filled circle (ball)</td><td>Q</td></tr>
+    <tr><td>0x72</td><td>114</td><td>&#x1FB7B;</td><td>Horizontal line (row 7 of 8)</td><td>R</td></tr>
+    <tr><td>0x73</td><td>115</td><td>&#x2665;</td><td>Heart</td><td>S</td></tr>
+    <tr><td>0x74</td><td>116</td><td>&#x1FB70;</td><td>Vertical line (column 2 of 8)</td><td>T</td></tr>
+    <tr><td>0x75</td><td>117</td><td>&#x256D;</td><td>Rounded corner, upper left</td><td>U</td></tr>
+    <tr><td>0x76</td><td>118</td><td>&#x2573;</td><td>Diagonal cross</td><td>V</td></tr>
+    <tr><td>0x77</td><td>119</td><td>&#x25CB;</td><td>Circle (outline)</td><td>W</td></tr>
+    <tr><td>0x78</td><td>120</td><td>&#x2663;</td><td>Club</td><td>X</td></tr>
+    <tr><td>0x79</td><td>121</td><td>&#x1FB75;</td><td>Vertical line (column 7 of 8)</td><td>Y</td></tr>
+    <tr><td>0x7A</td><td>122</td><td>&#x2666;</td><td>Diamond</td><td>Z</td></tr>
+    <tr><td>0x7B</td><td>123</td><td>&#x253C;</td><td>Cross</td><td>Cross</td></tr>
+    <tr><td>0x7C</td><td>124</td><td>&#x1FB8C;</td><td>Left half checkerboard</td><td>Left half checkerboard</td></tr>
+    <tr><td>0x7D</td><td>125</td><td>&#x2502;</td><td>Vertical line</td><td>Vertical line</td></tr>
+    <tr><td>0x7E</td><td>126</td><td>&#x3C0;</td><td>Pi</td><td>Checkerboard</td></tr>
+    <tr><td>0x7F</td><td>127</td><td>&#x25E5;</td><td>Triangle, upper right</td><td>Diagonal stripes</td></tr>
 </table>
 </div>
 
@@ -1294,39 +1294,39 @@
 <h3>PETSCII Shifted Graphics (0xA0-0xBF)</h3>
 <div class="table-wrap">
 <table>
-    <tr><th>Hex</th><th>Dec</th><th>Description</th></tr>
-    <tr><td>0xA0</td><td>160</td><td>Shifted Space</td></tr>
-    <tr><td>0xA1</td><td>161</td><td>Vertical Bar Left</td></tr>
-    <tr><td>0xA2</td><td>162</td><td>Horizontal Bar Bottom</td></tr>
-    <tr><td>0xA3</td><td>163</td><td>Horizontal Bar Top</td></tr>
-    <tr><td>0xA4</td><td>164</td><td>Horizontal Bar</td></tr>
-    <tr><td>0xA5</td><td>165</td><td>Horizontal Bar Left</td></tr>
-    <tr><td>0xA6</td><td>166</td><td>Checkerboard</td></tr>
-    <tr><td>0xA7</td><td>167</td><td>Vertical Bar Right</td></tr>
-    <tr><td>0xA8</td><td>168</td><td>Vertical Bar Bottom</td></tr>
-    <tr><td>0xA9</td><td>169</td><td>Corner Lower Right</td></tr>
-    <tr><td>0xAA</td><td>170</td><td>Corner Upper Right</td></tr>
-    <tr><td>0xAB</td><td>171</td><td>Corner Upper Left</td></tr>
-    <tr><td>0xAC</td><td>172</td><td>Quarter Block Lower Right</td></tr>
-    <tr><td>0xAD</td><td>173</td><td>Corner Lower Left</td></tr>
-    <tr><td>0xAE</td><td>174</td><td>Quarter Block Upper Right</td></tr>
-    <tr><td>0xAF</td><td>175</td><td>Quarter Block Lower Left</td></tr>
-    <tr><td>0xB0</td><td>176</td><td>Quarter Block Lower Right</td></tr>
-    <tr><td>0xB1</td><td>177</td><td>Vertical Bar Left Bottom</td></tr>
-    <tr><td>0xB2</td><td>178</td><td>Quarter Block Upper Left</td></tr>
-    <tr><td>0xB3</td><td>179</td><td>Vertical Bar Top</td></tr>
-    <tr><td>0xB4</td><td>180</td><td>Vertical Bar Bottom</td></tr>
-    <tr><td>0xB5</td><td>181</td><td>T Junction Left</td></tr>
-    <tr><td>0xB6</td><td>182</td><td>Vertical Bar</td></tr>
-    <tr><td>0xB7</td><td>183</td><td>T Junction Top</td></tr>
-    <tr><td>0xB8</td><td>184</td><td>T Junction Bottom</td></tr>
-    <tr><td>0xB9</td><td>185</td><td>Half Block Right</td></tr>
-    <tr><td>0xBA</td><td>186</td><td>T Junction Right</td></tr>
-    <tr><td>0xBB</td><td>187</td><td>Cross Junction</td></tr>
-    <tr><td>0xBC</td><td>188</td><td>Upper Half Block</td></tr>
-    <tr><td>0xBD</td><td>189</td><td>Pi Symbol</td></tr>
-    <tr><td>0xBE</td><td>190</td><td>Lower Half Block</td></tr>
-    <tr><td>0xBF</td><td>191</td><td>Half Block Left</td></tr>
+    <tr><th>Hex</th><th>Dec</th><th>Glyph</th><th>Description (upper mode)</th></tr>
+    <tr><td>0xA0</td><td>160</td><td>&nbsp;</td><td>Shifted space (blank)</td></tr>
+    <tr><td>0xA1</td><td>161</td><td>&#x258C;</td><td>Left half block</td></tr>
+    <tr><td>0xA2</td><td>162</td><td>&#x2584;</td><td>Lower half block</td></tr>
+    <tr><td>0xA3</td><td>163</td><td>&#x2594;</td><td>Top line (upper one-eighth)</td></tr>
+    <tr><td>0xA4</td><td>164</td><td>&#x2581;</td><td>Bottom line (lower one-eighth)</td></tr>
+    <tr><td>0xA5</td><td>165</td><td>&#x258F;</td><td>Left line (left one-eighth)</td></tr>
+    <tr><td>0xA6</td><td>166</td><td>&#x2592;</td><td>Checkerboard</td></tr>
+    <tr><td>0xA7</td><td>167</td><td>&#x2595;</td><td>Right line (right one-eighth)</td></tr>
+    <tr><td>0xA8</td><td>168</td><td>&#x1FB8F;</td><td>Lower half checkerboard</td></tr>
+    <tr><td>0xA9</td><td>169</td><td>&#x25E4;</td><td>Triangle, upper left</td></tr>
+    <tr><td>0xAA</td><td>170</td><td>&#x1FB87;</td><td>Right quarter block</td></tr>
+    <tr><td>0xAB</td><td>171</td><td>&#x251C;</td><td>T-junction, opening right</td></tr>
+    <tr><td>0xAC</td><td>172</td><td>&#x2597;</td><td>Quadrant, lower right</td></tr>
+    <tr><td>0xAD</td><td>173</td><td>&#x2514;</td><td>Corner, lower left</td></tr>
+    <tr><td>0xAE</td><td>174</td><td>&#x2510;</td><td>Corner, upper right</td></tr>
+    <tr><td>0xAF</td><td>175</td><td>&#x2582;</td><td>Lower quarter block</td></tr>
+    <tr><td>0xB0</td><td>176</td><td>&#x250C;</td><td>Corner, upper left</td></tr>
+    <tr><td>0xB1</td><td>177</td><td>&#x2534;</td><td>T-junction, opening up</td></tr>
+    <tr><td>0xB2</td><td>178</td><td>&#x252C;</td><td>T-junction, opening down</td></tr>
+    <tr><td>0xB3</td><td>179</td><td>&#x2524;</td><td>T-junction, opening left</td></tr>
+    <tr><td>0xB4</td><td>180</td><td>&#x258E;</td><td>Left quarter block</td></tr>
+    <tr><td>0xB5</td><td>181</td><td>&#x258D;</td><td>Left three-eighths block</td></tr>
+    <tr><td>0xB6</td><td>182</td><td>&#x1FB88;</td><td>Right three-eighths block</td></tr>
+    <tr><td>0xB7</td><td>183</td><td>&#x1FB82;</td><td>Upper quarter block</td></tr>
+    <tr><td>0xB8</td><td>184</td><td>&#x1FB83;</td><td>Upper three-eighths block</td></tr>
+    <tr><td>0xB9</td><td>185</td><td>&#x2583;</td><td>Lower three-eighths block</td></tr>
+    <tr><td>0xBA</td><td>186</td><td>&#x1FB7F;</td><td>Corner bracket, lower right</td></tr>
+    <tr><td>0xBB</td><td>187</td><td>&#x2596;</td><td>Quadrant, lower left</td></tr>
+    <tr><td>0xBC</td><td>188</td><td>&#x259D;</td><td>Quadrant, upper right</td></tr>
+    <tr><td>0xBD</td><td>189</td><td>&#x2518;</td><td>Corner, lower right</td></tr>
+    <tr><td>0xBE</td><td>190</td><td>&#x2598;</td><td>Quadrant, upper left</td></tr>
+    <tr><td>0xBF</td><td>191</td><td>&#x259A;</td><td>Quadrants, upper left and lower right</td></tr>
 </table>
 </div>
 
@@ -1334,83 +1334,83 @@
 <p><em>Note: In uppercase mode, these match 0x60-0x7F graphics. In lowercase mode, 0xC1-0xDA are uppercase letters.</em></p>
 <div class="table-wrap">
 <table>
-    <tr><th>Hex</th><th>Dec</th><th>Upper Mode</th><th>Lower Mode</th></tr>
-    <tr><td>0xC0</td><td>192</td><td>Horizontal Line</td><td>Horizontal Line</td></tr>
-    <tr><td>0xC1</td><td>193</td><td>Spade</td><td>A</td></tr>
-    <tr><td>0xC2</td><td>194</td><td>Vertical Line Left</td><td>B</td></tr>
-    <tr><td>0xC3</td><td>195</td><td>Horizontal Line Bottom</td><td>C</td></tr>
-    <tr><td>0xC4</td><td>196</td><td>Line Horizontal</td><td>D</td></tr>
-    <tr><td>0xC5</td><td>197</td><td>Horizontal Line Top</td><td>E</td></tr>
-    <tr><td>0xC6</td><td>198</td><td>Vertical Line Right Top</td><td>F</td></tr>
-    <tr><td>0xC7</td><td>199</td><td>Vertical Line Right Bottom</td><td>G</td></tr>
-    <tr><td>0xC8</td><td>200</td><td>Vertical Line Left Bottom</td><td>H</td></tr>
-    <tr><td>0xC9</td><td>201</td><td>Corner Round Right Bottom</td><td>I</td></tr>
-    <tr><td>0xCA</td><td>202</td><td>Corner Round Right Top</td><td>J</td></tr>
-    <tr><td>0xCB</td><td>203</td><td>Corner Round Left Top</td><td>K</td></tr>
-    <tr><td>0xCC</td><td>204</td><td>Half Block Bottom Right</td><td>L</td></tr>
-    <tr><td>0xCD</td><td>205</td><td>Corner Round Left Bottom</td><td>M</td></tr>
-    <tr><td>0xCE</td><td>206</td><td>Half Block Upper Right</td><td>N</td></tr>
-    <tr><td>0xCF</td><td>207</td><td>Half Block Lower Left</td><td>O</td></tr>
-    <tr><td>0xD0</td><td>208</td><td>Half Block Lower Right</td><td>P</td></tr>
-    <tr><td>0xD1</td><td>209</td><td>Circle</td><td>Q</td></tr>
-    <tr><td>0xD2</td><td>210</td><td>Half Block Upper Left</td><td>R</td></tr>
-    <tr><td>0xD3</td><td>211</td><td>Heart</td><td>S</td></tr>
-    <tr><td>0xD4</td><td>212</td><td>Vertical Line Left Top</td><td>T</td></tr>
-    <tr><td>0xD5</td><td>213</td><td>Cross</td><td>U</td></tr>
-    <tr><td>0xD6</td><td>214</td><td>Diamond</td><td>V</td></tr>
-    <tr><td>0xD7</td><td>215</td><td>Cross</td><td>W</td></tr>
-    <tr><td>0xD8</td><td>216</td><td>Vertical Line</td><td>X</td></tr>
-    <tr><td>0xD9</td><td>217</td><td>Club</td><td>Y</td></tr>
-    <tr><td>0xDA</td><td>218</td><td>Vertical Line Right</td><td>Z</td></tr>
-    <tr><td>0xDB</td><td>219</td><td>Cross</td><td>Cross</td></tr>
-    <tr><td>0xDC</td><td>220</td><td>Half Block Upper</td><td>Half Block Upper</td></tr>
-    <tr><td>0xDD</td><td>221</td><td>Pi Symbol</td><td>Pi Symbol</td></tr>
-    <tr><td>0xDE</td><td>222</td><td>Half Block Lower</td><td>Half Block Lower</td></tr>
-    <tr><td>0xDF</td><td>223</td><td>Half Block Left</td><td>Half Block Left</td></tr>
+    <tr><th>Hex</th><th>Dec</th><th>Glyph</th><th>Upper Mode</th><th>Lower Mode</th></tr>
+    <tr><td>0xC0</td><td>192</td><td>&#x2500;</td><td>Horizontal line</td><td>Horizontal line</td></tr>
+    <tr><td>0xC1</td><td>193</td><td>&#x2660;</td><td>Spade</td><td>A</td></tr>
+    <tr><td>0xC2</td><td>194</td><td>&#x1FB72;</td><td>Vertical line (column 4 of 8)</td><td>B</td></tr>
+    <tr><td>0xC3</td><td>195</td><td>&#x1FB78;</td><td>Horizontal line (row 4 of 8)</td><td>C</td></tr>
+    <tr><td>0xC4</td><td>196</td><td>&#x1FB77;</td><td>Horizontal line (row 3 of 8)</td><td>D</td></tr>
+    <tr><td>0xC5</td><td>197</td><td>&#x1FB76;</td><td>Horizontal line (row 2 of 8)</td><td>E</td></tr>
+    <tr><td>0xC6</td><td>198</td><td>&#x1FB7A;</td><td>Horizontal line (row 6 of 8)</td><td>F</td></tr>
+    <tr><td>0xC7</td><td>199</td><td>&#x1FB71;</td><td>Vertical line (column 3 of 8)</td><td>G</td></tr>
+    <tr><td>0xC8</td><td>200</td><td>&#x1FB74;</td><td>Vertical line (column 6 of 8)</td><td>H</td></tr>
+    <tr><td>0xC9</td><td>201</td><td>&#x256E;</td><td>Rounded corner, upper right</td><td>I</td></tr>
+    <tr><td>0xCA</td><td>202</td><td>&#x2570;</td><td>Rounded corner, lower left</td><td>J</td></tr>
+    <tr><td>0xCB</td><td>203</td><td>&#x256F;</td><td>Rounded corner, lower right</td><td>K</td></tr>
+    <tr><td>0xCC</td><td>204</td><td>&#x1FB7C;</td><td>Corner bracket, lower left</td><td>L</td></tr>
+    <tr><td>0xCD</td><td>205</td><td>&#x2572;</td><td>Diagonal, upper left to lower right</td><td>M</td></tr>
+    <tr><td>0xCE</td><td>206</td><td>&#x2571;</td><td>Diagonal, upper right to lower left</td><td>N</td></tr>
+    <tr><td>0xCF</td><td>207</td><td>&#x1FB7D;</td><td>Corner bracket, upper left</td><td>O</td></tr>
+    <tr><td>0xD0</td><td>208</td><td>&#x1FB7E;</td><td>Corner bracket, upper right</td><td>P</td></tr>
+    <tr><td>0xD1</td><td>209</td><td>&#x2022;</td><td>Filled circle (ball)</td><td>Q</td></tr>
+    <tr><td>0xD2</td><td>210</td><td>&#x1FB7B;</td><td>Horizontal line (row 7 of 8)</td><td>R</td></tr>
+    <tr><td>0xD3</td><td>211</td><td>&#x2665;</td><td>Heart</td><td>S</td></tr>
+    <tr><td>0xD4</td><td>212</td><td>&#x1FB70;</td><td>Vertical line (column 2 of 8)</td><td>T</td></tr>
+    <tr><td>0xD5</td><td>213</td><td>&#x256D;</td><td>Rounded corner, upper left</td><td>U</td></tr>
+    <tr><td>0xD6</td><td>214</td><td>&#x2573;</td><td>Diagonal cross</td><td>V</td></tr>
+    <tr><td>0xD7</td><td>215</td><td>&#x25CB;</td><td>Circle (outline)</td><td>W</td></tr>
+    <tr><td>0xD8</td><td>216</td><td>&#x2663;</td><td>Club</td><td>X</td></tr>
+    <tr><td>0xD9</td><td>217</td><td>&#x1FB75;</td><td>Vertical line (column 7 of 8)</td><td>Y</td></tr>
+    <tr><td>0xDA</td><td>218</td><td>&#x2666;</td><td>Diamond</td><td>Z</td></tr>
+    <tr><td>0xDB</td><td>219</td><td>&#x253C;</td><td>Cross</td><td>Cross</td></tr>
+    <tr><td>0xDC</td><td>220</td><td>&#x1FB8C;</td><td>Left half checkerboard</td><td>Left half checkerboard</td></tr>
+    <tr><td>0xDD</td><td>221</td><td>&#x2502;</td><td>Vertical line</td><td>Vertical line</td></tr>
+    <tr><td>0xDE</td><td>222</td><td>&#x3C0;</td><td>Pi</td><td>Checkerboard</td></tr>
+    <tr><td>0xDF</td><td>223</td><td>&#x25E5;</td><td>Triangle, upper right</td><td>Diagonal stripes</td></tr>
 </table>
 </div>
 
 <h3>PETSCII High Graphics (0xE0-0xFF)</h3>
 <div class="table-wrap">
 <table>
-    <tr><th>Hex</th><th>Dec</th><th>Description</th></tr>
-    <tr><td>0xE0</td><td>224</td><td>Shifted Space</td></tr>
-    <tr><td>0xE1</td><td>225</td><td>Vertical Bar Left</td></tr>
-    <tr><td>0xE2</td><td>226</td><td>Horizontal Bar Bottom</td></tr>
-    <tr><td>0xE3</td><td>227</td><td>Horizontal Bar Top</td></tr>
-    <tr><td>0xE4</td><td>228</td><td>Horizontal Bar</td></tr>
-    <tr><td>0xE5</td><td>229</td><td>Horizontal Bar Left</td></tr>
-    <tr><td>0xE6</td><td>230</td><td>Checkerboard</td></tr>
-    <tr><td>0xE7</td><td>231</td><td>Vertical Bar Right</td></tr>
-    <tr><td>0xE8</td><td>232</td><td>Vertical Bar Bottom</td></tr>
-    <tr><td>0xE9</td><td>233</td><td>Corner Lower Right</td></tr>
-    <tr><td>0xEA</td><td>234</td><td>Corner Upper Right</td></tr>
-    <tr><td>0xEB</td><td>235</td><td>Corner Upper Left</td></tr>
-    <tr><td>0xEC</td><td>236</td><td>Quarter Block Lower Right</td></tr>
-    <tr><td>0xED</td><td>237</td><td>Corner Lower Left</td></tr>
-    <tr><td>0xEE</td><td>238</td><td>Quarter Block Upper Right</td></tr>
-    <tr><td>0xEF</td><td>239</td><td>Quarter Block Lower Left</td></tr>
-    <tr><td>0xF0</td><td>240</td><td>Quarter Block Lower Right</td></tr>
-    <tr><td>0xF1</td><td>241</td><td>Vertical Bar Left Bottom</td></tr>
-    <tr><td>0xF2</td><td>242</td><td>Quarter Block Upper Left</td></tr>
-    <tr><td>0xF3</td><td>243</td><td>Vertical Bar Top</td></tr>
-    <tr><td>0xF4</td><td>244</td><td>Vertical Bar Bottom</td></tr>
-    <tr><td>0xF5</td><td>245</td><td>T Junction Left</td></tr>
-    <tr><td>0xF6</td><td>246</td><td>Vertical Bar</td></tr>
-    <tr><td>0xF7</td><td>247</td><td>T Junction Top</td></tr>
-    <tr><td>0xF8</td><td>248</td><td>T Junction Bottom</td></tr>
-    <tr><td>0xF9</td><td>249</td><td>Half Block Right</td></tr>
-    <tr><td>0xFA</td><td>250</td><td>T Junction Right</td></tr>
-    <tr><td>0xFB</td><td>251</td><td>Cross Junction</td></tr>
-    <tr><td>0xFC</td><td>252</td><td>Upper Half Block</td></tr>
-    <tr><td>0xFD</td><td>253</td><td>Pi Symbol</td></tr>
-    <tr><td>0xFE</td><td>254</td><td>Lower Half Block</td></tr>
-    <tr><td>0xFF</td><td>255</td><td>Half Block Left</td></tr>
+    <tr><th>Hex</th><th>Dec</th><th>Glyph</th><th>Description (upper mode)</th></tr>
+    <tr><td>0xE0</td><td>224</td><td>&nbsp;</td><td>Shifted space (blank)</td></tr>
+    <tr><td>0xE1</td><td>225</td><td>&#x258C;</td><td>Left half block</td></tr>
+    <tr><td>0xE2</td><td>226</td><td>&#x2584;</td><td>Lower half block</td></tr>
+    <tr><td>0xE3</td><td>227</td><td>&#x2594;</td><td>Top line (upper one-eighth)</td></tr>
+    <tr><td>0xE4</td><td>228</td><td>&#x2581;</td><td>Bottom line (lower one-eighth)</td></tr>
+    <tr><td>0xE5</td><td>229</td><td>&#x258F;</td><td>Left line (left one-eighth)</td></tr>
+    <tr><td>0xE6</td><td>230</td><td>&#x2592;</td><td>Checkerboard</td></tr>
+    <tr><td>0xE7</td><td>231</td><td>&#x2595;</td><td>Right line (right one-eighth)</td></tr>
+    <tr><td>0xE8</td><td>232</td><td>&#x1FB8F;</td><td>Lower half checkerboard</td></tr>
+    <tr><td>0xE9</td><td>233</td><td>&#x25E4;</td><td>Triangle, upper left</td></tr>
+    <tr><td>0xEA</td><td>234</td><td>&#x1FB87;</td><td>Right quarter block</td></tr>
+    <tr><td>0xEB</td><td>235</td><td>&#x251C;</td><td>T-junction, opening right</td></tr>
+    <tr><td>0xEC</td><td>236</td><td>&#x2597;</td><td>Quadrant, lower right</td></tr>
+    <tr><td>0xED</td><td>237</td><td>&#x2514;</td><td>Corner, lower left</td></tr>
+    <tr><td>0xEE</td><td>238</td><td>&#x2510;</td><td>Corner, upper right</td></tr>
+    <tr><td>0xEF</td><td>239</td><td>&#x2582;</td><td>Lower quarter block</td></tr>
+    <tr><td>0xF0</td><td>240</td><td>&#x250C;</td><td>Corner, upper left</td></tr>
+    <tr><td>0xF1</td><td>241</td><td>&#x2534;</td><td>T-junction, opening up</td></tr>
+    <tr><td>0xF2</td><td>242</td><td>&#x252C;</td><td>T-junction, opening down</td></tr>
+    <tr><td>0xF3</td><td>243</td><td>&#x2524;</td><td>T-junction, opening left</td></tr>
+    <tr><td>0xF4</td><td>244</td><td>&#x258E;</td><td>Left quarter block</td></tr>
+    <tr><td>0xF5</td><td>245</td><td>&#x258D;</td><td>Left three-eighths block</td></tr>
+    <tr><td>0xF6</td><td>246</td><td>&#x1FB88;</td><td>Right three-eighths block</td></tr>
+    <tr><td>0xF7</td><td>247</td><td>&#x1FB82;</td><td>Upper quarter block</td></tr>
+    <tr><td>0xF8</td><td>248</td><td>&#x1FB83;</td><td>Upper three-eighths block</td></tr>
+    <tr><td>0xF9</td><td>249</td><td>&#x2583;</td><td>Lower three-eighths block</td></tr>
+    <tr><td>0xFA</td><td>250</td><td>&#x1FB7F;</td><td>Corner bracket, lower right</td></tr>
+    <tr><td>0xFB</td><td>251</td><td>&#x2596;</td><td>Quadrant, lower left</td></tr>
+    <tr><td>0xFC</td><td>252</td><td>&#x259D;</td><td>Quadrant, upper right</td></tr>
+    <tr><td>0xFD</td><td>253</td><td>&#x2518;</td><td>Corner, lower right</td></tr>
+    <tr><td>0xFE</td><td>254</td><td>&#x2598;</td><td>Quadrant, upper left</td></tr>
+    <tr><td>0xFF</td><td>255</td><td>&#x3C0;</td><td>Pi (as typed with SHIFT+&uarr;; the same glyph as 0xDE)</td></tr>
 </table>
 </div>
 
 <div class="note">
-    <strong>Note:</strong> PETSCII has two character modes controlled by codes 0x0E (lowercase mode) and 0x8E (uppercase mode). In uppercase mode, codes 0x41-0x5A display uppercase letters and codes 0x61-0x7A display graphics. In lowercase mode, 0x41-0x5A display lowercase letters and 0x61-0x7A display uppercase letters. Ethernet Gateway swaps case in software for PETSCII output (see <code>send()</code> / <code>send_line()</code>) so the same uppercase-by-default logic works on a C64 in either character mode.
+    <strong>Note:</strong> PETSCII has two character modes controlled by codes 0x0E (lowercase mode) and 0x8E (uppercase mode). In uppercase mode, codes 0x41-0x5A display uppercase letters and codes 0x61-0x7A display graphics. In lowercase mode, 0x41-0x5A display lowercase letters and 0x61-0x7A display uppercase letters. Ethernet Gateway swaps case in software for PETSCII output (see <code>send()</code> / <code>send_line()</code>) so its text reads correctly on a C64 in the lowercase/uppercase (text) mode. The gateway never sends 0x0E itself.
 </div>
 
 <details class="history">
@@ -1452,7 +1452,7 @@
             adjustments to the VIC-20 (1980), the Commodore 64 (1982,
             which sold ~17 million units &mdash; the best-selling single
             computer model in history), the C128 (1985), and the Plus/4
-            and C16 (1984). Color codes (0x05, 0x1C-0x1F, 0x81, 0x90-0x9F)
+            and C16 (1984). Color codes (0x05, 0x1C, 0x1E, 0x1F, 0x81, 0x90, 0x95-0x9C, 0x9E, 0x9F)
             were added on color-capable models; the PET itself was
             monochrome and ignored them.
         </p>
@@ -1497,7 +1497,7 @@
     <tr><td>0x04</td><td>4</td><td>-</td><td>(Ctrl+D graphics)</td></tr>
     <tr><td>0x05</td><td>5</td><td>-</td><td>(Ctrl+E graphics)</td></tr>
     <tr><td>0x06</td><td>6</td><td>-</td><td>(Ctrl+F graphics)</td></tr>
-    <tr><td>0x07</td><td>7</td><td>BELL</td><td>Bell (buzzer)</td></tr>
+    <tr><td>0x07</td><td>7</td><td>&mdash;</td><td>Graphics character (CTRL+G); 0xFD is the bell</td></tr>
     <tr><td>0x08</td><td>8</td><td>-</td><td>(Ctrl+H graphics)</td></tr>
     <tr><td>0x09</td><td>9</td><td>-</td><td>(Ctrl+I graphics)</td></tr>
     <tr><td>0x0A</td><td>10</td><td>-</td><td>(Ctrl+J graphics)</td></tr>
@@ -1738,7 +1738,7 @@
     <tr><td>Cursor Left</td><td>0x1E</td><td>30</td><td></td></tr>
     <tr><td>Cursor Right</td><td>0x1F</td><td>31</td><td></td></tr>
     <tr><td>Tab</td><td>0x7F</td><td>127</td><td>Move to next tab stop</td></tr>
-    <tr><td>Bell</td><td>0xFD</td><td>253</td><td>Also 0x07</td></tr>
+    <tr><td>Bell</td><td>0xFD</td><td>253</td><td>The only bell code</td></tr>
     <tr><td>Delete Line</td><td>0x9C</td><td>156</td><td></td></tr>
     <tr><td>Insert Line</td><td>0x9D</td><td>157</td><td></td></tr>
 </table>
@@ -1776,8 +1776,7 @@
             0x0D 0x0A on the way out and back on the way in. A
             generation of Atari users learned what "ATASCII translation"
             meant the hard way after losing line breaks on cross-platform
-            files. The Ethernet Gateway's terminal-detection logic
-            specifically watches for ATASCII-style line endings.
+            files.
         </p>
         <p>
             <strong>Inverse video as a parallel character set.</strong>
@@ -1787,7 +1786,7 @@
             (0x80-0xFF) are not new characters &mdash; they're the lower
             128 with inverse video applied. This means an Atari programmer
             could highlight a word in a status line by simply ORing 0x80
-            into each byte. Six positions (0x9B-0x9F, 0xFD-0xFF) were
+            into each byte. Eight positions (0x9B-0x9F, 0xFD-0xFF) were
             stolen back as control codes (EOL, delete-line, insert-line,
             tab-stop set/clear, bell, delete-char, insert-char), so those
             don't have inverse equivalents.
@@ -2040,7 +2039,7 @@
 
 <h2 id="zxspectrum-table">Appendix F: ZX Spectrum Character Set</h2>
 
-<p>The Sinclair ZX Spectrum (1982) used a custom character set based on ASCII but with unique additions. It shared standard ASCII printable characters (0x20-0x7F) with two notable exceptions, and added block graphics characters and BASIC keyword tokens in the upper range.</p>
+<p>The Sinclair ZX Spectrum (1982) used a custom character set based on ASCII but with unique additions. It shared standard ASCII printable characters (0x20-0x7F) with three notable exceptions, and added block graphics characters and BASIC keyword tokens in the upper range.</p>
 
 <h3>Control Characters (0x00-0x1F)</h3>
 <p>The ZX Spectrum uses several custom control codes. Most codes below 0x06 are not used.</p>
@@ -2066,10 +2065,11 @@
 </div>
 
 <h3>Character Set Differences from ASCII</h3>
-<p>The ZX Spectrum printable range (0x20-0x7F) matches standard ASCII except for two positions:</p>
+<p>The ZX Spectrum printable range (0x20-0x7F) matches standard ASCII except for three positions:</p>
 <div class="table-wrap">
 <table>
     <tr><th>Hex</th><th>Dec</th><th>ASCII</th><th>ZX Spectrum</th></tr>
+    <tr><td>0x5E</td><td>94</td><td>^ (caret)</td><td>&uarr; (up arrow, the power operator)</td></tr>
     <tr><td>0x60</td><td>96</td><td>` (backtick)</td><td>&pound; (pound sterling)</td></tr>
     <tr><td>0x7F</td><td>127</td><td>DEL</td><td>&copy; (copyright symbol)</td></tr>
 </table>
@@ -2097,20 +2097,20 @@
 <table>
     <tr><th>Hex</th><th>Dec</th><th>Pattern</th><th>Description</th></tr>
     <tr><td>0x80</td><td>128</td><td>&nbsp;</td><td>All empty (space)</td></tr>
-    <tr><td>0x81</td><td>129</td><td>&#x2597;</td><td>Bottom-right quadrant</td></tr>
-    <tr><td>0x82</td><td>130</td><td>&#x2596;</td><td>Bottom-left quadrant</td></tr>
-    <tr><td>0x83</td><td>131</td><td>&#x2584;</td><td>Bottom half</td></tr>
-    <tr><td>0x84</td><td>132</td><td>&#x259D;</td><td>Top-right quadrant</td></tr>
+    <tr><td>0x81</td><td>129</td><td>&#x259D;</td><td>Top-right quadrant</td></tr>
+    <tr><td>0x82</td><td>130</td><td>&#x2598;</td><td>Top-left quadrant</td></tr>
+    <tr><td>0x83</td><td>131</td><td>&#x2580;</td><td>Top half</td></tr>
+    <tr><td>0x84</td><td>132</td><td>&#x2597;</td><td>Bottom-right quadrant</td></tr>
     <tr><td>0x85</td><td>133</td><td>&#x2590;</td><td>Right half</td></tr>
-    <tr><td>0x86</td><td>134</td><td>&#x259E;</td><td>Top-right + bottom-left (diagonal)</td></tr>
-    <tr><td>0x87</td><td>135</td><td>&#x259F;</td><td>Top-right + bottom half</td></tr>
-    <tr><td>0x88</td><td>136</td><td>&#x2598;</td><td>Top-left quadrant</td></tr>
-    <tr><td>0x89</td><td>137</td><td>&#x259A;</td><td>Top-left + bottom-right (diagonal)</td></tr>
+    <tr><td>0x86</td><td>134</td><td>&#x259A;</td><td>Top-left + bottom-right (diagonal)</td></tr>
+    <tr><td>0x87</td><td>135</td><td>&#x259C;</td><td>Top half + bottom-right</td></tr>
+    <tr><td>0x88</td><td>136</td><td>&#x2596;</td><td>Bottom-left quadrant</td></tr>
+    <tr><td>0x89</td><td>137</td><td>&#x259E;</td><td>Top-right + bottom-left (diagonal)</td></tr>
     <tr><td>0x8A</td><td>138</td><td>&#x258C;</td><td>Left half</td></tr>
-    <tr><td>0x8B</td><td>139</td><td>&#x2599;</td><td>Top-left + bottom half</td></tr>
-    <tr><td>0x8C</td><td>140</td><td>&#x2580;</td><td>Top half</td></tr>
-    <tr><td>0x8D</td><td>141</td><td>&#x259C;</td><td>Top half + bottom-right</td></tr>
-    <tr><td>0x8E</td><td>142</td><td>&#x259B;</td><td>Top half + bottom-left</td></tr>
+    <tr><td>0x8B</td><td>139</td><td>&#x259B;</td><td>Top half + bottom-left</td></tr>
+    <tr><td>0x8C</td><td>140</td><td>&#x2584;</td><td>Bottom half</td></tr>
+    <tr><td>0x8D</td><td>141</td><td>&#x259F;</td><td>Bottom half + top-right</td></tr>
+    <tr><td>0x8E</td><td>142</td><td>&#x2599;</td><td>Bottom half + top-left</td></tr>
     <tr><td>0x8F</td><td>143</td><td>&#x2588;</td><td>Full block (all filled)</td></tr>
 </table>
 </div>
@@ -2177,9 +2177,9 @@
             &mdash; in which each key had up to <em>five</em> different
             functions printed on it: the letter, a BASIC keyword, an
             extended-mode command, and two symbols. Pressing K alone
-            entered the LIST keyword; SHIFT+K entered the symbol "+";
+            entered the LIST keyword; CAPS SHIFT+K entered a capital K;
             SYMBOL SHIFT+K entered "+"; EXTENDED MODE then K entered the
-            keyword TAN. This crowding was a memory-saving trick &mdash;
+            function LEN. This crowding was a memory-saving trick &mdash;
             the BASIC interpreter could store entire keywords as
             single-byte tokens (<code>0xFB</code> = CLS,
             <code>0xF5</code> = PRINT) without a parser, because the user
@@ -2203,7 +2203,7 @@
             <strong>The block graphics range.</strong>
             Codes <strong>0x80-0x8F</strong> are 16 block-graphics glyphs
             covering every combination of a 2x2 quadrant grid. They
-            doubled the effective screen resolution to 512x384 "pixels"
+            gave a 64x48 grid of block "pixels"
             for character-mode rendering &mdash; useful for charts, BASIC
             graphics, and simple games that didn't need pixel-exact
             sprites. The 21 User Defined Graphics slots (0x90-0xA4) let
@@ -2245,24 +2245,25 @@
 <p>The Tandy/Radio Shack TRS-80 (1977) used a custom character set. The lower range (0x00-0x7F) follows ASCII for standard characters. The upper range (0x80-0xFF) contains the TRS-80's distinctive semigraphics characters — block graphics formed by dividing each character cell into a 2&times;3 grid of six independently controllable pixels.</p>
 
 <h3>Control Characters (0x00-0x1F)</h3>
-<p>The TRS-80 uses standard ASCII control characters. Most are not printable. Key codes relevant to terminal operation:</p>
+<p>The TRS-80 gives most control codes its own screen meanings rather than the ASCII ones. The Model I video driver acts on these:</p>
 <div class="table-wrap">
 <table>
     <tr><th>Hex</th><th>Dec</th><th>Name</th><th>Description</th></tr>
-    <tr><td>0x08</td><td>8</td><td>BS</td><td>Backspace (cursor left)</td></tr>
-    <tr><td>0x09</td><td>9</td><td>HT</td><td>Horizontal Tab</td></tr>
-    <tr><td>0x0A</td><td>10</td><td>LF</td><td>Line Feed (cursor down)</td></tr>
-    <tr><td>0x0D</td><td>13</td><td>CR</td><td>Carriage Return (Enter)</td></tr>
-    <tr><td>0x0E</td><td>14</td><td>SO</td><td>Cursor On (Model III/4)</td></tr>
-    <tr><td>0x0F</td><td>15</td><td>SI</td><td>Cursor Off (Model III/4)</td></tr>
-    <tr><td>0x17</td><td>23</td><td>ETB</td><td>Cursor right (Model III/4)</td></tr>
-    <tr><td>0x18</td><td>24</td><td>CAN</td><td>Backspace and erase</td></tr>
-    <tr><td>0x1A</td><td>26</td><td>SUB</td><td>Cursor up (Model III/4)</td></tr>
-    <tr><td>0x1B</td><td>27</td><td>ESC</td><td>Escape (Model III/4 only)</td></tr>
-    <tr><td>0x1C</td><td>28</td><td>FS</td><td>Home cursor</td></tr>
-    <tr><td>0x1D</td><td>29</td><td>GS</td><td>Cursor right</td></tr>
-    <tr><td>0x1E</td><td>30</td><td>RS</td><td>Cursor down</td></tr>
-    <tr><td>0x1F</td><td>31</td><td>US</td><td>Clear screen and home (Model I: home only)</td></tr>
+    <tr><td>0x08</td><td>8</td><td>BS</td><td>Backspace and erase the character</td></tr>
+    <tr><td>0x0A</td><td>10</td><td>LF</td><td>New line</td></tr>
+    <tr><td>0x0D</td><td>13</td><td>CR</td><td>New line (Enter)</td></tr>
+    <tr><td>0x0E</td><td>14</td><td>SO</td><td>Cursor on</td></tr>
+    <tr><td>0x0F</td><td>15</td><td>SI</td><td>Cursor off</td></tr>
+    <tr><td>0x16</td><td>22</td><td>SYN</td><td>Toggle katakana characters (Model III)</td></tr>
+    <tr><td>0x17</td><td>23</td><td>ETB</td><td>Wide 32-column mode</td></tr>
+    <tr><td>0x18</td><td>24</td><td>CAN</td><td>Cursor left (no erase)</td></tr>
+    <tr><td>0x19</td><td>25</td><td>EM</td><td>Cursor right</td></tr>
+    <tr><td>0x1A</td><td>26</td><td>SUB</td><td>Cursor down</td></tr>
+    <tr><td>0x1B</td><td>27</td><td>ESC</td><td>Cursor up</td></tr>
+    <tr><td>0x1C</td><td>28</td><td>FS</td><td>Home cursor (also ends 32-column mode)</td></tr>
+    <tr><td>0x1D</td><td>29</td><td>GS</td><td>Move to the start of the line</td></tr>
+    <tr><td>0x1E</td><td>30</td><td>RS</td><td>Erase to end of line</td></tr>
+    <tr><td>0x1F</td><td>31</td><td>US</td><td>Erase to end of screen</td></tr>
 </table>
 </div>
 
@@ -2370,8 +2371,8 @@
     <tr><td>Full block</td><td>0xBF</td><td>63</td><td>Solid fill, walls</td></tr>
     <tr><td>Left half</td><td>0x95</td><td>1+4+16</td><td>Vertical dividers</td></tr>
     <tr><td>Right half</td><td>0xAA</td><td>2+8+32</td><td>Vertical dividers</td></tr>
-    <tr><td>Top half</td><td>0x8F</td><td>1+2+4+8</td><td>Horizontal dividers</td></tr>
-    <tr><td>Bottom half</td><td>0xB0</td><td>16+32</td><td>Horizontal dividers, underlines</td></tr>
+    <tr><td>Top two rows</td><td>0x8F</td><td>1+2+4+8</td><td>Horizontal dividers</td></tr>
+    <tr><td>Bottom two rows</td><td>0xBC</td><td>4+8+16+32</td><td>Horizontal dividers, underlines</td></tr>
     <tr><td>Checkerboard A</td><td>0x99</td><td>1+8+16</td><td>Shading, dithering</td></tr>
     <tr><td>Checkerboard B</td><td>0xA6</td><td>2+4+32</td><td>Shading, dithering</td></tr>
     <tr><td>Top row</td><td>0x83</td><td>1+2</td><td>Thin top border</td></tr>

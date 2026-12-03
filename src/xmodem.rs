@@ -1588,6 +1588,7 @@ pub(crate) async fn xmodem_send(
             reader,
             writer,
             hdr,
+            mode,
             is_tcp,
             block_timeout,
             max_retries,
@@ -1650,6 +1651,16 @@ pub(crate) async fn xmodem_send(
                     // late-started gateway-to-gateway YMODEM failed after
                     // ten minutes of block errors.
                     mode = TransferMode::Crc16;
+                    break;
+                }
+                Ok(Ok(NAK)) => {
+                    // A checksum receiver opens the data phase with NAK --
+                    // Forsberg 1988 §2: "a normal XMODEM file transfer
+                    // beginning with a "C" or NAK transmitted by the
+                    // receiver".  Block 0 is already ACKed, so this NAK
+                    // asks for block 1 with an 8-bit checksum.
+                    if verbose { glog!("XMODEM send: got data-phase NAK after block 0 (checksum)"); }
+                    mode = TransferMode::Checksum;
                     break;
                 }
                 Ok(Ok(b)) => {
@@ -1952,7 +1963,7 @@ pub(crate) async fn xmodem_send(
                         block_timeout,
                         verbose,
                         state,
-                        false,
+                        None,
                     )
                     .await?;
                 }
@@ -1974,7 +1985,9 @@ pub(crate) async fn xmodem_send(
                         block_timeout,
                         verbose,
                         state,
-                        b == CRC_REQUEST,
+                        // A NAK here took the arm above (resend EOT), so
+                        // only a 'C' can be this handshake's prompt.
+                        (b == CRC_REQUEST).then_some(TransferMode::Crc16),
                     )
                     .await;
                 }
@@ -1992,6 +2005,25 @@ pub(crate) async fn xmodem_send(
     // failed rather than silently claiming success.
     if verbose { glog!("XMODEM send: EOT not ACKed after {} attempts, returning error", eot_attempts); }
     Err(format!("EOT not ACKed after {} attempts", eot_attempts))
+}
+
+/// Append the block trailer the receiver asked for: CRC-16 after a 'C',
+/// the 8-bit checksum after a NAK.  YMODEM block 0 and the end-of-batch
+/// block follow the same rule as data blocks -- Forsberg 1988 §2: "The
+/// sending program shall use CRC-16 in response to a "C" pathname nak,
+/// otherwise use 8 bit checksum", and §4.3: "Under no circumstances may a
+/// sending program use CRC-16 unless the receiver commands CRC-16."
+fn push_block_trailer(packet: &mut Vec<u8>, payload: &[u8], mode: TransferMode) {
+    match mode {
+        TransferMode::Checksum => {
+            packet.push(payload.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)));
+        }
+        TransferMode::Crc16 => {
+            let crc = crc16_xmodem(payload);
+            packet.push((crc >> 8) as u8);
+            packet.push((crc & 0xFF) as u8);
+        }
+    }
 }
 
 /// Build and transmit YMODEM block 0 (filename + size header).
@@ -2012,6 +2044,7 @@ async fn send_ymodem_block_zero(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     hdr: &YmodemHeader,
+    mode: TransferMode,
     is_tcp: bool,
     block_timeout: u64,
     max_retries: usize,
@@ -2046,9 +2079,7 @@ async fn send_ymodem_block_zero(
     packet.push(0);       // block_num = 0
     packet.push(0xFF);    // !0
     packet.extend_from_slice(&payload);
-    let crc = crc16_xmodem(&payload);
-    packet.push((crc >> 8) as u8);
-    packet.push((crc & 0xFF) as u8);
+    push_block_trailer(&mut packet, &payload, mode);
 
     if verbose { glog!(
         "XMODEM send: YMODEM block 0 filename='{}' size={} modtime={:o} mode={:o}",
@@ -2135,13 +2166,16 @@ async fn send_ymodem_end_of_batch(
     block_timeout: u64,
     verbose: bool,
     state: &mut ReadState,
-    prompted: bool,
+    prompted: Option<TransferMode>,
 ) -> Result<(), String> {
-    // Wait for the receiver's final 'C' -- unless the caller already read
-    // it.  Some lax receivers skip this step; don't hard-fail if it never
+    // Wait for the receiver's final request -- 'C' for CRC-16, NAK for the
+    // checksum -- unless the caller already read it.  The null block's
+    // trailer follows that request like any other block's (Forsberg 1988
+    // §2).  Some lax receivers skip this step; don't hard-fail if it never
     // arrives.
-    if prompted {
-        if verbose { glog!("XMODEM send: end-of-batch 'C' already received"); }
+    let mode = if let Some(mode) = prompted {
+        if verbose { glog!("XMODEM send: end-of-batch request already received"); }
+        mode
     } else {
         match tokio::time::timeout(
             std::time::Duration::from_secs(block_timeout),
@@ -2151,13 +2185,18 @@ async fn send_ymodem_end_of_batch(
         {
             Ok(Ok(b)) if b == CRC_REQUEST => {
                 if verbose { glog!("XMODEM send: got end-of-batch 'C'"); }
+                TransferMode::Crc16
+            }
+            Ok(Ok(NAK)) => {
+                if verbose { glog!("XMODEM send: got end-of-batch NAK (checksum)"); }
+                TransferMode::Checksum
             }
             other => {
-                if verbose { glog!("XMODEM send: no end-of-batch 'C' ({:?}); skipping empty block 0", other); }
+                if verbose { glog!("XMODEM send: no end-of-batch request ({:?}); skipping empty block 0", other); }
                 return Ok(());
             }
         }
-    }
+    };
 
     let payload = [0u8; XMODEM_BLOCK_SIZE];
     let mut packet = Vec::with_capacity(3 + XMODEM_BLOCK_SIZE + 2);
@@ -2165,9 +2204,7 @@ async fn send_ymodem_end_of_batch(
     packet.push(0);
     packet.push(0xFF);
     packet.extend_from_slice(&payload);
-    let crc = crc16_xmodem(&payload);
-    packet.push((crc >> 8) as u8);
-    packet.push((crc & 0xFF) as u8);
+    push_block_trailer(&mut packet, &payload, mode);
 
     let mut retries = 0;
     while retries < EOB_MAX_RETRIES {
@@ -4696,8 +4733,9 @@ mod tests {
         let recv = async {
             // A receiver that had already fallen back to NAK.
             raw_write_byte(&mut recv_write, NAK, false).await.unwrap();
-            // Block 0 (always CRC from our sender), then ACK + the data-phase 'C'.
-            for _ in 0..(3 + XMODEM_BLOCK_SIZE + 2) {
+            // Block 0 answers that NAK with a checksum trailer (Forsberg §2),
+            // then ACK + the data-phase 'C'.
+            for _ in 0..(3 + XMODEM_BLOCK_SIZE + 1) {
                 raw_read_byte(&mut recv_read, false).await.unwrap();
             }
             raw_write_byte(&mut recv_write, ACK, false).await.unwrap();
@@ -4728,6 +4766,67 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(15), recv)
             .await
             .expect("the data block was not a CRC block (the sender waited for an answer)");
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(5), send_task)
+            .await
+            .expect("the sender did not finish")
+            .unwrap();
+        assert!(sent.is_ok(), "{sent:?}");
+    }
+
+    /// **A checksum receiver gets checksum blocks from start to end of a
+    /// YMODEM batch** -- block 0, the data, and the empty end-of-batch block.
+    /// Forsberg 1988 §2: "The sending program shall use CRC-16 in response to
+    /// a "C" pathname nak, otherwise use 8 bit checksum", and §4.3: "Under no
+    /// circumstances may a sending program use CRC-16 unless the receiver
+    /// commands CRC-16."  Block 0 and the null block used to carry CRC-16
+    /// whatever was asked, and a data-phase NAK was absorbed as noise.
+    #[tokio::test]
+    async fn test_ymodem_send_checksum_receiver_gets_checksum_blocks_throughout() {
+        let (sender_half, receiver_half) = tokio::io::duplex(16384);
+        let (mut send_read, mut send_write) = tokio::io::split(sender_half);
+        let (mut recv_read, mut recv_write) = tokio::io::split(receiver_half);
+        let original: Vec<u8> = (0..128u16).map(|i| (i as u8).wrapping_mul(13)).collect();
+        let orig_clone = original.clone();
+        let hdr = YmodemHeader { filename: "sum.bin".to_string(), size: 128, modtime: None, mode: None };
+        let send_task = tokio::spawn(async move {
+            xmodem_send(
+                &mut send_read, &mut send_write, &orig_clone,
+                false, false, false, false /* use_1k */, Some(hdr),
+            ).await
+        });
+        // Read one SOH block with an 8-bit checksum and check the trailer.
+        async fn read_checksum_block(r: &mut (impl AsyncRead + Unpin), what: &str) -> Vec<u8> {
+            assert_eq!(raw_read_byte(r, false).await.unwrap(), SOH, "{what}: header");
+            let mut block = Vec::new();
+            for _ in 0..(2 + XMODEM_BLOCK_SIZE + 1) {
+                block.push(raw_read_byte(r, false).await.unwrap());
+            }
+            let payload = block[2..2 + XMODEM_BLOCK_SIZE].to_vec();
+            let sum = payload.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+            assert_eq!(block[2 + XMODEM_BLOCK_SIZE], sum, "{what}: trailer is not the checksum");
+            payload
+        }
+        let recv = async {
+            raw_write_byte(&mut recv_write, NAK, false).await.unwrap();
+            let b0 = read_checksum_block(&mut recv_read, "block 0").await;
+            assert!(b0.starts_with(b"sum.bin\0"), "block 0 carries the name");
+            raw_write_byte(&mut recv_write, ACK, false).await.unwrap();
+            // The data phase opens on NAK too.
+            raw_write_byte(&mut recv_write, NAK, false).await.unwrap();
+            let data = read_checksum_block(&mut recv_read, "data block").await;
+            assert_eq!(data, original, "payload");
+            raw_write_byte(&mut recv_write, ACK, false).await.unwrap();
+            assert_eq!(raw_read_byte(&mut recv_read, false).await.unwrap(), EOT);
+            raw_write_byte(&mut recv_write, ACK, false).await.unwrap();
+            // End of batch, asked for with NAK: the null block is checksummed.
+            raw_write_byte(&mut recv_write, NAK, false).await.unwrap();
+            let null = read_checksum_block(&mut recv_read, "end-of-batch block").await;
+            assert!(null.iter().all(|&b| b == 0), "the end-of-batch block is empty");
+            raw_write_byte(&mut recv_write, ACK, false).await.unwrap();
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(15), recv)
+            .await
+            .expect("a block was not a checksum block (the reader waited for bytes never sent)");
         let sent = tokio::time::timeout(std::time::Duration::from_secs(5), send_task)
             .await
             .expect("the sender did not finish")
@@ -7099,7 +7198,7 @@ mod tests {
             let mut writer: Vec<u8> = Vec::new();
             let mut state = ReadState::default();
             let r = send_ymodem_block_zero(
-                &mut reader, &mut writer, &hdr, false, 1, max_retries, false, &mut state,
+                &mut reader, &mut writer, &hdr, TransferMode::Crc16, false, 1, max_retries, false, &mut state,
             )
             .await;
             assert!(r.is_err(), "a receiver that only NAKs is given up on");

@@ -185,10 +185,26 @@ Per-distro dependency one-liners (Debian/Fedora/Arch/macOS/Windows) are in
 
 Pre-built, signed binaries for Linux, macOS, and Windows are on the
 [Releases](https://github.com/rickybryce/ethernetgateway/releases) page. Each
-ships a SHA-256 checksum, an optional GPG signature, and a keyless
-[Sigstore](https://www.sigstore.dev/) bundle (`.sigstore.json`), so you can
-verify a download against its GitHub Actions build with `cosign verify-blob`
-(v2.5 or newer).
+ships a SHA-256 checksum and a keyless [Sigstore](https://www.sigstore.dev/)
+bundle (`.sigstore.json`), so you can verify a download against its GitHub
+Actions build.
+
+### Verifying Releases
+
+In the folder holding the download and its two companion files
+(`cosign` v2.5 or newer):
+
+```sh
+sha256sum -c FILE.sha256
+cosign verify-blob --bundle FILE.sigstore.json \
+  --certificate-identity https://github.com/rickybryce/ethernetgateway/.github/workflows/release.yml@refs/tags/vX.Y.Z \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  FILE
+```
+
+`sha256sum -c` prints `OK` and cosign prints `Verified OK`. The v1.1.2
+`.sha256` files name the file as `dist/FILE`, so for that release compare the
+hash `sha256sum FILE` prints with the one in the `.sha256` file instead.
 
 ## Starting It Automatically
 

@@ -940,8 +940,9 @@
                     <code>ZDLE</code> (ZMODEM Data Link Escape, <code>0x18</code> &mdash; the
                     same byte as <code>CAN</code>) is the escape marker. Any byte in the data
                     or CRC that could be intercepted by the transport &mdash; <code>ZDLE</code>
-                    itself, <code>DLE</code> (0x10), the XON/XOFF flow-control pair
-                    (0x11 / 0x13) and their high-bit twins (0x91 / 0x93), and
+                    itself and its high-bit twin (0x98), <code>DLE</code> (0x10, and 0x90),
+                    the XON/XOFF flow-control pair (0x11 / 0x13) and their high-bit twins
+                    (0x91 / 0x93), and
                     <code>CR</code> (0x0D, and its high-bit twin 0x8D) &mdash; is rewritten on the wire as
                     <code>ZDLE</code> followed by the byte with bit&nbsp;6 flipped
                     (<code>byte XOR 0x40</code>). The receiver reverses the transform.
@@ -1028,7 +1029,7 @@
                 <div class="instructions">
                     <h3>Step by step</h3>
                     <ol>
-                        <li>Start a receive one of two ways: press <strong>U</strong>, enter a name, and choose <strong>Z</strong> &mdash; or simply start a ZMODEM send in your terminal from any menu and let <strong>autostart</strong> catch it (see below).</li>
+                        <li>Start a receive one of two ways: press <strong>U</strong> and choose <strong>Z</strong> (no filename is asked: each file keeps its sender's name) &mdash; or simply start a ZMODEM send in your terminal from any menu and let <strong>autostart</strong> catch it (see below).</li>
                         <li>The gateway sends <code>ZRINIT</code> advertising <code>CANFDX | CANOVIO | CANFC32</code>.</li>
                         <li>The sender transmits a <code>ZFILE</code> header and a subpacket with the filename, size, and optional mtime / mode. The gateway parses it and validates the path (no traversal).</li>
                         <li>The gateway replies <code>ZRPOS(0)</code> to accept. In a batch, a colliding filename is declined with <code>ZSKIP</code> so the sender moves on.</li>

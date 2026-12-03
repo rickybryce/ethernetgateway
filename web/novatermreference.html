@@ -870,7 +870,7 @@
                     <li>Dial, and answer the gateway&rsquo;s terminal detection with <strong>INST/DEL</strong> so it detects PETSCII.</li>
                     <li>On the gateway: <code>F</code> File Transfer, then <code>D</code> Download or <code>U</code> Upload, pick the file, pick the protocol.</li>
                     <li>On the C64: <code>C= D</code> to receive or <code>C= U</code> to send, then give a filename.</li>
-                    <li>The gateway allows <strong>45 seconds</strong> to start.</li>
+                    <li>The gateway allows <strong>45 seconds</strong> by default to start (Kermit: 300 seconds).</li>
                 </ol>
                 <div class="callout">
                     <strong>Getting the file back off the disk.</strong> NovaTerm leaves a
@@ -953,8 +953,9 @@
                     padding to the next 128-byte boundary: neither protocol carries an
                     exact length from this sender &mdash; NovaTerm's YMODEM block 0 states
                     a <em>block-count estimate</em> (7 &times; 254 = 1778) rather than the
-                    true 1775 &mdash; so the padding is correct behaviour and is reported
-                    with its byte count rather than trimmed away.
+                    true 1775 &mdash; so the padding is correct behaviour and is not trimmed away. The upload
+                    rows below read &ldquo;identical&rdquo; for the file's own bytes, with that
+                    padding after them.
                 </p>
                 <table class="ref-table">
                     <thead><tr><th>Protocol</th><th>Link</th><th>Direction</th><th>Result</th></tr></thead>

@@ -437,7 +437,7 @@ Commodore, ANSI escape sequences on modern terminals, and plain text on ASCII.
     <li><strong>File transfer</strong> — XMODEM (128-byte), XMODEM-1K, YMODEM, ZMODEM (with autostart), Kermit (incl. standalone server mode), and Punter C1 (Commodore 64/128), with auto-detection on upload and a selection prompt on download.</li>
     <li><strong>FTP server</strong> — off by default; serves the transfer directory to any FTP client with the gateway&rsquo;s own login and lockout, and on a slave serves the master&rsquo;s (chapter 8.12).</li>
     <li><strong>Gateway Shell</strong> — a CP/M-inspired <code>A&gt;</code> file-manager prompt over telnet/SSH (DIR, TYPE, COPY, MOVE, ERA, REN, MKDIR, &hellip;), operating on the transfer directory as drive A: (no Z80 emulation; chapter 8.10).</li>
-    <li><strong>CP/M emulator</strong> — a <code>K</code> main-menu item (on by default) that runs a real CP/M&nbsp;2.2 environment on an emulated Z80 &mdash; or 8080, see <code>cpm_cpu</code> &mdash; (the <code>iz80</code> core), executing user-supplied <code>.COM</code> software (PIP, STAT, ASM, WordStar, &hellip;) sandboxed to <code>CPM/A</code>&ndash;<code>CPM/H</code> under the transfer directory (chapter 8.11).</li>
+    <li><strong>CP/M emulator</strong> — a <code>K</code> main-menu item (on by default) that runs a real CP/M&nbsp;2.2 environment on an emulated Z80 &mdash; or 8080, see <code>cpm_cpu</code> &mdash; (the <code>iz80</code> core), executing user-supplied <code>.COM</code> software (PIP, STAT, ASM, WordStar, &hellip;) sandboxed to <code>CPM/A</code>&ndash;<code>CPM/P</code> under the transfer directory (chapter 8.11).</li>
     <li><strong>Hayes AT modem emulator</strong> — two physically independent serial ports (Port A and Port B), each with its own enabled flag, mode, baud, AT/S-register state (S0–S26), and stored phone-number slots, plus the <code>+++</code> escape.</li>
     <li><strong>Telnet-serial console bridge</strong> — either port can be flipped to <em>console mode</em> per-port, so a telnet/SSH user can drive a microcontroller or RS-232 device directly through the <strong>G&nbsp;&nbsp;Serial Gateway</strong> menu (chapter 9.13).  Both ports can host bridges concurrently.</li>
     <li><strong>SSH server</strong> — optional encrypted access with its own credentials and a persistent Ed25519 host key.</li>
@@ -499,7 +499,11 @@ running copy is reading, that line is the answer.
 Each release publishes a SHA-256 checksum, an optional GPG signature, and a
 Sigstore keyless signature bound to the publisher's GitHub identity. Verify
 at least the SHA-256 before running any binary from the internet:
-<code>sha256sum -c ethernetgateway-v1.1.2-…tar.gz.sha256</code>.
+<code>sha256sum -c ethernetgateway-v1.1.2-…tar.gz.sha256</code>, in the folder
+holding both files. (The v1.1.2 <code>.sha256</code> files name the archive as
+<code>dist/…</code>, so for that release compare the hash
+<code>sha256sum ethernetgateway-v1.1.2-…tar.gz</code> prints with the one in
+the <code>.sha256</code> file by eye; later releases name the bare file.)
 </aside>
 
 <h2 id="ch2-source">2.2 Building from Source</h2>
@@ -516,7 +520,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"</code></pre>
 
 <h3>2.2.2 Fedora / RHEL / AlmaLinux</h3>
-<pre><code>sudo dnf install -y gcc gcc-c++ make cmake pkg-config curl
+<pre><code>sudo dnf install -y gcc gcc-c++ make cmake pkg-config curl systemd-devel
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"</code></pre>
 
@@ -598,8 +602,8 @@ The unit ships with defensive hardening: <code>NoNewPrivileges</code>,
 <code>ProtectHome</code>, namespace restrictions,
 <code>SystemCallFilter=@system-service</code>, an empty capability bounding
 set, a 512 MiB memory cap, and <code>TasksMax=256</code>. The service user
-has no shell, no home directory, and write access only to
-<code>/var/lib/ethernetgateway</code>.
+has no login shell; its home is <code>/var/lib/ethernetgateway</code>, the only
+place it can write.
 </p>
 
 <p>
@@ -607,7 +611,7 @@ has no shell, no home directory, and write access only to
 <strong>the second menu's restart and shutdown cannot work under this
 unit</strong>, because <code>sudo</code> is setuid and the flag forbids
 elevation. The gateway detects it at startup and hides those items rather than
-offering something it cannot do &mdash; see &sect;5.5.
+offering something it cannot do &mdash; see &sect;5.5.1.
 </p>
 
 <p>
@@ -618,7 +622,8 @@ the <code>CapabilityBoundingSet=CAP_NET_BIND_SERVICE</code> and matching
 
 <p>
 <code>systemctl reload ethernetgateway</code> sends SIGHUP, which the binary
-handles as a graceful stop. Restart the service to pick up config changes.
+handles as a reload: it re-reads <code>egateway.conf</code> and restarts its
+listeners, ending the sessions that were open. The service stays up.
 </p>
 
 <!-- ═══════════════════ 3. First Run & Config File ═══════════════════ -->
@@ -663,8 +668,8 @@ read even the configuration. The gateway refuses to start rather than replace a
 config it cannot read, and says which file and which account; the fix it names
 is the non-destructive one:
 <code>sudo chown -R <em>you</em> ethernetgateway-data</code>. A root session is
-warned about this on the way in, before it writes anything, so it can be
-avoided. If root was only ever needed for a serial port, add your account to the
+warned about this at startup, in the log and the desktop window, so it can be
+put right before it goes further. If root was only ever needed for a serial port, add your account to the
 serial group instead and log out and back in &mdash; group membership only
 applies to a new login.
 </aside>
@@ -736,8 +741,8 @@ The screens, in order:
     <li><strong>CP/M emulator</strong> — whether to enable it, and whether to
     give it the virtual modem it can dial out with
     (<code>cpm_emu_uart</code>). Notes that EGT8080.COM is placed on drive A: for
-    you, with EGT80.COM &mdash; the Z80 build, for Z180 ASCI consoles &mdash;
-    beside it. It also offers, ticked to begin with, to <strong>download the
+    you. (EGT80.COM &mdash; the Z80 build, for Z180 ASCI consoles &mdash; is
+    placed beside it too, though the screen does not mention it.) It also offers, ticked to begin with, to <strong>download the
     sample CP/M disks</strong> — the same set the <em>Download sample disks</em> button on
     every disk screen fetches (§6.4.3), and the same one implementation,
     so the two offers cannot disagree about what they fetch. The screen says how
@@ -803,6 +808,8 @@ choices worth a second look: Telnet, SSH and Web all off (the warning from the
 Servers screen), both telnet and SSH left off, IP safety off with no login
 required, or a port below 1024 that will need root. The summary includes any
 serial port you enabled, the weather location and whether an AI key is set.
+Below it, a <strong>Download the Ethernet Gateway add-ons</strong> box, ticked
+by default, fetches the add-ons once the answers are saved (&sect;5.7).
 </p>
 
 <p>
@@ -839,8 +846,9 @@ keeps the one stored.
 <p>
 The file is a simple <code>key&nbsp;=&nbsp;value</code> text file. Blank lines
 and lines starting with <code>#</code> are comments and ignored. Values are
-trimmed of surrounding whitespace. Unknown keys are silently ignored, so you
-can annotate your own notes as needed. Boolean values accept
+trimmed of surrounding whitespace. Unknown keys are ignored, and your own
+comments are not kept: the gateway rewrites the file from its settings every
+time it starts. Boolean values accept
 <code>true</code> / <code>false</code> in any case.
 </p>
 
@@ -889,7 +897,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>username</code>, <code>password</code></td><td>string</td><td><code>admin</code>, <code>changeme</code></td><td>Unified login credentials — shared by telnet, SSH, and the configuration web UI.  (The legacy per-protocol <code>ssh_username</code> / <code>ssh_password</code> keys were removed in v0.6.0; configs that still have them auto-migrate into this pair on first load when the unified pair is still at the factory defaults.)</td></tr>
         <tr><td><code>ssh_enabled</code></td><td>bool</td><td><code>false</code></td><td>Run the SSH server on <code>ssh_port</code>.</td></tr>
         <tr><td><code>ssh_port</code></td><td>u16</td><td><code>2222</code></td><td>SSH listen port.</td></tr>
-        <tr><td><code>web_enabled</code></td><td>bool</td><td><code>false</code></td><td>Run the configuration web server on <code>web_port</code>.  Off by default; mirrors the GUI settings page in a browser.  See §5.6.</td></tr>
+        <tr><td><code>web_enabled</code></td><td>bool</td><td><code>false</code></td><td>Run the configuration web server on <code>web_port</code>.  Off by default; mirrors the GUI settings page in a browser.  See §6.4.</td></tr>
         <tr><td><code>web_port</code></td><td>u16</td><td><code>8080</code></td><td>Web-server listen port.</td></tr>
         <tr><td><code>ssh_gateway_auth</code></td><td>string</td><td><code>password</code></td><td>Outbound SSH-gateway auth mode: <code>password</code> prompts for the remote password each connect; <code>key</code> uses the gateway's auto-generated Ed25519 client key (which must be installed in the remote's <code>authorized_keys</code> first).</td></tr>
         <tr><td><code>gateway_role</code></td><td>string</td><td><code>standalone</code></td><td>Master/Slave role: <code>standalone</code> | <code>master</code> | <code>slave</code>. See §9.14.</td></tr>
@@ -912,7 +920,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>browser_homepage</code></td><td>string</td><td><code>http://telnetbible.com</code></td><td>Page offered when the browser opens; Enter loads it.</td></tr>
         <tr><td><code>weather_location</code></td><td>string</td><td>empty</td><td>Last-used city or postal code, worldwide (migrates legacy <code>weather_zip</code>). Updated automatically.</td></tr>
         <tr><td><code>weather_units</code></td><td>string</td><td><code>auto</code></td><td>Weather units: <code>auto</code>, <code>us</code>, or <code>metric</code>.</td></tr>
-        <tr><td><code>cpm_emu_enabled</code></td><td>bool</td><td><code>true</code></td><td>The CP/M emulator <code>K</code> main-menu item, which runs arbitrary Z80 <code>.COM</code> software. On by default (jailed, bounded, and shipping its own terminal); set <code>false</code> to hide the item and reject the key. configured in the &ldquo;AI, Browser &amp; Weather &mdash; More&rdquo; panel (telnet: Configuration &rarr; <code>C</code>). See §8.11.</td></tr>
+        <tr><td><code>cpm_emu_enabled</code></td><td>bool</td><td><code>true</code></td><td>The CP/M emulator <code>K</code> main-menu item, which runs arbitrary Z80 <code>.COM</code> software. On by default (jailed, bounded, and shipping its own terminal); set <code>false</code> to hide the item and reject the key. Configured in the &ldquo;AI Chat, Browser, Weather &amp; CP/M &mdash; More&rdquo; panel (telnet: Configuration &rarr; <code>C</code>). See §8.11.</td></tr>
         <tr><td><code>cpm_screen_input</code></td><td>bool</td><td><code>true</code></td><td>May the web UI's <em>VDM / Dazzler</em> page send keystrokes to a booted disk?  The screen is readable whenever the web server is on; this decides whether it is also a keyboard.  Both keyboards share one queue, so the terminal and the browser can type at the same guest.  <code>ESC ESC</code> is never honoured from the browser.  See &sect;6.4.3.</td></tr>
         <tr><td><code>cpm_joystick</code></td><td>bool</td><td><code>false</code></td><td>Give a booted machine the Cromemco D+7A joystick board, played from the keyboard of the browser watching its screen.  Player 1 is <kbd>W</kbd>/<kbd>A</kbd>/<kbd>S</kbd>/<kbd>Z</kbd> with <kbd>X</kbd> to fire, player 2 <kbd>I</kbd>/<kbd>J</kbd>/<kbd>K</kbd>/<kbd>M</kbd> with <kbd>N</kbd>; the page says so.  A held key <em>swings</em> &mdash; centred when pressed, full deflection half a second later.  The screen page's <em>Joystick</em> switch starts on when this is on.  Off by default, so a booted machine is unchanged unless you ask; turn it on for the Cromemco games, because without it ports <code>18h</code>&ndash;<code>1Ch</code> read <code>FFh</code>, and on an analog axis that is a stick pushed hard over.  Never fitted to a z80pack machine, whose clock and timers live on those ports.  Needs the web server on.</td></tr>
         <tr><td><code>cpm_boot_speed</code></td><td>string</td><td><code>auto</code></td><td>How fast may a booted guest run?  <code>auto</code> = the speed the processor you chose actually ran at (2&nbsp;MHz for 8080, 4&nbsp;MHz for Z80); <code>unlimited</code> = as fast as this host can, which is what every version before 0.9.5 did; or a number of megahertz.  Measured, unlimited reached 16.65&nbsp;MHz while playing SPACEWAR over telnet &mdash; about eight times an Altair 8800 &mdash; so the Dazzler games were unplayable, delay loops vanished and music routines were noise.  Read when a boot starts.</td></tr>
@@ -926,6 +934,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>cpm_cpu</code></td><td>string</td><td><code>z80</code></td><td>Which processor <strong>both</strong> CP/M machines run &mdash; the emulator&rsquo;s transient programs and a <em>booted</em> disk&rsquo;s whole operating system. The Z80 is a strict superset of the 8080, so it runs every disk here, and Altairs were very commonly fitted with a Z80 upgrade board; <code>8080</code> is the processor the Altair actually shipped with. <strong>The terminals:</strong> <code>EGT8080.COM</code> is built to the 8080's instruction set, so it runs on <em>either</em> setting &mdash; reach for that one. <code>EGT80.COM</code>, the Z80 build, is placed beside it because it carries the <strong>Z180 ASCI</strong> ports (an SC126's console), whose instructions cannot appear in an 8080 binary at all; under <code>8080</code> it says so and returns to CP/M, naming <code>EGT8080</code> as the one to run. Choose the 8080 when you are running period 8080 software, notably diagnostics that identify the CPU from <code>DCR A</code> setting parity rather than overflow and are therefore <em>right</em> to fail on a Z80. See &sect;8.11.</td></tr>
         <tr><td><code>cpm_printer</code></td><td>string</td><td><code>text</code></td><td>Where CP/M printer output goes. Reaches <strong>both</strong> CP/M machines, like <code>cpm_cpu</code>, but by two entirely different routes: in the emulator the printer is an operating-system <em>service</em> (BDOS function 5 and the BIOS <code>LIST</code> vector), so WordStar, MBASIC&rsquo;s <code>LPRINT</code> and <code>PIP LST:=FILE.TXT</code> all arrive there; a <em>booted</em> disk drives a printer <em>board</em> instead, chosen with <code>cpm_printer_port</code>. Either way one document is written into a <code>printer</code> folder inside the transfer directory &mdash; its own folder so a printer left on does not scatter files through yours, and not onto a CP/M drive, because it is for you rather than for the guest. <code>odt</code> = OpenDocument text, monospaced, one page per form feed; <code>text</code> = plain text with the form feeds kept; <code>off</code> = printer output appears on your terminal, which is where it has always gone. <strong>Text is the default since 0.9.2</strong> &mdash; nothing is written until a guest actually prints, so an operator who never uses <code>LST:</code> never sees a file, whereas <code>off</code> meant the first printout anyone made was scattered across their terminal with no way to get it back. Named <code>PRINT-YYYYMMDD-HHMMSS</code> from this machine&rsquo;s clock. A job is finished 5&nbsp;seconds after the last character printed &mdash; CP/M has no end-of-print signal, so silence is the only one there is &mdash; and in the emulator also the moment the program returns to <code>A&gt;</code>, which is exact. Each document is written as soon as its job is finished and named in the log at once; the line naming it on your screen waits until the guest is no longer drawing there &mdash; the end of the program in the emulator, leaving the disk when booted &mdash; so it cannot land in the middle of a menu. Bold and underline survive into an <code>.odt</code>. Period software does not ask for them, it <strong>overstrikes</strong> &mdash; WordStar prints the line, sends a bare CR and reprints just the emphasised run at the same columns &mdash; and that is turned into real styling. Measured against WordStar&nbsp;3.0, which is also why <code>cpm_printer_autolf</code> matters: with that switch on, an overstrike pass lands on a line of its own instead of on top of the text. See §8.11.</td></tr>
         <tr><td><code>cpm_printer_port</code></td><td>string</td><td><code>altair_c</code></td><td>Which printer board a <em>booted</em> disk finds. Ignored by the emulator, whose printer is a BDOS service with no port at all, and ignored entirely when <code>cpm_printer</code> is <code>off</code>. <code>altair_c</code> = the Altair line printer, data register <code>03h</code> &mdash; measured, not reasoned: Altair Hard Disk BASIC answering <code>LINEPRINTER? C</code> initialises with <code>OUT 03h&larr;11h</code> / <code>OUT 02h&larr;00h</code> and then sends one 7-bit ASCII character per byte to <code>03h</code>. <code>off</code> = a booted disk has no printer. The status register is deliberately not emulated: an unclaimed port reads <code>0xFF</code> here and every period convention reads a high bit as ready. The board also carries an <strong>auto-line-feed</strong> setting, the DIP switch real Centronics interfaces had, and for the same reason: a bare CR that does not advance the paper is how <em>overstrike</em> makes bold and underline, while a bare CR that does advance is how much other software ends a line, and only the hardware can settle which. Measured for <code>altair_c</code>: two <code>LPRINT</code>s send <code>ALPHA&lt;CR&gt;BETA&lt;CR&gt;</code> and no line feed at all, so the switch is on &mdash; otherwise a whole report prints on one line. A CR LF pair sent to it has the line feed absorbed rather than double-spacing. See §8.11.</td></tr>
+        <tr><td><code>cpm_printer_autolf</code></td><td>string</td><td><code>auto</code></td><td>Whether a bare CR from the printer ends the line (<code>on</code>) or returns the carriage so the next pass overprints (<code>off</code>); <code>auto</code> leaves it to the printer board, which for <code>altair_c</code> is on. With it on, a WordStar overstrike pass lands on a line of its own. See <code>cpm_printer</code>.</td></tr>
         <tr><td><code>cpm_mounts</code></td><td>string</td><td><em>(empty)</em></td><td>Disk images mounted on CP/M drives, as <code>A=name.dsk,C=other.dsk</code>. Values are bare filenames inside <code>CPM/images</code>, never paths. A mounted drive uses the CP/M filesystem inside the image instead of its folder; the folder&rsquo;s files are untouched and return on unmount. An image whose name carries no format prefix is identified by inspection and mounts <strong>read-only</strong>. See §8.11.</td></tr>
         <tr><td><code>verbose</code></td><td>bool</td><td><code>false</code></td><td>Detailed per-block / per-subpacket protocol diagnostics (XMODEM, YMODEM, ZMODEM, Kermit, Punter).</td></tr>
         <tr><td><code>log_to_file</code></td><td>bool</td><td><code>true</code></td><td>Mirror the log to <code>log_file</code> as well as stderr and the console buffer. On by default. Configured in the General &ldquo;More&hellip;&rdquo; panel of the GUI and web UI (telnet: Other Settings &rarr; <code>L</code>). Takes effect on the next restart.</td></tr>
@@ -967,7 +976,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>allow_atdt_kermit</code></td><td>bool</td><td><code>false</code></td><td>Allow the serial-modem dial target <code>ATDT KERMIT</code> (or <code>kermit-server</code>) to drop into the Kermit server. Off by default — bypasses the telnet auth gate.</td></tr>
         <tr><td><code>allow_peer_dial</code></td><td>bool</td><td><code>false</code></td><td>Let a modem port dial another serial port directly (<code>ATD&nbsp;&lt;Port&gt;@&lt;IP&gt;</code>, or pick a modem port in the Serial Gateway) instead of always landing on the gateway menu. Off by default — it lets any modem caller ring any addressable port. Gates <em>dialing</em> only: a slave still announces its ports and CP/M endpoint to its own master without it (§9.14.3). See §9.2.3.</td></tr>
         <tr><td><code>allow_relay_kermit</code></td><td>bool</td><td><code>false</code></td><td><strong>Master only.</strong> Serve this master's Kermit server to a slave port that is in Kermit-server mode, so the device on the slave's wire lists, uploads to and downloads from <em>this</em> machine's transfer directory (§9.14.3). Off by default: Kermit's server mode has no authentication of its own, so this hands a remote wire unauthenticated read/write access to the transfer directory.</td></tr>
-        <tr><td><code>kermit_wait_for_receiver</code></td><td>bool</td><td><code>true</code></td><td>On an interactive Kermit <em>download</em>, wait for the receiver's first NAK before sending our Send-Init, so the packet doesn't land on the terminal as on-screen garbage before the client is ready. Falls through and sends anyway after the negotiation timeout. Server and test paths never wait.</td></tr>
+        <tr><td><code>kermit_wait_for_receiver</code></td><td>bool</td><td><code>true</code></td><td>On an interactive Kermit <em>download</em>, wait for the receiver's first NAK before sending our Send-Init, so the packet doesn't land on the terminal as on-screen garbage before the client is ready. Falls through and sends anyway after the negotiation timeout. A server-mode <code>GET</code> waits too, but only about 1.5&nbsp;s.</td></tr>
         <tr><td><code>punter_block_size</code></td><td>u16</td><td><code>255</code></td><td>Punter C1 block size in bytes (8–255). 248-byte payload + 7-byte header at the default; lower toward ~40 on noisy lines.</td></tr>
         <tr><td><code>punter_negotiation_timeout</code></td><td>u64</td><td><code>45</code></td><td>Seconds to wait for the file-type handshake to complete.</td></tr>
         <tr><td><code>punter_block_timeout</code></td><td>u64</td><td><code>20</code></td><td>Per-block read timeout once a transfer is live.</td></tr>
@@ -1047,8 +1056,9 @@ that streams the server log in real time.
 <aside class="note">
 <span class="label">Headless mode</span>
 Systemd deployments, Docker images, or any other headless setup should run
-with <code>enable_console&nbsp;=&nbsp;false</code>. Otherwise the daemon will
-block waiting for a display server that does not exist.
+with <code>enable_console&nbsp;=&nbsp;false</code>. Otherwise every start
+tries to open a window first; the server carries on headless when it cannot,
+but the attempt is wasted and fills the log.
 </aside>
 
 <p>
@@ -1085,18 +1095,19 @@ and a console panel at the bottom:
 
 <ul>
     <li><strong>Server</strong> — toggle telnet/SSH/Web/Kermit listeners and set their ports. A <em>More&#8230;</em> button opens a popup with the session cap, idle timeout, the FTP server, the Telnet/SSH gateway options, and the <strong>Master/Slave</strong> relay settings.</li>
-    <li><strong>Security</strong> — Require Login toggle, plus separate username and password fields for telnet and SSH.</li>
-    <li><strong>File Transfer (XMODEM)</strong> — transfer directory, XMODEM-family timeouts (negotiation, per-block, retries). The card's subtitle reads <em>(More for YMODEM / ZMODEM / Punter)</em>: a <em>More&#8230;</em> button opens a popup with the full per-protocol breakdown covering the XMODEM/XMODEM-1K/YMODEM shared keys, the independent ZMODEM tunables (handshake timeout, frame timeout, retry cap, and retry interval), and the Punter C1 tunables (block size, negotiation timeout, retry interval, block timeout, max retries).</li>
+    <li><strong>Security</strong> — Require Login and Disable IP Safety toggles, the router block, and the one unified username and password used by telnet, SSH, FTP and the web interface.</li>
+    <li><strong>File Transfer (XMODEM)</strong> — transfer directory, XMODEM-family timeouts (negotiation, per-block, retries). The card's subtitle reads <em>(More for others)</em>: a <em>More&#8230;</em> button opens a popup with the full per-protocol breakdown covering the XMODEM/XMODEM-1K/YMODEM shared keys, the independent ZMODEM tunables (handshake timeout, frame timeout, retry cap, and retry interval), and the Punter C1 tunables (block size, negotiation timeout, retry interval, block timeout, max retries).</li>
     <li><strong>AI Chat, Browser, Weather &amp; CP/M</strong> — weather location and browser homepage URL. A <em>More&#8230;</em> button opens a popup with the Groq API key (rendered as a password field), the weather units and the CP/M settings.  The key is in the popup rather than on the frame on purpose: it is optional — AI Chat is the only thing that wants one — and a key field in the first row reads as something you must supply before the gateway will work.</li>
     <li><strong>Serial Port</strong> — three-row layout for the dual-port subsystem.  The header row carries an <em>Enabled</em> checkbox each for <em>Serial Port A</em> and <em>Serial Port B</em>, plus a single <em>Save</em> button on the right that persists both ports atomically and signals each manager to reconfigure.  The two rows below show one port apiece: a device-path dropdown (with a refresh &#8634; button on Port A's row that re-scans and refreshes both dropdowns), a baud field, and a per-port <em>More&#8230;</em> button that opens that port's advanced popup (mode, framing, flow, full Hayes AT state).  The two popups are independent so you can compare settings side-by-side.</li>
     <li><strong>General</strong> — Verbose Transfer Logging, Gateway Debug Trace, Show GUI on Startup. Its <em>More&#8230;</em> popup adds the desktop window&rsquo;s <strong>Display scale</strong> (Auto, or a fixed 75&ndash;200%) and the log-file settings.</li>
 </ul>
 
 <p>
-At the top of the window the title shows the gateway version and the local IP
-address that telnet clients will use to reach it. The IP is re-detected on
-every paint cycle, so if your DHCP lease changes the value updates
-automatically.
+The window title shows the gateway version and, on a master or a slave, its
+relay status (how many slaves are connected, or which master). A header line
+gives the command telnet clients use to reach it &mdash;
+<code>telnet&nbsp;&lt;ip&gt;&nbsp;&lt;port&gt;</code>. The address is detected
+once, when the window opens.
 </p>
 
 <h2 id="ch4-popups">4.2 "More..." Popups</h2>
@@ -1127,9 +1138,10 @@ used to be asked interactively at dial time:
 Both decisions take effect on the next gateway connection — no server
 restart is needed. The session-side Gateway Configuration menu
 (<em>Configuration &rarr; G</em> from the main telnet menu) edits the same
-three settings from the telnet client: <span class="kbd">T</span> toggles
+four settings from the telnet client: <span class="kbd">T</span> toggles
 the telnet mode (Telnet / Raw TCP), <span class="kbd">C</span> toggles
 cooperative TTYPE / NAWS negotiation (<code>telnet_gateway_negotiate</code>),
+<span class="kbd">N</span> toggles CR NUL (<code>telnet_gateway_cr_nul</code>),
 and <span class="kbd">S</span> toggles the SSH auth mode (Key / Password).
 </p>
 
@@ -1162,7 +1174,7 @@ contains:
 </p>
 
 <ul>
-    <li><strong>Mode</strong> — dropdown with <em>Modem (AT Command) Mode</em>, <em>Telnet-Serial Mode</em>, or <em>Kermit Server Mode</em> (an always-on Kermit server on the wire — see §8.8).  Saving from this popup reconfigures only the changed port; the other port keeps running.</li>
+    <li><strong>Mode</strong> — dropdown with <em>Modem (AT Command) Mode</em>, <em>Telnet-Serial Mode</em>, or <em>Kermit Server Mode</em> (an always-on Kermit server on the wire — see §9.13a).  Saving from this popup reconfigures only the changed port; the other port keeps running.</li>
     <li><strong>Bits / Par / Stop / Flow</strong> — data bits (5–8), parity (none/odd/even), stop bits (1/2), and flow control (none/hardware/software) for this port.</li>
     <li><strong>Echo (E1) / Verbose (V1) / Quiet (Q1)</strong> — saved <code>ATE</code>, <code>ATV</code>, <code>ATQ</code> toggles for this port.</li>
     <li><strong>Result level (X)</strong> — 0 to 4. See ch.&nbsp;9 for what each level emits.</li>
@@ -1176,14 +1188,16 @@ contains:
 <h3>4.2.3 File Transfer — More</h3>
 
 <p>
-Mirrors the transfer directory row from the main card and then splits
-the protocol settings into two clearly-labelled sections so operators
+Mirrors the transfer directory row from the main card, then the
+<strong>Bundled CP/M Terminals</strong> switch (<code>place_bundled_terminals</code>),
+and then splits the protocol settings into clearly-labelled sections so operators
 aren't surprised when editing one page changes another:
 </p>
 
 <ul>
     <li><strong>XMODEM / XMODEM-1K / YMODEM</strong> — a banner explains these three protocols share the same code path, and therefore the same keys. Shown: <em>Negotiate&nbsp;(s)</em>, <em>Block&nbsp;(s)</em>, <em>Retries</em>, and <em>Retry&nbsp;interval&nbsp;(s)</em> (the last is the C/NAK poke cadence, with an inline hint noting the spec suggests ~10 s).</li>
     <li><strong>ZMODEM</strong> — independent tunables. Shown: <em>Negotiate&nbsp;(s)</em>, <em>Frame&nbsp;(s)</em>, <em>Retries</em>, and <em>Retry&nbsp;interval&nbsp;(s)</em> (ZRINIT/ZRQINIT re-send gap, default 5).</li>
+    <li><strong>Kermit</strong> — the Kermit transfer tunables. Shown: <em>Negotiate&nbsp;(s)</em>, <em>Packet&nbsp;(s)</em>, <em>Retries</em>, <em>Idle timeout</em>, <em>Max packet</em>, <em>Window</em>, <em>Check (1/2/3)</em> and <em>Resume max age (h)</em>, with the <em>Locking shifts</em> and <em>Resume partial uploads</em> switches. The full <code>kermit_*</code> family is in Appendix A.</li>
     <li><strong>Punter (C1)</strong> — independent tunables for the Commodore single-file protocol. Shown: <em>Block&nbsp;size</em> (8&ndash;255, default 255), <em>Negotiate&nbsp;(s)</em>, <em>Retry&nbsp;interval&nbsp;(s)</em>, <em>Block&nbsp;(s)</em>, and <em>Retries</em>.</li>
 </ul>
 
@@ -1267,7 +1281,7 @@ Every telnet client is asked, including one that announced its terminal with an
 claim made by whatever speaks telnet, which for a Commodore on a WiFi modem is the
 <em>modem</em> and not the machine behind it &mdash; tcpser announces <code>VT100</code> for a
 C64, which would then be sent 80-column ANSI menus it cannot render. The announcement is
-used as the <strong>fallback</strong> instead: if no key is pressed within ten seconds the
+used as the <strong>fallback</strong> instead: if no key is pressed within thirty seconds the
 announced terminal is taken and the session continues, so a client that is not a person is
 not dropped at a prompt it will never answer. Over SSH there is no prompt at all &mdash; the
 client&rsquo;s <code>TERM</code> arrives in its own pty request, with no modem in a position
@@ -1291,7 +1305,7 @@ text.
 
 <ul>
     <li><strong>Concurrent sessions</strong> — capped by <code>max_sessions</code> (default 50).</li>
-    <li><strong>Idle timeout</strong> — <code>idle_timeout_secs</code> seconds (default 900 = 15 minutes). Set to <code>0</code> to disable. Idle timeouts apply to every prompt the server offers, including login, so users on slow modems should raise this.</li>
+    <li><strong>Idle timeout</strong> — <code>idle_timeout_secs</code> seconds (default 900 = 15 minutes). Set to <code>0</code> to disable. Idle timeouts apply to every prompt the server offers, including login, so users on slow modems should raise this. Separately, a network connection must get through terminal detection and login within two minutes, whatever this is set to; a serial caller is not held to that.</li>
     <li><strong>Screen layout</strong> — 40 columns on PETSCII, 80 on ANSI/ASCII, 22 rows of content (the remaining 2 rows are the header and prompt). Enforced by unit tests to avoid layout regressions.</li>
 </ul>
 
@@ -1303,9 +1317,10 @@ telnet server refuses connections from public IP addresses. Only the RFC 1918
 private ranges — <code>10.0.0.0/8</code>, <code>172.16.0.0/12</code>,
 <code>192.168.0.0/16</code>, plus loopback, link-local, IPv6 loopback
 (<code>::1</code>), IPv6 link-local (<code>fe80::/10</code>), and IPv6 unique
-local (<code>fd00::/8</code>) — may connect without authentication. Gateway
-addresses ending in <code>.1</code> are also rejected so a misconfigured NAT
-cannot accidentally bridge a telnet session through your router.
+local (<code>fd00::/8</code>) — may connect without authentication. With
+<code>disable_gateway_connections</code> on (off by default), this network's
+router is refused too, so a misconfigured NAT cannot bridge an outside
+connection through it (&sect;7.6).
 </p>
 
 <p>
@@ -1385,7 +1400,7 @@ rather than a setting, so no configuration screen shows it.
 menu, carrying the entries that do not fit on the first.  It is a digit, and
 it sits below the lettered entries rather than among them, because it is
 navigation rather than one more thing the gateway does.  It carries
-<span class="kbd">A</span>&nbsp;Add-Ons whenever any are installed (see
+<span class="kbd">A</span>&nbsp;Add-Ons whenever <em>Offer add-ons</em> (<code>addons_enabled</code>, on by default) is on, installed or not (see
 <a href="#ch5-addons">&sect;5.7</a>; every platform), and, on Linux, macOS and
 the BSDs,
 <span class="kbd">R</span>&nbsp;Restart&nbsp;the&nbsp;computer and
@@ -1406,8 +1421,8 @@ second page carries Add-Ons alone.
 <p>
 <strong>Under the shipped <code>systemd</code> unit these two items do not
 appear at all</strong> &mdash; exactly as on Windows &mdash; and the
-<code>2</code> entry that reaches them appears only if there are add-ons to
-show.  That unit sets
+<code>2</code> entry that reaches them appears only while add-ons are
+offered.  That unit sets
 <code>NoNewPrivileges=yes</code>, a kernel flag that stops any child process
 gaining privilege, and <code>sudo</code> is a setuid binary, so it cannot
 elevate however correct the password is.  The gateway reads the flag from
@@ -1509,7 +1524,7 @@ machine you reach remotely should log in to its desktop automatically; and
 because everything the gateway creates lives in
 <code>ethernetgateway-data</code> one level below its working directory and the
 desktop-entry spec leaves that undefined when <code>Path=</code> is absent
-(&sect;3.1) &mdash; without it you can end up with a second, empty data directory
+(chapter 3) &mdash; without it you can end up with a second, empty data directory
 and default settings while your real configuration sits next door.  (An AppImage
 pins <code>$HOME</code> for you when no terminal is attached; a plain binary
 started from a <code>.desktop</code> file has nothing to pin it.)</p>
@@ -1537,7 +1552,7 @@ session exists.
 was launched from before.</strong> Everything it creates &mdash;
 <code>egateway.conf</code>, the SSH host key, the transfer tree &mdash; lives
 in <code>ethernetgateway-data</code> one level below where it starts
-(&sect;3.1), so a unit that starts somewhere else builds a second, empty data
+(chapter 3), so a unit that starts somewhere else builds a second, empty data
 directory and comes up on default settings with your configuration still sitting
 untouched in the old one. If the old copy is still running it will also hold
 the ports, and the new one will bind nothing.
@@ -1553,7 +1568,7 @@ only passwordless route is a <code>NOPASSWD</code> rule you write in
 reachable without a login when <code>security_enabled</code> is off
 (&sect;5.4), and the <code>sudo</code> password is what stands between a
 visitor and the power button. Wrong answers are capped &mdash; per IP where
-there is one, and per session for a caller who has none, such as someone
+there is one, and per port for a caller who has none, such as someone
 dialled in on a serial port (&sect;7.3).
 </p>
 
@@ -1569,7 +1584,7 @@ refuses one that has not. If you run the gateway either of those ways, turn
 <code>security_enabled</code> on (&sect;5.4) or the restart and shutdown items
 will refuse every session <em>that arrives over the network</em> &mdash; a
 caller on a physically attached serial port is credentialed by the port
-itself (&sect;6), as it is everywhere else in the gateway, and is not refused.
+itself (chapter 9), as it is everywhere else in the gateway, and is not refused.
 A relayed caller <em>is</em>: the slave authenticated to this master, the
 person at the far end did not. Up to and including version 1.0.0 none of
 them were asked, so on such a machine with security off any visitor who
@@ -1612,13 +1627,13 @@ an underscore.
 </aside>
 
 <p>
-<strong>G&nbsp;&nbsp;Serial Gateway</strong> appears whenever at least one
-of the two ports (Port&nbsp;A or Port&nbsp;B) is configured in
-<em>console</em> mode (see chapter 9.13).  It opens an A/B picker
-showing both ports' status, then bridges the telnet/SSH session
+<strong>G&nbsp;&nbsp;Serial Gateway</strong> is always shown.  It opens an
+A/B picker showing both ports' status, then bridges the telnet/SSH session
 straight to the chosen port's wire so you can drive a microcontroller,
-RS-232 device, or other serial console remotely.  From a session that
-came in over a serial port itself the option is hidden.  Press
+RS-232 device, or other serial console remotely.  A port that cannot be
+used &mdash; not in <em>console</em> mode (see chapter 9.13), or the port the
+caller came in on &mdash; is shown with the reason rather than hidden; a
+caller on one serial port can still bridge to the other.  Press
 <span class="kbd">ESC</span> twice to leave the bridge.  Both ports
 can host their own concurrent bridge — they're fully independent.
 </p>
@@ -1643,6 +1658,7 @@ immediately to running services where possible.
   S  Server Configuration
   F  File Transfer
   C  CP/M Settings
+  A  Add-Ons
   O  Other Settings
   R  Reset Defaults
 
@@ -1650,19 +1666,21 @@ immediately to running services where possible.
 
 <dl>
     <dt><span class="kbd">E</span> Security</dt>
-    <dd>Toggle <code>security_enabled</code> and edit the unified <code>username</code> / <code>password</code> pair shared by telnet, SSH, and the configuration web UI.</dd>
+    <dd>Toggle <code>security_enabled</code> and edit the unified <code>username</code> / <code>password</code> pair shared by telnet, SSH, FTP and the configuration web UI.</dd>
     <dt><span class="kbd">G</span> Gateway Configuration</dt>
-    <dd>Outbound gateway settings — telnet negotiation flags, SSH-gateway auth mode, browser homepage, weather location, AI key.</dd>
+    <dd>Outbound gateway settings — <span class="kbd">T</span> telnet mode (Telnet / Raw TCP), <span class="kbd">C</span> cooperative TTYPE / NAWS, <span class="kbd">N</span> CR NUL, <span class="kbd">S</span> SSH-gateway auth mode, <span class="kbd">P</span> PETSCII translation, and <span class="kbd">W</span> / <span class="kbd">R</span> the terminal width and rows (0 = auto).</dd>
     <dt><span class="kbd">M</span> Serial Configuration</dt>
     <dd>Opens an A/B picker submenu listing both ports with their current status.  Pick a port to enter that port's settings menu, where you can cycle its mode (per-port <span class="kbd">T</span>: <em>Mode: Modem/Console/Kermit</em>), set its device, baud, framing, flow control, saved AT profile (<span class="kbd">A</span>, modem mode: the <code>AT&amp;W</code> state &mdash; E/V/Q, X, &amp;D, &amp;K, &amp;C, S-registers and the four stored numbers, used at the next <code>ATZ</code> or port start), dialup mapping, and ring emulator.  Each port's settings are fully independent and persist under separate <code>serial_a_*</code> / <code>serial_b_*</code> keys (<code>serial_a_mode</code> / <code>serial_b_mode</code> = <code>modem</code>, <code>console</code>, or <code>kermit</code>).  The per-port <span class="kbd">T</span> item is hidden only on the port the caller arrived on (flipping that port would tear down the caller's own connection before it could confirm); the other port's <span class="kbd">T</span> stays available.</dd>
     <dt><span class="kbd">S</span> Server Configuration</dt>
-    <dd>Listen ports and enable flags for telnet, SSH, the standalone Kermit server, and the configuration web UI; max sessions, idle timeout, the network-safety opt-out (<code>disable_ip_safety</code>), and <span class="kbd">F</span> <em>Test ports</em> (&sect;5.6.1).</dd>
+    <dd>Listen ports and enable flags for telnet, SSH, the standalone Kermit server, the configuration web UI and the FTP server; max sessions, idle timeout, the connection-rate limit, the network-safety opt-out (<code>disable_ip_safety</code>), <span class="kbd">M</span> <em>Master/Slave</em>, Restart server, and <span class="kbd">F</span> <em>Test ports</em> (&sect;5.6.1).</dd>
     <dt><span class="kbd">F</span> File Transfer</dt>
-    <dd>Per-protocol timeouts and retries for XMODEM, ZMODEM, Kermit, and Punter, plus the Kermit server toggle / port and <code>allow_atdt_kermit</code>.</dd>
+    <dd>The transfer directory; per-protocol settings screens for XMODEM, YMODEM, ZMODEM, Kermit (including <code>allow_atdt_kermit</code>) and Punter; the <em>Bundled CP/M terminals</em> switch (<code>place_bundled_terminals</code>); and Restart server.</dd>
     <dt><span class="kbd">C</span> CP/M Settings</dt>
     <dd>The CP/M emulator and everything under it: enable/disable, the runaway instruction ceiling, the virtual-modem port (<code>cpm_emu_uart</code>), mounting and unmounting disk images, booting a disk image so it runs its own operating system, the boot machine and CPU, and the <code>LST:</code> printer. <span class="kbd">W</span> runs the <a href="#cpm-wizard">CP/M setup wizard</a>, which asks those questions one at a time. Reached from <em>Other Settings</em> in releases before 0.9.2.</dd>
+    <dt><span class="kbd">A</span> Add-Ons</dt>
+    <dd><em>Offer add-ons</em>, the <em>GUI display</em>, an On switch for each installed add-on, and <span class="kbd">C</span> to check for new ones (&sect;5.7).</dd>
     <dt><span class="kbd">O</span> Other Settings</dt>
-    <dd>The Groq API key, browser homepage, weather location and units, verbose transfer logging, the Show-GUI-on-Startup flag, the gateway debug trace, log-file settings and Restart Server.</dd>
+    <dd>The Groq API key, the AI model, browser homepage, weather location and units, verbose transfer logging, the Show-GUI-on-Startup flag, the gateway debug trace, log-file settings and Restart Server.</dd>
     <dt><span class="kbd">R</span> Reset Defaults</dt>
     <dd>Restore every recognised key to its built-in default. Confirms with <em>Y/N</em> first; credentials are reset to <code>admin</code> / <code>changeme</code>, so you'll want to set new ones immediately afterward if security is enabled.</dd>
 </dl>
@@ -1929,8 +1947,8 @@ password    = <em>pick-something-strong</em></code></pre>
 
 <p>
 The same <code>username</code> / <code>password</code> pair is used by
-telnet, SSH, and the web configuration UI — changing them here changes
-authentication for all three. Versions prior to v0.6.0 had separate
+telnet, SSH, FTP and the web configuration UI — changing them here changes
+authentication for all four. Versions prior to v0.6.0 had separate
 <code>ssh_username</code> / <code>ssh_password</code> keys; those keys are
 no longer recognized, but an upgrading config gets a one-time migration:
 non-default legacy SSH credentials are adopted into the unified pair on the
@@ -1967,15 +1985,17 @@ available.
 <h2>6.3 Public-Key Authentication</h2>
 
 <p>
-The built-in SSH server supports password authentication only. However, the
-<em>outbound</em> SSH gateway (chapter 10) offers Ed25519 public-key auth to
+The built-in SSH server takes password logins only; the one exception is an
+enrolled slave, which logs in with its key for the relay alone, never a shell
+(&sect;9.14). The <em>outbound</em> SSH gateway (chapter 10) offers Ed25519 public-key auth to
 remote hosts — a separate concept.
 </p>
 
 <aside class="note">
 <span class="label">How the credential is stored</span>
+<p>
 The unified <code>username</code> / <code>password</code> pair in
-<code>egateway.conf</code> (used by telnet, SSH, and the web UI) keeps the
+<code>egateway.conf</code> (used by telnet, SSH, FTP and the web UI) keeps the
 password as a <strong>PBKDF2 hash</strong>, so reading the file does not yield a
 usable password. The username and the Groq API key are still plain text.
 <code>slave_master_password</code> is not written by the gateway at all (see
@@ -1989,6 +2009,7 @@ itself to its master with the Ed25519 key it already generates for outbound SSH,
 which never leaves the machine (&sect;9.14). That is better than encrypting the
 password in this file, because the key that decrypted it would have to live on
 the same disk.
+</p>
 </aside>
 
 <h2>6.4 Web Configuration Interface</h2>
@@ -2063,9 +2084,9 @@ difference: login does <em>not</em> lift the address allowlist here.
     <li>When <code>security_enabled</code> is <strong>on</strong>, the
         web server also prompts via HTTP Basic Auth against the unified
         <code>username</code> / <code>password</code> pair (the same
-        one telnet and SSH use).</li>
+        one telnet, SSH and FTP use).</li>
     <li>Three failed Basic-Auth attempts from the same source IP trip
-        the shared 5-minute lockout used by telnet and SSH.  Subsequent
+        the shared 5-minute lockout used by telnet, SSH and FTP.  Subsequent
         requests get <code>HTTP 429 Too Many Requests</code> with a
         <code>Retry-After: 300</code> header until the window expires.
         The lock fires <em>before</em> request parsing, so a flood of
@@ -2415,18 +2436,22 @@ username = admin
 password = <em>your-password</em></code></pre>
 
 <p>
-A single <code>username</code> / <code>password</code> pair gates all three
-authenticated interfaces — telnet, SSH, and the configuration web UI. Three
-failed logins from the same source IP — across any of the three — trip a
+A single <code>username</code> / <code>password</code> pair gates all four
+authenticated interfaces — telnet, SSH, FTP and the configuration web UI. Three
+failed logins from the same source IP — across any of the four — trip a
 5-minute lockout that blocks every protocol on that IP.
 </p>
 
 <h2>7.2 Credential Comparison</h2>
 
 <p>
-Passwords are compared byte-for-byte using a constant-time equality check
-(<code>constant_time_eq</code>) so an attacker cannot measure tiny timing
-differences to recover the password one character at a time. This matters
+The stored password is a PBKDF2 hash, and a login is checked by hashing what
+was typed and comparing the result, off the network threads so a slow check
+cannot stall other sessions. A password still stored as plain text from an
+older version is compared with a constant-time equality check
+(<code>constant_time_eq</code>), and is rewritten as a hash at the next start,
+so an attacker cannot measure tiny timing differences to recover it one
+character at a time. This matters
 less over telnet (because the password is transmitted in cleartext anyway)
 but it is a genuine defence for SSH logins.
 </p>
@@ -2692,18 +2717,19 @@ exact variant. The logic is:
 </p>
 
 <ol>
-    <li>The receiver first sends <code>'C'</code> (0x43) for CRC-16 mode. It retries every three seconds for two thirds of the negotiation timeout. Most modern clients respond to this.</li>
+    <li>The receiver first sends <code>'C'</code> (0x43) for CRC-16 mode. It retries every <code>xmodem_negotiation_retry_interval</code> (default 7&nbsp;s) for two thirds of the negotiation timeout. Most modern clients respond to this.</li>
     <li>If no response comes, the receiver falls back to sending <code>NAK</code> (0x15) to request checksum mode. This rescues very old clients that never implemented CRC.</li>
     <li>The first header byte from the sender determines the block size: <code>SOH</code> (0x01) means a 128-byte block, <code>STX</code> (0x02) means a 1024-byte XMODEM-1K block.</li>
     <li>If the first header is <code>SOH</code> with block number <code>0</code> and complement <code>0xFF</code>, it is a <strong>YMODEM block 0</strong>. The gateway reads the filename header, parses the file size, validates the CRC, <code>ACK</code>s, and sends a second <code>'C'</code> to start the data phase.</li>
     <li>Within a single transfer the sender may mix 128-byte and 1024-byte blocks freely. Each block's header byte selects the payload length.</li>
-    <li>Transfer ends on <code>EOT</code> (0x04), which the server <code>ACK</code>s. For YMODEM, the server then sends <code>'C'</code> and consumes the end-of-batch "null block 0" the sender emits to signal "no more files" (Forsberg §7.4).</li>
+    <li>Transfer ends on <code>EOT</code> (0x04). On plain XMODEM the server <code>NAK</code>s the first <code>EOT</code> to confirm it is not line noise and <code>ACK</code>s the repeat; otherwise it <code>ACK</code>s at once. For YMODEM, the server then sends <code>'C'</code> and consumes the end-of-batch "null block 0" the sender emits to signal "no more files" (Forsberg §7.4).</li>
     <li>Once the transfer is complete, the file is truncated: YMODEM uses the exact size field from block 0 so files that legitimately end in <code>0x1A</code> bytes (EXEs, some archives) aren't corrupted; plain XMODEM and XMODEM-1K strip trailing <code>SUB</code> (0x1A) padding since there's no length metadata.</li>
 </ol>
 
 <p>
 Cancellations are handled both ways: sending <code>ESC</code> from your side
-aborts the transfer, and three <code>CAN</code> bytes from either side abort
+aborts the transfer. The gateway cancels by sending three <code>CAN</code>
+bytes, and two consecutive <code>CAN</code> bytes from the other side abort
 with "Transfer cancelled".
 </p>
 
@@ -2864,7 +2890,7 @@ in-band command byte, and serial streams aren't subject to NVT rules.
 <p>
 If the auto default is wrong for your client — the most visible symptom is
 consistent block-CRC failures in one direction — press <span class="kbd">I</span>
-on the File Transfer menu to flip both transforms and retry. The choice is
+on the File Transfer menu to flip IAC escaping and retry. The choice is
 session-local; it isn't persisted to <code>egateway.conf</code>, so the next
 connection from the same client gets the same auto default again (the client
 negotiates — or stays silent — the same way each time).
@@ -2873,8 +2899,8 @@ negotiates — or stays silent — the same way each time).
 <aside class="note">
 <span class="label">What you'll see if NVT is wrong</span>
 An upload that runs fine for one or two dozen blocks and then CRC-fails
-repeatedly is usually the first block containing a raw <code>0xFF</code> or
-<code>0x0D</code> byte that isn't being escaped by one side. A download that
+repeatedly is usually the first block containing a raw <code>0xFF</code> byte that
+isn't being escaped (or un-escaped) by one side. A download that
 stalls after 3–4 blocks with the client repeatedly sending <code>'C'</code>
 instead of <code>ACK</code> is the same thing on the send side. Toggle
 <span class="kbd">I</span> and retry.
@@ -2888,7 +2914,9 @@ Transfer timings are grouped by protocol family. The
 YMODEM (which share a single send/receive code path in
 <code>xmodem.rs</code>). ZMODEM, Kermit, and Punter each have their own
 independent sets because their frame- or block-based protocols have
-different cadence requirements.
+different cadence requirements. The tables below cover XMODEM, ZMODEM and
+Punter; Kermit's timeouts are in the <code>kermit_*</code> rows of
+Appendix&nbsp;A and on <code>kermit.html</code>.
 </p>
 
 <p>
@@ -3000,13 +3028,11 @@ trusted serial lines.
 </p>
 
 <p>
-However the session enters server mode, the terminal displays a banner listing
-the supported peer commands (<code>send</code>, <code>get</code>,
-<code>remote dir</code>, <code>remote cwd</code>, <code>remote type</code>,
-<code>remote delete</code>, <code>remote rename</code>,
-<code>remote mkdir</code>, <code>remote rmdir</code>,
-<code>remote kermit</code>, <code>remote help</code>, <code>finish</code>,
-<code>bye</code>). The gateway then idles waiting for protocol packets;
+However the session enters server mode, the terminal displays a banner naming
+the clients that work and the commands to start with (<code>send</code>,
+<code>get</code>, <code>remote dir</code> / <code>cwd</code> / <code>help</code>,
+<code>finish</code> or <code>bye</code>); the full set the server answers is in
+the table below. The gateway then idles waiting for protocol packets;
 when the peer sends <code>finish</code>, <code>bye</code>, or
 disconnects, control returns to whatever surface launched the session:
 the File Transfer menu (telnet/SSH path), a closed TCP socket
@@ -3093,7 +3119,7 @@ numbers until it finds a free name.  The one exception is a
 that intentionally replaces its own partial file in place by exact name
 &mdash; unless that file is a disk image the CP/M emulator is using, which is
 never replaced.
-This behavior is identical across all three Kermit-server entry paths
+This behavior is identical across all five Kermit-server entry paths
 &mdash; the telnet/SSH File Transfer menu, the standalone TCP listener,
 and serial Kermit Server Mode / <code>ATDT KERMIT</code> (&sect;9).
 </p>
@@ -3221,7 +3247,7 @@ client&rsquo;s own initiating <code>NAK</code>.
 <aside class="tip">
 <span class="label">Full Kermit reference</span>
 A standalone reference page <code>kermit.html</code> documents every
-G subcommand, the full capability table, all 18 <code>kermit_*</code>
+G subcommand, the full capability table, all 19 <code>kermit_*</code>
 configuration keys with defaults (including <code>kermit_idle_timeout</code>
 which accepts <code>0</code> to disable the server-mode disconnect),
 additional examples, and spec citations. See it on the project website
@@ -3491,7 +3517,7 @@ from guest code) or <code>cpm_emu_enabled&nbsp;=&nbsp;false</code> (no guest
 code at all); while off, the main-menu item is hidden and the key is rejected.
 Both live in the GUI and web UI under the <strong>&ldquo;AI, Browser, Weather
 &amp; CP/M &mdash; More&rdquo;</strong> panel, or over telnet/SSH in
-<strong>Configuration&nbsp;&rarr;&nbsp;Other&nbsp;Settings&nbsp;&rarr;&nbsp;<span class="kbd">E</span></strong>.
+<strong>Configuration&nbsp;&rarr;&nbsp;CP/M&nbsp;Settings&nbsp;&rarr;&nbsp;<span class="kbd">E</span></strong>.
 Treat it as a trusted-LAN feature.
 </aside>
 
@@ -3503,7 +3529,7 @@ With the feature enabled, the main menu gains a <span class="kbd">K</span>
 the CP/M <code>A&gt;</code> prompt. Type <code>HELP</code> for the built-in
 command list; <code>EXIT</code> (or <code>BYE</code> / <code>QUIT</code>) returns
 to the gateway. The prompt tracks the current drive
-(<code>A&gt;</code>&hellip;<code>H&gt;</code>).
+(<code>A&gt;</code>&hellip;<code>P&gt;</code>).
 </p>
 
 <h3 id="cpm-wizard">Setup wizard</h3>
@@ -3602,7 +3628,7 @@ is the whole transfer directory). To run a program:
 A drive can use a <strong>CP/M disk image</strong> instead of its folder. Put
 <code>.dsk</code> files in <code>CPM/images</code> (the
 <code>readme.txt</code> written there explains the naming), then mount one from
-<strong>Configuration&nbsp;&rarr;&nbsp;CP/M&nbsp;Emulator&nbsp;&rarr;&nbsp;<span class="kbd">I</span></strong>
+<strong>Configuration&nbsp;&rarr;&nbsp;CP/M&nbsp;Settings&nbsp;&rarr;&nbsp;<span class="kbd">I</span></strong>
 over telnet/SSH, or from <strong>Mount CP/M Drives</strong> in the web and
 desktop interfaces. Mounting <em>hides</em> the drive folder; it does not touch
 it, and the folder&rsquo;s files return the moment you unmount.
@@ -3624,7 +3650,7 @@ single sided) and <code>cromemcodsdd</code> (1,256,704 bytes, double sided),
 plus <code>z80packhd</code> (the 4,177,920-byte z80pack <code>cpmsim</code> hard
 disk, which has no reserved tracks at all &mdash; its directory starts at byte
 zero).
-Those last two have their track&nbsp;0 recorded in <em>single</em> density so a
+The two Cromemco formats have their track&nbsp;0 recorded in <em>single</em> density so a
 single-density boot ROM can read them at all, and each interleaves its sectors
 differently from the other: skew belongs to the BIOS, not to the medium.
 </p>
@@ -3672,7 +3698,7 @@ With a <strong>disk set to boot</strong>, the slots take the name that disk&rsqu
 own board uses: <code>unit&nbsp;0.0</code>&hellip;<code>unit&nbsp;3.3</code> beside
 an Altair 88-HDSK, whose slots are <em>platters</em> rather than drives;
 <code>drive&nbsp;0</code>&hellip;<code>drive&nbsp;15</code> on the z80pack
-controller; <code>drive&nbsp;0</code>&ndash;<code>drive&nbsp;3</code> on an
+controller; <code>drive&nbsp;0</code>&hellip;<code>drive&nbsp;15</code> on an
 88-DCDD floppy controller. The telnet screen even retitles itself
 <em>CHOOSE A SLOT</em>. The underlying setting is still a drive letter &mdash;
 <code>cpm_mounts</code> says <code>B=name.dsk</code> either way &mdash; but what
@@ -3750,7 +3776,7 @@ default) runs the CP/M emulator, and a bare filename in <code>CPM/images</code>
 boots that disk. On telnet it is <code>R</code> on the CP/M Boot Settings screen,
 which opens a <strong>Choose what CP/M runs</strong> list &mdash; the emulator
 first, then every disk that boots, with the current setting marked &mdash; and a
-<strong>CP/M runs</strong> dropdown in the web and desktop UIs. To boot something
+<strong>CP/M runs</strong> dropdown in the web and desktop UIs.
 There is one way to boot, on purpose: a second, per-visit
 boot picker lived on the telnet disks screen until 0.9.2 and was removed &mdash;
 two boots that asked different questions and remembered different things was
@@ -3772,7 +3798,7 @@ the <em>mount</em> screen instead, which is where it is useful.
 <strong>And a cold start is not the whole test, because some disks pass it and
 then run into silence.</strong>  Every image in the collections this gateway
 documents has been <em>booted</em> here, and the twelve that never reach a
-sign-on are withheld from both lists as well &mdash; nine of them are IMSAI
+sign-on are withheld from both lists as well &mdash; seven of them are IMSAI
 disks whose loader drives the IMSAI FIF disk controller at port <code>FDh</code>,
 which is not emulated (the IMSAI 8080 shares the Altair&rsquo;s S-100 bus but
 not its boards, so not one port of its boot loader is one of ours).  They are
@@ -3828,8 +3854,8 @@ explained rather than silently missing.
 This matters because the alternative was a baffling failure: mount a floppy
 while a hard disk is booting and it goes to the 88-DCDD, which that guest never
 reads.  The disk is mounted, the file is fine, and the guest cannot see it
-&mdash; while its own <code>B:</code> is an empty platter and answers
-<code>Bdos Err on B: Bad Sector</code>.  To give a booted hard disk a second
+&mdash; while its second platter is empty, and asking for it gets the guest's
+own <code>Bdos Err on B: Bad Sector</code>.  To give a booted hard disk a second
 disk, mount another <em>hard disk</em> image.
 </p>
 
@@ -4912,9 +4938,10 @@ digits. Quiet mode suppresses results altogether.
 </table>
 
 <p>
-Numeric CONNECT codes follow Hayes conventions: 1 = 300 baud, 5 = 1200,
-10 = 2400, 12 = 9600, 16 = 19200, 28 = 38400, 87 = 115200. Non-standard
-baud rates report code 1.
+Numeric CONNECT codes follow Hayes conventions: 1 = 300 baud, 9 = 600,
+5 = 1200, 10 = 2400, 11 = 4800, 13 = 7200, 12 = 9600, 14 = 12000,
+15 = 14400, 16 = 19200, 28 = 38400, 18 = 57600, 87 = 115200. Any other rate
+reports code 1.
 </p>
 
 <h2 id="ch9-hardware">9.6 DTR, Flow Control, and DCD</h2>
@@ -5086,7 +5113,7 @@ emits exactly one <code>OK</code> at the end (or <code>ERROR</code> if any
 subcommand failed). Spaces between subcommands are tolerated.
 </p>
 
-<pre><code>ATE0Q1V1            ; echo off, quiet, verbose, single OK
+<pre><code>ATE0Q1V1            ; echo off, quiet, verbose: no OK (quiet)
 ATE0 Q1 V1          ; same — spaces between tokens are fine
 ATIE0               ; print version, then echo off
 ATE0DT bbs.example.com:23   ; settings then dial (dial terminates)
@@ -5103,6 +5130,7 @@ command mode or has a value that runs to end-of-line:
     <li><code>A</code> — answer; the modem leaves command mode after this.</li>
     <li><code>O</code> / <code>O0</code> — return to online mode.</li>
     <li><code>&amp;Z<em>n</em>=…</code> — store-number value runs to end of line (it can contain any character — phone numbers, hostnames, ports).</li>
+    <li><code>+…</code> — an extended command such as <code>+PETSCII=1</code> runs to end of line too, so put it last or alone: in <code>AT+PETSCII=1E0</code> the <code>E0</code> is read as part of its value, and the line answers <code>OK</code> with nothing set.</li>
 </ul>
 
 <p>
@@ -5756,7 +5784,7 @@ Port (23): 23</code></pre>
 
 <p>
 Press <span class="kbd">ESC</span> twice, quickly, to disconnect &mdash; a
-single ESC goes to the remote (§10.3). For a PETSCII terminal, ANSI escape
+single ESC goes to the remote (§10.1). For a PETSCII terminal, ANSI escape
 sequences from the remote are translated to PETSCII where a Commodore has an
 equivalent and dropped where it has none; an ASCII terminal has them stripped;
 an ANSI terminal keeps them, apart from the remote's window title, which is
@@ -6103,9 +6131,11 @@ load.
 
 <p>
 The gateway installs POSIX signal handlers at startup using the
-<code>signal-hook</code> crate. On receipt of any of <code>SIGINT</code>,
-<code>SIGTERM</code>, or <code>SIGHUP</code>, the server begins an orderly
-shutdown.
+<code>signal-hook</code> crate. On <code>SIGINT</code> or <code>SIGTERM</code>
+the server begins an orderly shutdown. <code>SIGHUP</code> is a reload: the
+server winds down its listeners, re-reads <code>egateway.conf</code> and comes
+straight back up. If a <code>SIGINT</code> or <code>SIGTERM</code> arrives
+with it, the stop wins.
 </p>
 
 <table>
@@ -6113,7 +6143,7 @@ shutdown.
     <tbody>
         <tr><td><code>SIGINT</code></td><td><span class="kbd">Ctrl+C</span> from the terminal</td><td>Shut down. Connected sessions are notified with a broadcast message.</td></tr>
         <tr><td><code>SIGTERM</code></td><td><code>kill</code>, systemd</td><td>Shut down.</td></tr>
-        <tr><td><code>SIGHUP</code></td><td>systemd <code>reload</code>, terminal disconnect</td><td>Shut down. (The unit file maps <em>reload</em> to SIGHUP for familiar semantics.)</td></tr>
+        <tr><td><code>SIGHUP</code></td><td>systemd <code>reload</code>, terminal disconnect</td><td>Reload: restart on fresh configuration, ending open sessions. (The unit file maps <em>reload</em> to SIGHUP.)</td></tr>
     </tbody>
 </table>
 
@@ -6137,7 +6167,7 @@ When a signal arrives:
 
 <pre><code>sudo systemctl status ethernetgateway   # current status
 journalctl -u ethernetgateway -f        # live log
-sudo systemctl reload ethernetgateway   # graceful stop (SIGHUP)
+sudo systemctl reload ethernetgateway   # reload config (SIGHUP; a brief restart)
 sudo systemctl restart ethernetgateway  # restart
 sudo systemctl stop ethernetgateway     # stop (SIGTERM)</code></pre>
 
@@ -6153,8 +6183,8 @@ exits with a non-zero code, rate-limited to 5 starts per 60 seconds via
 <h2>16.1 Telnet Session Refused (Public IP)</h2>
 
 <p>
-If an unauthenticated client sees "Connections from this address are not
-accepted", the source IP is outside the private ranges listed in chapter 5.
+If an unauthenticated client sees "Connection refused: security is disabled,
+only private IP addresses are allowed.", the source IP is outside the private ranges listed in chapter 5.
 Either connect from a private-network address or enable
 <code>security_enabled = true</code> and configure credentials.
 </p>
@@ -6171,7 +6201,7 @@ telnet and SSH — retrying on the other protocol will not reset the counter.
 <ul>
     <li>Plug in the adapter before clicking the refresh (&#8634;) button in the GUI.</li>
     <li>On Linux, make sure your user is in the <code>dialout</code> group (<code>sudo usermod -aG dialout "$USER"</code>), then log out and back in.</li>
-    <li>On Linux under systemd, the unit file sets <code>PrivateDevices=yes</code> which hides most device nodes. If you need USB-serial access, remove that hardening line or switch to a raw <code>DeviceAllow=</code> rule for your exact adapter.</li>
+    <li>On Linux under systemd, the shipped unit leaves <code>PrivateDevices</code> off (a private <code>/dev</code> would hide the adapter) and reaches the port through <code>SupplementaryGroups=dialout</code>. If you edited the unit, check both lines; a <code>DeviceAllow=</code> rule is not the fix, because the picker still lists the port and opening it then fails.</li>
     <li>On macOS, adapters typically show up as <code>/dev/tty.usbserial-XXXX</code> or <code>/dev/tty.usbmodemXXXX</code>.</li>
     <li>On Windows, check Device Manager. Ports appear as <code>COM3</code>, <code>COM4</code>, etc.</li>
 </ul>
@@ -6201,7 +6231,7 @@ timeout, tagged with the protocol (<code>XMODEM recv:</code>,
     <li>Confirm the port with <code>ss -tlnp | grep 2222</code> on Linux.</li>
     <li>On first connect, accept the gateway's host-key fingerprint. Your client records it in <code>~/.ssh/known_hosts</code>.</li>
     <li>If your client complains about host-key mismatch, you have probably regenerated <code>ethernet_ssh_host_key</code>. Delete the old entry from <code>known_hosts</code> or compare fingerprints carefully.</li>
-    <li>Public-key auth against the <em>server</em> is not supported — only password auth. Public-key auth is only available on the <em>outbound</em> SSH Gateway.</li>
+    <li>Public-key login to the <em>server</em> is not supported for people — only password auth (an enrolled slave's relay key is the one exception, &sect;9.14). Public-key auth is only available on the <em>outbound</em> SSH Gateway.</li>
 </ul>
 
 <h2>16.6 Modem Shows "NO CARRIER" on Every Dial</h2>
@@ -6749,7 +6779,8 @@ the session.
 
 <p>
 Every key recognised by <code>egateway.conf</code>, sorted alphabetically, with
-two intentional deferrals: the <code>kermit_*</code> protocol-tuning family
+two intentional deferrals: the per-port <code>serial_a_*</code> /
+<code>serial_b_*</code> keys are in the per-port table of §3.3, and the <code>kermit_*</code> protocol-tuning family
 (everything <em>except</em> <code>kermit_server_enabled</code> and
 <code>kermit_server_port</code>, which are listed here because they affect the
 gateway's listening surface) is documented in the standalone
@@ -6768,7 +6799,14 @@ numeric values fall back to the default.
         <tr><td><code>allow_atdt_kermit</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Permit <code>ATDT KERMIT</code> (and the aliases <code>ATDT kermit</code> / <code>ATDT kermit-server</code> / <code>ATDT kermit server</code>) on the serial modem to drop the caller straight into Kermit server mode &mdash; no telnet menu, no auth gate. Off by default because it bypasses every <code>security_enabled</code> check.</td></tr>
         <tr><td><code>allow_peer_dial</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Peer-dial: let a modem-mode port call another serial port directly (<code>ATD&nbsp;&lt;Port&gt;@&lt;IP&gt;</code>, or select a modem port in the Serial Gateway picker) and bridge to the device on it; a dialed modem port rings and answers per its own S0/<code>ATA</code>, a console port connects directly. <strong>Off by default</strong> — it lets any modem caller ring or connect to any addressable port, so it is opt-in even under the trusted-LAN threat model. It gates <em>dialing</em>, not registration: a slave announces its ports and its CP/M endpoint to its own master regardless (see §9.14.3), and a master needs it on to accept a third party's crossbar dial into a slave. See §9.2.3.</td></tr>
         <tr><td><code>allow_relay_kermit</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td><strong>Master only.</strong> Run this master's Kermit server on the relay channel of a slave port that is in Kermit-server mode, so that device's <code>remote dir</code>, uploads and downloads all resolve against the master's <code>transfer_dir</code>; the slave serves nothing itself and keeps no copy. <strong>Off by default</strong> — Kermit server mode is unauthenticated (the same reason <code>allow_atdt_kermit</code> and <code>kermit_server_enabled</code> are opt-in), though this path at least requires a slave that authenticated to the master over SSH with <code>master_accept_relays</code> already on. Editable from the telnet <em>Server &rsaquo; M Master/Slave</em> sub-screen (<span class="kbd">K</span>), the web <em>Master/Slave</em> card, and the GUI Server <em>More&#8230;</em> popup. See §9.14.3.</td></tr>
-        <tr><td><code>kermit_wait_for_receiver</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td>Wait for the receiver's initiating NAK before sending our Send-Init on an interactive Kermit download, so the Send-Init doesn't appear as garbage on a terminal whose client isn't in receive mode yet. Sends anyway if no NAK arrives within the negotiation timeout, so peers that never NAK still work. Only the interactive telnet download consults it — server and test paths never wait.</td></tr>
+        <tr><td><code>conn_rate_max</code></td><td>u32</td><td><code>20</code></td><td>0 = off</td><td>Per-IP connection rate limit for telnet, SSH and FTP: the most connections one address may open inside <code>conn_rate_window_secs</code>. Separate from the login lockout; never applied to the web listener. See §7.3.</td></tr>
+        <tr><td><code>conn_rate_window_secs</code></td><td>u64</td><td><code>60</code></td><td>&ge; 1</td><td>The window, in seconds, that <code>conn_rate_max</code> is counted over.</td></tr>
+        <tr><td><code>cpm_boot_speed</code></td><td>string</td><td><code>auto</code></td><td><code>auto</code>, <code>unlimited</code>, a number of MHz</td><td>How fast a <em>booted</em> guest runs: <code>auto</code> = what the chosen processor really ran at (2&nbsp;MHz 8080, 4&nbsp;MHz Z80). Read when a boot starts. See §3.3.</td></tr>
+        <tr><td><code>cpm_mounts</code></td><td>string</td><td><em>(empty)</em></td><td><code>A=name.dsk,C=other.dsk</code></td><td>Disk images mounted on CP/M drives; bare filenames inside <code>CPM/images</code>, never paths. See §8.11.</td></tr>
+        <tr><td><code>cpm_printer_autolf</code></td><td>string</td><td><code>auto</code></td><td><code>auto</code>, <code>on</code>, <code>off</code></td><td>Whether a bare CR from the printer ends the line (<code>on</code>) or returns the carriage to overprint (<code>off</code>); <code>auto</code> leaves it to the printer board. See <code>cpm_printer</code>.</td></tr>
+        <tr><td><code>gateway_role</code></td><td>string</td><td><code>standalone</code></td><td><code>standalone</code>, <code>master</code>, <code>slave</code></td><td>Master/Slave role. An unrecognised value falls back to the default. See §9.14.</td></tr>
+        <tr><td><code>gui_zoom</code></td><td>string</td><td><code>auto</code></td><td><code>auto</code>, 0.5&ndash;3.0</td><td>Desktop window display scale; <code>auto</code> follows the monitor.</td></tr>
+        <tr><td><code>kermit_wait_for_receiver</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td>Wait for the receiver's initiating NAK before sending our Send-Init on an interactive Kermit download, so the Send-Init doesn't appear as garbage on a terminal whose client isn't in receive mode yet. Sends anyway if no NAK arrives within the negotiation timeout, so peers that never NAK still work. The interactive download waits up to the negotiation timeout; a server-mode <code>GET</code> waits about 1.5&nbsp;s.</td></tr>
         <tr><td><code>browser_homepage</code></td><td>string</td><td><code>http://telnetbible.com</code></td><td>any URL or empty</td><td>Page offered when the browser opens; Enter loads it. Empty offers none.</td></tr>
         <tr><td><code>cpm_emu_enabled</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td>The CP/M emulator <code>K</code> main-menu item, which runs arbitrary Z80 <code>.COM</code> software sandboxed to <code>CPM/A</code>&ndash;<code>CPM/P</code> under <code>transfer_dir</code>. <strong>On by default</strong>: the guest is jailed to those folders, bounded by <code>cpm_emu_max_minstr</code>, always escapable with a double-<code>ESC</code>, and has no path to a host command. Set <code>false</code> to hide the item and reject the key. See §8.11.</td></tr>
         <tr><td><code>cpm_screen_input</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td>May the web UI's <em>VDM / Dazzler</em> page send keystrokes to a booted disk?  The screen is readable either way.  See &sect;6.4.3.</td></tr>
@@ -6805,6 +6843,7 @@ numeric values fall back to the default.
         <tr><td><code>log_max_files</code></td><td>u32</td><td><code>5</code></td><td>0 = keep none, max 99</td><td>How many rotated generations to keep (<code>.1</code>&hellip;<code>.5</code> with the default). Anything older is <strong>deleted</strong> &mdash; that deletion is what bounds disk use. <code>0</code> keeps no history at all: the active file is truncated instead of rotated.</td></tr>
         <tr><td><code>log_max_size_kb</code></td><td>u64</td><td><code>1024</code></td><td>0 = never rotate</td><td>Rotate once a write would take the active file past this size. Worst-case disk use is <code>log_max_size_kb &times; (log_max_files + 1)</code> &mdash; 6&nbsp;MB with the defaults &mdash; and every UI shows that computed total. <code>0</code> disables size-based rotation, which lets the file grow without bound; the startup line and each config UI say so.</td></tr>
         <tr><td><code>log_to_file</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td><strong>On by default.</strong> Mirror the log to <code>log_file</code> in addition to stderr and the GUI/web console buffer. Nothing is rate-limited: <code>verbose</code> legitimately logs per protocol block, so a lines-per-second ceiling would discard exactly the lines an operator turned verbose on to see &mdash; growth is bounded by rotation, which loses <em>old</em> data instead of current data. Under systemd this duplicates journald's own rotation; set <code>false</code> if you would rather rely on the journal alone. Changes take effect on the next server restart.</td></tr>
+        <tr><td><code>master_accept_relays</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td><strong>Master only.</strong> Accept relay connections from slaves. Needs <code>ssh_enabled</code>. See §9.14.</td></tr>
         <tr><td><code>max_sessions</code></td><td>usize</td><td><code>50</code></td><td>&ge; 1</td><td>Concurrent telnet-session cap. FTP sessions are capped at the same number, counted separately.</td></tr>
         <tr><td><code>password</code></td><td>string</td><td><code>changeme</code></td><td>non-empty</td><td>Unified login password — shared by telnet, SSH, and the configuration web UI. Stored as a PBKDF2 hash; the <code>changeme</code> default and any cleartext value left by an older release are rewritten as a hash on the next start.</td></tr>
         <tr><td><code>punter_block_size</code></td><td>u16</td><td><code>255</code></td><td>8&ndash;255</td><td>Punter C1 total block size in bytes (7-byte header included; 248-byte payload at the default). Lower toward ~40 on a noisy line to shrink the retransmit unit.</td></tr>
@@ -6814,6 +6853,7 @@ numeric values fall back to the default.
         <tr><td><code>punter_hangup_on_failure</code></td><td>bool</td><td><code>false</code></td><td>true / false</td><td>Drop carrier on give-up so a stranded C64 (C1 has no in-band abort) sees loss-of-carrier instead of hanging. Ends the whole session; off by default.</td></tr>
         <tr><td><code>punter_negotiation_retry_interval</code></td><td>u64</td><td><code>5</code></td><td>1&ndash;60 (seconds)</td><td>Gap between handshake-code re-sends during Punter negotiation.</td></tr>
         <tr><td><code>punter_negotiation_timeout</code></td><td>u64</td><td><code>45</code></td><td>1&ndash;300 (seconds)</td><td>Seconds to wait for the Punter file-type handshake before giving up.</td></tr>
+        <tr><td><code>relay_transport</code></td><td>string</td><td><code>ssh</code></td><td><code>ssh</code></td><td>Relay transport; only <code>ssh</code> is implemented.</td></tr>
         <tr><td><code>security_enabled</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Require login on telnet and SSH. Also required to accept public-IP telnet.</td></tr>
         <tr><td><code>setup_wizard_completed</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Whether the desktop GUI's first-run setup wizard has run. The wizard appears only while this is <code>false</code>, and it is set to <code>true</code> when the wizard is completed <em>or</em> skipped. Deliberately asymmetric on read: an existing config file that <em>lacks</em> the key resolves to <code>true</code>, so upgrading an already-configured gateway is never dropped into the wizard &mdash; only a config file the gateway creates itself carries <code>false</code>. Set it back to <code>false</code> (or use <em>Run setup wizard&#8230;</em> in the GUI) to walk through setup again. No server behaviour reads it. See §3.1.</td></tr>
         <tr><td><code>open_screen_after_restart</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>A one-shot marker rather than a setting, and shown on no configuration screen. Enabling the web server from the desktop&rsquo;s <strong>VDM / Dazzler</strong> button restarts the gateway; this survives that restart so the new window can open the screen that was asked for, and is cleared as soon as it is read &mdash; a marker that outlived a failed attempt would open a browser at every launch afterwards. See §8.11.</td></tr>
@@ -6842,6 +6882,10 @@ numeric values fall back to the default.
         <tr><td><code>serial_<em>x</em>_stored_0</code> … <code>serial_<em>x</em>_stored_3</code></td><td>string</td><td>empty</td><td>any</td><td>Stored phone-number slots, per-port.</td></tr>
         <tr><td><code>serial_<em>x</em>_verbose</code></td><td>bool</td><td><code>true</code></td><td>true/false</td><td>Saved <code>ATV</code> verbose/numeric mode.</td></tr>
         <tr><td><code>serial_<em>x</em>_x_code</code></td><td>u8</td><td><code>4</code></td><td>0–4</td><td>Saved <code>ATX</code> result-code level.</td></tr>
+        <tr><td><code>slave_master_host</code></td><td>string</td><td><em>(empty)</em></td><td>host or IP</td><td><strong>Slave only.</strong> The master&rsquo;s hostname or IP.</td></tr>
+        <tr><td><code>slave_master_password</code></td><td>string</td><td><em>(empty)</em></td><td>&mdash;</td><td><strong>Slave only.</strong> Never written by the gateway: a value found here is used once to enrol the slave&rsquo;s key, then erased. See §9.14.</td></tr>
+        <tr><td><code>slave_master_port</code></td><td>u16</td><td><code>2222</code></td><td>1&ndash;65535</td><td><strong>Slave only.</strong> The master&rsquo;s SSH port.</td></tr>
+        <tr><td><code>slave_master_username</code></td><td>string</td><td><em>(empty)</em></td><td>&mdash;</td><td><strong>Slave only.</strong> Must match the master&rsquo;s unified username.</td></tr>
         <tr><td><code>ssh_enabled</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Run the SSH server.</td></tr>
         <tr><td><code>ssh_gateway_auth</code></td><td>string</td><td><code>password</code></td><td><code>key</code> or <code>password</code></td><td>Auth mode for the outbound SSH Gateway. See §10.1.</td></tr>
         <tr><td><code>ssh_port</code></td><td>u16</td><td><code>2222</code></td><td>&ge; 1</td><td>SSH listen port.</td></tr>
@@ -6858,6 +6902,7 @@ numeric values fall back to the default.
         <tr><td><code>weather_units</code></td><td>string</td><td><code>auto</code></td><td>auto / us / metric</td><td>Weather display units.</td></tr>
         <tr><td><code>web_enabled</code></td><td>bool</td><td><code>false</code></td><td>true/false</td><td>Run the configuration web server on <code>web_port</code>.  Off by default; mirrors the GUI settings page in a browser.  See §5.6 / §6.4.</td></tr>
         <tr><td><code>web_port</code></td><td>u16</td><td><code>8080</code></td><td>&ge; 1</td><td>Web-server listen port.</td></tr>
+        <tr><td><code>welcome_first_shown</code></td><td>u64</td><td><code>0</code></td><td>Unix seconds</td><td>When the telnet welcome page was first shown; <code>0</code> = never. A marker, not a setting.</td></tr>
         <tr><td><code>xmodem_block_timeout</code></td><td>u64</td><td><code>20</code></td><td>1&ndash;120 (seconds)</td><td>Per-block timeout during transfer.</td></tr>
         <tr><td><code>xmodem_max_retries</code></td><td>usize</td><td><code>10</code></td><td>1&ndash;100</td><td>NAK retry cap per block.</td></tr>
         <tr><td><code>xmodem_negotiation_retry_interval</code></td><td>u64</td><td><code>7</code></td><td>1&ndash;60 (seconds)</td><td>Gap between C/NAK pokes during the XMODEM/YMODEM handshake.</td></tr>
@@ -6887,7 +6932,7 @@ commands may be combined on a single <code>AT</code> line — see
     <tbody>
         <tr><td><code>AT</code></td><td>Attention. Returns <code>OK</code>.</td></tr>
         <tr><td><code>AT?</code></td><td>Display AT command help.</td></tr>
-        <tr><td><code>ATZ</code></td><td>Reset to stored profile (saved by <code>AT&amp;W</code>).</td></tr>
+        <tr><td><code>ATZ</code> / <code>ATZ0</code> / <code>ATZ1</code></td><td>Reset to stored profile (saved by <code>AT&amp;W</code>). There is one profile, so <code>ATZ1</code> restores it too.</td></tr>
         <tr><td><code>AT&amp;F</code></td><td>Factory reset to gateway-friendly defaults.</td></tr>
         <tr><td><code>AT&amp;W</code> / <code>AT&amp;W0</code></td><td>Save current settings to <code>egateway.conf</code>.</td></tr>
         <tr><td><code>AT&amp;V</code></td><td>Display current configuration.</td></tr>
@@ -6896,6 +6941,7 @@ commands may be combined on a single <code>AT</code> line — see
         <tr><td><code>ATO</code> / <code>ATO0</code></td><td>Return to online mode (after <code>+++</code> escape).</td></tr>
         <tr><td><code>A/</code></td><td>Repeat last command (no AT prefix, no CR).</td></tr>
         <tr><td><code>+++</code></td><td>Escape to command mode (guard-time gated).</td></tr>
+        <tr><td><code>AT+PETSCII=0</code> / <code>=1</code></td><td>PETSCII translation on direct-TCP dials: <code>0</code> = a raw pipe, <code>1</code> = translate. Runs to end of line, so put it last or alone.</td></tr>
     </tbody>
 </table>
 

@@ -947,7 +947,7 @@
                     client is still shown. The name is a claim made by whatever speaks
                     telnet, and for a Commodore behind a WiFi modem that is the modem:
                     tcpser announces <code>VT100</code> for a C64. If no key is pressed
-                    within ten seconds the announced name decides, so a client that is
+                    within thirty seconds the announced name decides, so a client that is
                     not a person still gets in.
                 </p>
 
@@ -1027,11 +1027,13 @@
                     <tr><td><code>IAC SB NAWS &lt;w&gt;&lt;w&gt;&lt;h&gt;&lt;h&gt; IAC SE</code></td><td>Client &rarr; server: width and height, each a 16-bit value (high byte first).</td></tr>
                 </table>
                 <div class="callout callout-warn">
-                    <strong>Bounded for safety.</strong> A subnegotiation body is capped at
-                    <strong>8&nbsp;KiB</strong>. A malicious or broken peer that sends a huge
-                    <code>SB</code> with no terminating <code>IAC SE</code> can't exhaust memory
-                    &mdash; the body is bounded and the session bails rather than buffering
-                    without limit. Any literal <code>0xFF</code> inside a subnegotiation is
+                    <strong>Bounded for safety.</strong> A subnegotiation body is capped:
+                    <strong>512&nbsp;bytes</strong> in the gateway's own telnet session,
+                    <strong>8&nbsp;KiB</strong> in the outbound telnet gateway. A malicious or
+                    broken peer that sends a huge <code>SB</code> with no terminating
+                    <code>IAC SE</code> can't exhaust memory &mdash; bytes past the cap are
+                    dropped while the scan for <code>IAC SE</code> goes on, and an
+                    <code>SB</code> that stalls for 15&nbsp;seconds ends the connection. Any literal <code>0xFF</code> inside a subnegotiation is
                     <code>IAC IAC</code>-escaped like everywhere else.
                 </div>
             </div>
@@ -1159,10 +1161,10 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
                 <p class="dim-text">
                     A cooperating client answers <code>DO ECHO</code> / <code>WILL SGA</code> /
                     <code>DO SGA</code> / <code>WILL TTYPE</code> / <code>WILL NAWS</code> and
-                    then sends its <code>SB TTYPE IS</code> and <code>SB NAWS</code> data. If
-                    <code>TTYPE</code> identified the terminal, the gateway skips the manual
-                    &ldquo;press BACKSPACE&rdquo; detection; otherwise it falls back to that
-                    prompt. Raw clients that ignore the burst still work &mdash; the
+                    then sends its <code>SB TTYPE IS</code> and <code>SB NAWS</code> data. The
+                    &ldquo;press BACKSPACE&rdquo; prompt is shown either way; a terminal type
+                    that <code>TTYPE</code> identified is used if no key arrives within
+                    thirty seconds. Raw clients that ignore the burst still work &mdash; the
                     unanswered options simply stay off.
                 </p>
             </div>
@@ -1177,7 +1179,7 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
                 <p class="intro">When you dial a remote host through the gateway, its negotiation policy depends on the configured mode.</p>
                 <table class="data-table">
                     <tr><th>Mode</th><th>Negotiation behaviour</th></tr>
-                    <tr><td><strong>Reactive</strong> <em>(default)</em></td><td>Parse IAC both ways but send no offers at connect. Accept a remote <code>WILL ECHO</code> with <code>DO ECHO</code> and a remote <code>WILL</code>/<code>DO BINARY</code>; refuse every other peer-initiated option (<code>WILL &rarr; DONT</code>, <code>DO &rarr; WONT</code>); escape outbound <code>0xFF</code> as <code>IAC IAC</code>. Once the remote has sent a negotiation of its own &mdash; proof it speaks telnet &mdash; ask it once for <code>BINARY</code>: its own side always, and the gateway's side when you came in over SSH or a serial port. Works with real telnet servers <em>and</em> raw-TCP services on port 23, which never negotiate and so are never asked.</td></tr>
+                    <tr><td><strong>Reactive</strong> <em>(default)</em></td><td>Parse IAC both ways but send no offers at connect. Accept a remote <code>WILL ECHO</code> with <code>DO ECHO</code> and a remote <code>WILL BINARY</code> (a <code>DO BINARY</code> too, when you came in over SSH or a serial port); refuse every other peer-initiated option (<code>WILL &rarr; DONT</code>, <code>DO &rarr; WONT</code>); escape outbound <code>0xFF</code> as <code>IAC IAC</code>. Once the remote has sent a negotiation of its own &mdash; proof it speaks telnet &mdash; ask it once for <code>BINARY</code>: its own side always, and the gateway's side when you came in over SSH or a serial port. Works with real telnet servers <em>and</em> raw-TCP services on port 23, which never negotiate and so are never asked.</td></tr>
                     <tr><td><strong>Cooperative</strong></td><td>Everything reactive does, plus proactive <code>WILL TTYPE</code> / <code>WILL NAWS</code> / <code>DO ECHO</code> / <code>DO BINARY</code> (and <code>WILL BINARY</code> for an SSH or serial caller) at connect; answers <code>SB TTYPE SEND</code> with your terminal type (PETSCII / ANSI / DUMB) and <code>DO NAWS</code> with your real window size, forwarding live resizes. Turn this on for modern BBSes.</td></tr>
                     <tr><td><strong>Raw TCP</strong></td><td>The entire IAC layer is disabled &mdash; no parsing inbound, no escaping outbound &mdash; for destinations that aren't really telnet. (Bytes to <em>your</em> local client are still IAC-escaped so your own telnet client isn't confused.)</td></tr>
                 </table>
@@ -1247,7 +1249,7 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
                         <li><strong>Opening burst.</strong> The gateway immediately sends <code>WILL ECHO</code>, <code>WILL SGA</code>, <code>DO SGA</code>, <code>DO TTYPE</code>, <code>DO NAWS</code>, then pauses briefly for replies.</li>
                         <li><strong>Client replies.</strong> A cooperating client answers (<code>DO ECHO</code>, <code>WILL SGA</code> / <code>DO SGA</code>, <code>WILL TTYPE</code>, <code>WILL NAWS</code>) and may push its <code>SB NAWS</code> size right away. A raw client stays silent &mdash; those options simply remain off.</li>
                         <li><strong>Terminal type.</strong> The gateway sends <code>SB TTYPE SEND</code>; the client returns <code>SB TTYPE IS "&lt;name&gt;"</code>, which the gateway maps to PETSCII / ANSI / ASCII.</li>
-                        <li><strong>Fallback detection.</strong> If <code>TTYPE</code> didn't identify the terminal, the gateway prints <em>&ldquo;Press BACKSPACE to detect terminal&rdquo;</em> and classifies by the byte received (0x14 = PETSCII, 0x08/0x7F = ANSI, else ASCII).</li>
+                        <li><strong>BACKSPACE detection.</strong> The gateway always prints <em>&ldquo;Press BACKSPACE to detect terminal&rdquo;</em> and classifies by the byte received (0x14 = PETSCII, 0x08/0x7F = ANSI, else ASCII). If no key arrives, a terminal type announced through <code>TTYPE</code> decides after thirty seconds.</li>
                         <li><strong>Colour prompt.</strong> The gateway asks whether to use colour (no default &mdash; Y or N).</li>
                         <li><strong>Authentication.</strong> If <code>security_enabled</code>, the login prompt runs (with the shared per-IP lockout).</li>
                         <li><strong>Interactive use.</strong> The main menu and all features run in the data phase as NVT bytes &mdash; <code>CR LF</code> line endings and <code>IAC IAC</code> escaping applied, with <code>CR NUL</code> from clients accepted on input, echo handled by the gateway.</li>
@@ -1276,7 +1278,7 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
 <span class="prompt-char">C:</span> IAC WILL TTYPE
 <span class="prompt-char">S:</span> IAC SB TTYPE SEND IAC SE
 <span class="prompt-char">C:</span> IAC SB TTYPE IS "xterm-256color" IAC SE
-<span class="output-text">   -> detected as ANSI; BACKSPACE prompt skipped</span></code></pre>
+<span class="output-text">   -> ANSI kept as the fallback; BACKSPACE prompt still shown</span></code></pre>
 
                 <div class="cat">Window size, including a later resize</div>
                 <pre><code><span class="prompt-char">S:</span> IAC DO NAWS

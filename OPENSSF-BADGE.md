@@ -73,10 +73,10 @@ Repository: <https://github.com/rickybryce/ethernetgateway>
 | `build` | MUST | Met | `cargo build`. |
 | `build_common_tools` | SUGGESTED | Met | Cargo, the standard Rust toolchain. |
 | `build_floss_tools` | SHOULD | Met | Rust and Cargo are FLOSS. |
-| `test` | MUST | Met | 2522 automated tests plus a binary end-to-end test. |
+| `test` | MUST | Met | Over 3,300 automated tests plus a binary end-to-end test. |
 | `test_invocation` | SHOULD | Met | `cargo test`, documented in `CONTRIBUTING.md`. |
 | `test_most` | SUGGESTED | Met | Coverage spans every protocol, the config parser, the CP/M emulator and the UI layout constraints. |
-| `test_continuous_integration` | SUGGESTED | Met | GitHub Actions on every push and PR, three operating systems, plus a weekly scheduled run. |
+| `test_continuous_integration` | SUGGESTED | Met | GitHub Actions on every push to master and every PR to master or dev, three operating systems, plus a weekly scheduled run. |
 | `test_policy` | MUST | Met | `CONTRIBUTING.md` § Tests: "New functionality must come with tests." |
 | `tests_are_added` | MUST | Met | Practice matches the policy — recent example: `test_a_client_can_open_a_session_channel` added with the russh 0.62 change. |
 | `tests_documented_added` | SUGGESTED | Met | `CONTRIBUTING.md` states it, including the rules that a test must be able to fail and should be mutation-checked. |
@@ -128,10 +128,10 @@ Repository: <https://github.com/rickybryce/ethernetgateway>
 > (e.g., Argon2id, Bcrypt, Scrypt, or PBKDF2).*
 
 **What we do.** The inbound `password` in `egateway.conf` — the one credential
-telnet, SSH and the web UI all authenticate against — is stored as a
+telnet, SSH, FTP and the web UI all authenticate against — is stored as a
 **PBKDF2-HMAC-SHA256** PHC string with a per-password random salt and 210,000
-iterations. One implementation serves all three surfaces (`src/credential.rs`),
-because a rule written in three places holds in one. The iteration count is
+iterations. One implementation serves all four surfaces (`src/credential.rs`),
+because a rule written in four places holds in one. The iteration count is
 recorded inside the stored string, so raising it later does not invalidate an
 existing credential.
 
@@ -153,7 +153,7 @@ published placeholder is not a secret.
 
 **The scope is not uniform, and the two exclusions are not oversights:**
 
-- `username` / `password` (inbound telnet, SSH, web) — **hashed.** We only ever
+- `username` / `password` (inbound telnet, SSH, FTP, web) — **hashed.** We only ever
   need to *verify* these.
 - `slave_master_password` — **not hashable, by construction.** The slave
   *presents* this to the master, so it must be recoverable. It is a credential

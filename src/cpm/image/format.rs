@@ -833,7 +833,7 @@ pub const FORMATS: &[Format] = &[
     // track.  Two facts had to be measured before that could be seen:
     //
     //   * the disk's own DPB, in the BIOS on the boot tracks at de-framed
-    //     offset 0x1ca9 (fourteen bytes before the translation table, the usual
+    //     offset 0x1ca9 (immediately before the translation table, the usual
     //     BIOS arrangement of DPB then XLT):
     //
     //         SPT 32   BSH 4   BLM 15   EXM 0

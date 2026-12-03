@@ -902,7 +902,7 @@
                     <tr><td><code>RING</code></td><td>2</td><td>An incoming call is ringing.</td></tr>
                     <tr><td><code>NO CARRIER</code></td><td>3</td><td>Connection failed, ended, or was refused.</td></tr>
                     <tr><td><code>ERROR</code></td><td>4</td><td>Command not understood or out of range.</td></tr>
-                    <tr><td><code>CONNECT &lt;baud&gt;</code></td><td>5/10/12/16/28/87</td><td>Connected, with speed (X1+). Codes: 1200=5, 2400=10, 9600=12, 19200=16, 38400=28, 115200=87, 300=1.</td></tr>
+                    <tr><td><code>CONNECT &lt;baud&gt;</code></td><td>5/9&ndash;16/18/28/87</td><td>Connected, with speed (X1+). Codes: 300=1, 600=9, 1200=5, 2400=10, 4800=11, 7200=13, 9600=12, 12000=14, 14400=15, 19200=16, 38400=28, 57600=18, 115200=87; any other rate reports 1.</td></tr>
                     <tr><td><code>NO DIALTONE</code></td><td>6</td><td>Only at X2 and above; otherwise folds into <code>NO CARRIER</code>.</td></tr>
                     <tr><td><code>BUSY</code></td><td>7</td><td>Only at X3 and above; otherwise <code>NO CARRIER</code>.</td></tr>
                     <tr><td><code>NO ANSWER</code></td><td>8</td><td>Only at X3 and above; otherwise <code>NO CARRIER</code>.</td></tr>

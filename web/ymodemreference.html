@@ -886,10 +886,14 @@
 
                 <div class="cat">Step 1 &mdash; Start the upload</div>
                 <p class="dim-text">
-                    From the File Transfer menu press <strong>U</strong>, type a filename,
-                    and pick <strong>X</strong> on the upload-protocol screen. The single
-                    <strong>X</strong> entry auto-detects plain XMODEM, XMODEM-1K, and
-                    YMODEM &mdash; YMODEM is recognized the moment a block 0 arrives.
+                    From the File Transfer menu press <strong>U</strong> and pick
+                    <strong>Y</strong> on the upload-protocol screen. The gateway asks for
+                    no filename: each file keeps the name in its block 0, with characters
+                    the gateway cannot hold turned into <code>_</code>, and a file whose
+                    name already exists is skipped, never overwritten. (Picking
+                    <strong>X</strong> instead asks you for a name, auto-detects XMODEM,
+                    XMODEM-1K or YMODEM, and gives a YMODEM sender's first file the name
+                    you typed.)
                 </p>
 
                 <div class="cat">Step 2 &mdash; Request CRC, then read block 0</div>
@@ -979,18 +983,22 @@
                     <div>&nbsp;&nbsp;<span class="key">P</span>&nbsp;&nbsp;<span class="label">PUNTER&nbsp;&nbsp;&nbsp;&nbsp;C1 CCGMS/Novaterm</span></div>
                 </div>
 
-                <div class="cat">Step 2 &mdash; Wait for the CRC request</div>
+                <div class="cat">Step 2 &mdash; Wait for the receiver's request</div>
                 <p class="dim-text">
-                    The gateway waits for the receiver's <code>C</code> (0x43), which both
-                    starts the transfer and confirms CRC-16. (YMODEM is a CRC protocol; the
-                    checksum fallback that plain XMODEM offers does not apply.)
+                    The gateway waits for the receiver's <code>C</code> (0x43), which
+                    starts the transfer and asks for CRC-16 &mdash; what almost every YMODEM
+                    receiver sends. A receiver that sends <code>NAK</code> instead gets the
+                    8-bit checksum on every block, block 0 and the end-of-batch block
+                    included: Forsberg's YMODEM minimum requirements say "The sending
+                    program shall use CRC-16 in response to a "C" pathname nak, otherwise
+                    use 8 bit checksum."
                 </p>
 
                 <div class="cat">Step 3 &mdash; Send block 0</div>
                 <div class="instructions">
                     <h3>Announce the file</h3>
                     <ol>
-                        <li>The gateway builds block 0: <code>SOH</code>, number <code>0x00</code>, complement <code>0xFF</code>, payload <code>filename\0length modtime mode 0\0</code> (length decimal, modtime &amp; mode octal), NUL-padded to 128 bytes, CRC-16.</li>
+                        <li>The gateway builds block 0: <code>SOH</code>, number <code>0x00</code>, complement <code>0xFF</code>, payload <code>filename\0length modtime mode 0\0</code> (length decimal, modtime &amp; mode octal), NUL-padded to 128 bytes, then the trailer the receiver asked for: CRC-16 after <code>C</code>, the 8-bit checksum after <code>NAK</code>.</li>
                         <li>It sends block 0 and waits for the receiver's <code>ACK</code> followed by a <code>C</code> &mdash; together these start the data phase.</li>
                     </ol>
                 </div>

@@ -31,7 +31,8 @@ Three ARMv6-specific problems have to be solved, in this order:
    - `aws-lc-sys` (used by `russh` → the **SSH / master-slave uplink**) has a
      portable-C fallback we can force on. **This is the important one.**
    - `ring` (used by `ureq`/`rustls` → the HTTPS features: web browser, AI chat,
-     weather) has **no** ARMv6 support and no no-asm mode. Its code is left in
+     weather, CP/M disk and ROM downloads, add-on install and update; and
+     directly, for the add-on catalogue's signature check) has **no** ARMv6 support and no no-asm mode. Its code is left in
      the binary but is **dormant** — the gateway starts and runs fine; only the
      HTTPS-based features would fault if invoked. Telnet, all file-transfer
      protocols, the serial modem, the SSH server/gateway, and the master-slave
@@ -241,7 +242,7 @@ systemctl status ethernet-gateway      # expect: active (running)
 
 The service runs as `ricky` with the working directory `/home/ricky`, so
 `egateway.conf`, the `transfer/` directory, and `ethernet_ssh_host_key` all live
-in the home directory. All listening ports (telnet 2323, SSH 2222, web 8080) are
+in `/home/ricky/ethernetgateway-data/`. All listening ports (telnet 2323, SSH 2222, web 8080) are
 > 1024, so no root/capabilities are needed.
 
 ## Step 7 — Verify reboot auto-start
@@ -262,8 +263,8 @@ You should see `active` and the telnet port listening.
   portable C implementation, which is noticeably slower than the hand-tuned
   assembly. On a single-core ARMv6 this means SSH handshakes are sluggish, but
   the master-slave serial uplink is low-bandwidth so it is fine in practice.
-- **HTTPS features (`ring`).** The web browser, AI chat, and weather features
-  reach the internet over TLS via `ring`, which has no ARMv6 support. They are
+- **HTTPS features (`ring`).** The web browser, AI chat, weather, CP/M disk
+  and ROM downloads, and add-ons reach the internet over TLS via `ring`, which has no ARMv6 support. They are
   compiled in but will fault if used on this hardware. Everything else —
   telnet, XMODEM/YMODEM/ZMODEM/Kermit/Punter, the serial modem emulator, the
   Gateway Shell, the SSH server/gateway, and the master-slave uplink — works.

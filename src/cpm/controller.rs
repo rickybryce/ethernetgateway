@@ -237,15 +237,10 @@ pub trait Controller: Send {
 
     /// The 88-DCDD behind this controller, when it is one.
     ///
-    /// An escape hatch, and an honest one. Cold-starting a disk is still
-    /// board-specific: [`crate::cpm::boot`] drives the floppy controller's port
-    /// state machine directly, because that is the sequence a PROM would run,
-    /// and the hard disk's is a different sequence reached through a command
-    /// protocol. Folding both behind a trait method now would mean designing
-    /// the abstraction from one example — which is how the wrong abstraction
-    /// gets made. This becomes a real trait method when there is a second
-    /// bootstrap to generalise against; until then a controller that cannot
-    /// boot simply answers `None` and the machine reports that it will not.
+    /// An escape hatch, and an honest one. The other boards cold-start through
+    /// [`Controller::cold_start`]; the floppy alone still has its PROM sequence
+    /// driven directly by [`crate::cpm::boot`], through the controller's port
+    /// state machine, and this is how that code reaches it.
     fn as_dcdd(&mut self) -> Option<&mut crate::cpm::dcdd::Dcdd> {
         None
     }

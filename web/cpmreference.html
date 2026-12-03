@@ -842,7 +842,7 @@
                     emulator is enabled by default (<code>cpm_emu_enabled</code>); the drive folders
                     <code>transfer_dir/CPM/A</code> &hellip; <code>P</code> are created on first launch, and the
                     bundled <a href="#egt80">EGT8080</a> terminal is placed on drive A: at the same time &mdash; in
-                    both its builds, <code>EGT8080.COM</code> and <code>EGT8080.COM</code>.
+                    both its builds, <code>EGT8080.COM</code> and <code>EGT80.COM</code>.
                 </p>
                 <p>
                     <strong>Getting your own files onto a drive:</strong> the drives are ordinary folders, so
@@ -899,9 +899,14 @@
                         <tr><td><code>cpm_boot_machine</code></td><td><code>auto</code></td><td>Which machine a <em>booted</em> disk runs on &mdash; its console <strong>and</strong> its disk controllers. <code>auto</code> reads the ports the disk&rsquo;s own boot loader drives, so ordinarily you set nothing; when a disk does not say plainly the Altair 88-2SIO machine stands, and the boot screen says which happened. Set it explicitly to override. Ignored by the emulator, which has no console to place. See <a href="#booting">Booting</a>.</td></tr>
                         <tr><td><code>cpm_boot_backspace</code></td><td><code>backspace</code></td><td>What a <em>booted</em> disk is handed when you press Backspace &mdash; <code>backspace</code> (BS, <code>08h</code>) or <code>rubout</code> (DEL, <code>7Fh</code>). Ignored by the emulator, which reads its own console line and accepts either. This is the whole answer: the per-disk question went with the boot picker in 0.9.2. See <a href="#booting">Booting</a>.</td></tr>
                         <tr><td><code>cpm_boot_writable</code></td><td><code>true</code></td><td>May a <em>booted</em> disk WRITE to the images it is running? On by default: a vintage operating system saves files, formats disks and updates its own directory, and discarding those writes loses the work silently. A mounted image is read through our own filesystem, which can refuse a request it does not like; a booted disk owns the whole image and rewrites the file when it leaves, so no guard remains that understands what the guest is asking for &mdash; turn this off to keep every disk exactly as it is. Covers the boot disk <strong>and</strong> every image mounted beside it, and it is a standing setting rather than the per-visit question the old boot picker asked. Ignored by the emulator. See <a href="#booting">Booting</a>.</td></tr>
-                        <tr><td><code>cpm_cpu</code></td><td><code>z80</code></td><td>Which processor <strong>both</strong> CP/M machines run &mdash; the emulator's transient programs and a booted disk's whole operating system. <code>z80</code> is a strict superset of the 8080, so it runs every disk here; <code>8080</code> is the processor the Altair actually shipped with. <strong><code>EGT8080.COM</code></strong> is placed on drive A:: built to the 8080's instruction set, so it runs on <em>either</em> setting. <code>EGT80.COM</code>, the Z80 build, is placed beside it for the Z180 ASCI ports &mdash; it is the one to use on an SC126, and the one <em>not</em> to type under <code>8080</code>, where it stops at its first Z80-only opcode. The <code>hbios_*</code> modem profiles emulate RomWBW &mdash; Z80/Z180 firmware &mdash; so other people's software that looks for it is generally Z80 code and will not run on an 8080, though our HBIOS itself answers an 8080 perfectly well (<code>RST 8</code> is an 8080 instruction). See <a href="#booting">Booting</a>.</td></tr>
+                        <tr><td><code>cpm_boot_speed</code></td><td><code>auto</code></td><td>How fast a <em>booted</em> guest runs: <code>auto</code> (2&nbsp;MHz for 8080, 4&nbsp;MHz for Z80), <code>unlimited</code>, or a number of megahertz. Read when a boot starts.</td></tr>
+                        <tr><td><code>cpm_boot_rom</code></td><td><code>off</code></td><td>A monitor ROM loaded into a <em>booted</em> disk's machine before it starts: <code>off</code> or <code>cuter_vdm</code>. <code>DISK11</code> needs <code>cuter_vdm</code>. Ignored by the emulator.</td></tr>
+                        <tr><td><code>cpm_joystick</code></td><td><code>false</code></td><td>Give a booted machine the Cromemco D+7A joystick board, played from the keyboard of the browser watching its screen. Needs the web server.</td></tr>
+                        <tr><td><code>cpm_cpu</code></td><td><code>z80</code></td><td>Which processor <strong>both</strong> CP/M machines run &mdash; the emulator's transient programs and a booted disk's whole operating system. <code>z80</code> is a strict superset of the 8080, so it runs every disk here; <code>8080</code> is the processor the Altair actually shipped with. <strong><code>EGT8080.COM</code></strong> is placed on drive A:, built to the 8080's instruction set, so it runs on <em>either</em> setting. <code>EGT80.COM</code>, the Z80 build, is placed beside it for the Z180 ASCI ports &mdash; it is the one to use on an SC126, and the one <em>not</em> to type under <code>8080</code>, where it stops at its first Z80-only opcode. The <code>hbios_*</code> modem profiles emulate RomWBW &mdash; Z80/Z180 firmware &mdash; so other people's software that looks for it is generally Z80 code and will not run on an 8080, though our HBIOS itself answers an 8080 perfectly well (<code>RST 8</code> is an 8080 instruction). See <a href="#booting">Booting</a>.</td></tr>
                         <tr><td><code>cpm_printer</code></td><td><code>text</code></td><td>Where CP/M printer output goes &mdash; <code>off</code> (your terminal, as it always has), <code>odt</code> (an OpenDocument text file) or <code>text</code>. Reaches <strong>both</strong> CP/M machines, by two different routes: in the emulator the printer is an OS <em>service</em> (BDOS function 5 and the BIOS <code>LIST</code> vector), so WordStar, MBASIC's <code>LPRINT</code> and <code>PIP LST:=FILE.TXT</code> all arrive; a booted disk drives the <em>board</em> below. The document lands in a <code>printer</code> folder inside the transfer directory, named <code>PRINT-YYYYMMDD-HHMMSS</code>, 5&nbsp;seconds after the last character printed &mdash; and in the emulator also the moment the program returns to <code>A&gt;</code>, which is exact. See <a href="#printing">Printing</a>.</td></tr>
+                        <tr><td><code>cpm_printer_autolf</code></td><td><code>auto</code></td><td>Whether a bare CR from the printer starts a new line: <code>auto</code>, <code>on</code> or <code>off</code>. <code>auto</code> leaves it to the printer board; <code>off</code> returns the carriage and overprints. See <a href="#printing">Printing</a>.</td></tr>
                         <tr><td><code>cpm_printer_port</code></td><td><code>altair_c</code></td><td>Which printer board a <em>booted</em> disk finds: <code>altair_c</code> (Altair line printer, data register <code>03h</code>) or <code>off</code>. Ignored by the emulator, whose printer is a BDOS service with no port at all, and ignored entirely when <code>cpm_printer</code> is off. See <a href="#printing">Printing</a>.</td></tr>
+                        <tr><td><code>place_bundled_terminals</code></td><td><code>true</code></td><td>Write <code>EGT8080.COM</code> and <code>EGT80.COM</code> onto drive A: and into <code>transfer_dir</code> when missing. A file already there is never overwritten.</td></tr>
                         <tr><td><code>cpm_emu_uart</code></td><td><code>rc2014_1b</code></td><td>How the guest reaches the virtual modem &mdash; a machine port, the BDOS <code>AUX:</code> device, or RomWBW HBIOS. See <a href="#uart">UART Profiles</a>.</td></tr>
                         <tr><td><code>cpm_emu_echo</code></td><td><code>true</code></td><td>Virtual modem <code>ATE</code> &mdash; echo command-mode characters.</td></tr>
                         <tr><td><code>cpm_emu_verbose</code></td><td><code>true</code></td><td>Virtual modem <code>ATV</code> &mdash; word result codes rather than numeric.</td></tr>
@@ -1084,7 +1089,7 @@ altairhd_cobol.dsk</code></pre>
                 <table class="data-table">
                     <thead><tr><th>Where</th><th>How</th></tr></thead>
                     <tbody>
-                        <tr><td>Telnet / SSH</td><td>Settings &rarr; CP/M Emulator &rarr; <code>I</code>. A short wizard: pick an image, pick a drive, confirm.</td></tr>
+                        <tr><td>Telnet / SSH</td><td>Configuration &rarr; CP/M Settings &rarr; <code>I</code>. A short wizard: pick an image, pick a drive, confirm.</td></tr>
                         <tr><td>Web</td><td>AI, Browser, Weather &amp; CP/M &rarr; More &rarr; <strong>Mount CP/M drives</strong>.</td></tr>
                         <tr><td>Desktop</td><td>Same group &rarr; More &rarr; <strong>Mount CP/M Drives</strong>.</td></tr>
                     </tbody>
@@ -1098,7 +1103,7 @@ altairhd_cobol.dsk</code></pre>
                 <div class="callout">
                     <p>
                         Mounting an image on <strong>drive A:</strong> hides <em>both</em>
-                        terminals, since <code>EGT8080.COM</code> and <code>EGT8080.COM</code> live
+                        terminals, since <code>EGT8080.COM</code> and <code>EGT80.COM</code> live
                         in the A: folder. Moving files in and out of a mounted image is done with
                         XMODEM from inside the terminal, so mounting over A: costs you the tool you
                         would use to populate the image. Prefer B: or later.
@@ -1113,9 +1118,9 @@ altairhd_cobol.dsk</code></pre>
                 <p class="intro">
                     Mounting gives you one drive with our BDOS underneath. <strong>Booting</strong>
                     hands the whole machine to the disk: 64&nbsp;KB of memory, a MITS 88-DCDD floppy
-                    controller, a MITS 88-HDSK hard disk controller, an 88-2SIO console and the
-                    front-panel sense switches &mdash; the disk's size decides which controller it
-                    lands on. The disk's
+                    controller, a MITS 88-HDSK hard disk controller, a Tarbell 1011 floppy
+                    controller, an 88-2SIO console and the front-panel sense switches &mdash; the
+                    disk's format decides which controller it lands on. The disk's
                     own operating system then does everything, including its own filesystem work
                     &mdash; which is why booting reaches the disks mounting cannot.
                 </p>
@@ -1133,11 +1138,13 @@ altairhd_cobol.dsk</code></pre>
 
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">What boots</h3>
                 <p>
-                    Twenty-four of the images in the Altair-Duino sample set boot, and
-                    twenty-two of those print a sign-on straight away. An image may be an 8-inch
-                    floppy (337,568 bytes), a minidisk (76,720) or a 4.9&nbsp;MB 88-HDSK hard disk
-                    (4,988,928) &mdash; and every one of the eleven hard-disk images in that
-                    collection boots. A short trailer past the last sector is accepted, since
+                    Thirty of the thirty-four images in David Hansel's Altair-Duino disk folder
+                    boot (the other four are companion disks of programs); the sample download
+                    offers those thirty plus Mike McNeely's four hard disks, and all thirty-four of
+                    those boot. An
+                    image may be an 8-inch floppy (337,568 bytes), a minidisk (76,720) or a
+                    4.9&nbsp;MB 88-HDSK hard disk (4,988,928) &mdash; and every one of the seven
+                    hard-disk images the sample download fetches boots. A short trailer past the last sector is accepted, since
                     several images in circulation carry one.
                 </p>
                 <table class="data-table">
@@ -1160,9 +1167,9 @@ altairhd_cobol.dsk</code></pre>
                 <table class="data-table">
                     <thead><tr><th>Where</th><th>How</th></tr></thead>
                     <tbody>
-                        <tr><td>Telnet / SSH</td><td>Settings &rarr; CP/M Emulator &rarr; <code>B</code> (Boot settings) &rarr; <code>R</code>, which opens a list of the emulator and every disk that boots.</td></tr>
+                        <tr><td>Telnet / SSH</td><td>Configuration &rarr; CP/M Settings &rarr; <code>B</code> (Boot settings) &rarr; <code>R</code>, which opens a list of the emulator and every disk that boots.</td></tr>
                         <tr><td>Web</td><td>AI, Browser, Weather &amp; CP/M &rarr; More &rarr; <strong>CP/M runs</strong>.</td></tr>
-                        <tr><td>Desktop</td><td>Same group &rarr; <strong>CP/M runs</strong>.</td></tr>
+                        <tr><td>Desktop</td><td>Same group &rarr; More &rarr; <strong>CP/M runs</strong>.</td></tr>
                     </tbody>
                 </table>
                 <p>
@@ -1173,9 +1180,10 @@ altairhd_cobol.dsk</code></pre>
                     <strong>If the disk it names is not there, the emulator runs</strong> &mdash;
                     deleting an image costs you the boot, not the whole CP/M feature &mdash; and
                     the gateway says so rather than leaving you to work it out. Every screen that
-                    shows the setting marks it <code>(missing)</code>, or
-                    <code>(invalid name)</code> when the value could never have named a disk at
-                    all, and the log records the fallback once per visit. The disk screens follow
+                    shows the setting marks it <code>(missing)</code>,
+                    <code>(not bootable)</code> when the disk is there but carries no boot
+                    program, or <code>(invalid name)</code> when the value could never have named
+                    a disk at all, and the log records the fallback once per visit. The disk screens follow
                     suit: their rows go back to naming drives <code>A:</code>&ndash;<code>P:</code>
                     instead of the slots of a board nobody is going to get.
                 </p>
@@ -1185,7 +1193,7 @@ altairhd_cobol.dsk</code></pre>
                     A booted disk brings its own operating system, and that operating system was
                     written for a particular machine. Most of these disks expect the Altair's
                     88-2SIO console at <code>10h</code>/<code>11h</code>, which is the default and
-                    what every disk that boots today uses. Some do not, and the symptom is
+                    what every Altair disk uses. Some do not, and the symptom is
                     distinctive: <strong>the disk loads, reads its sectors, and then goes
                     completely quiet</strong>, because it is printing to hardware that is not in the
                     machine and polling a keyboard port that will never answer.
@@ -1285,9 +1293,9 @@ altairhd_cobol.dsk</code></pre>
 
                 <div class="callout callout-tip">
                     <p>
-                        <strong>Both boot lists show only disks that boot.</strong> The
-                        <code>cpm_boot_image</code> selector on all three configuration screens and
-                        the telnet boot picker each run the actual cold start &mdash; the same
+                        <strong>The boot list shows only disks that boot.</strong> The
+                        <code>cpm_boot_image</code> selector on all three configuration screens
+                        (telnet, web and desktop) runs the actual cold start &mdash; the same
                         sequence a real boot runs &mdash; and offer an image only if it reaches an
                         entry point. This is not a size or a filename test, and it could not be: a
                         <em>companion</em> disk of programs is exactly the size of the system disk it
@@ -1295,6 +1303,12 @@ altairhd_cobol.dsk</code></pre>
                         to be listed as bootable and to fail when chosen. They belong on the
                         <b>mount</b> screen, which is deliberately not filtered &mdash; mounting one
                         beside its own system disk is the entire point of it.
+                    </p>
+                    <p>
+                        Reaching an entry point is not quite enough on its own: twelve disks get
+                        there and then never sign on, most of them IMSAI disks waiting on a disk
+                        controller this gateway does not have. They were found by booting every
+                        disk, and are withheld from the list by content (their SHA-256), not by name.
                     </p>
                     <p>
                         A disk this machine has no <em>board</em> for stays listed, because that is a
@@ -1343,8 +1357,9 @@ altairhd_cobol.dsk</code></pre>
                         boot disk parked elsewhere runs against whatever is in unit 0. Anything
                         mounted on A: sits behind the boot disk, and the boot banner says so.</li>
                     <li><strong>Writes need two yeses.</strong> A mounted disk is writable only if
-                        the boot session was opened for writing <em>and</em> the mount itself is
-                        writable. The stricter wins.</li>
+                        the boot session was opened for writing <em>and</em> the host lets the file be
+                        written. A mount our BDOS holds read-only is still writable to the booted
+                        guest, which owns the format.</li>
                     <li><strong>A gap between drives will look like a crash.</strong> An empty unit
                         on a real 88-DCDD answers nothing at all, so a guest that selects one waits
                         for a head that never loads. Mount A:, B:, C: and F: and then type
@@ -1353,8 +1368,9 @@ altairhd_cobol.dsk</code></pre>
                         about the gaps, and <strong>ESC twice</strong> still gets you out.</li>
                 </ul>
                 <p class="dim-text">
-                    An image no controller here can carry &mdash; a Tarbell or Cromemco disk
-                    &mdash; mounts perfectly well for the emulator but has no board to sit on, and is
+                    An image that none of the selected machine's boards accepts &mdash; a
+                    Cromemco disk on an Altair, say &mdash; mounts perfectly well for the emulator
+                    but has no board to sit on, and is
                     named and skipped rather than presented as a drive the guest cannot read. Hard
                     disks are not in that category: they have their own controller and boot on it.
                     Floppies and hard disks <em>can</em> be mixed in one booted machine &mdash; each
@@ -1441,7 +1457,7 @@ altairhd_cobol.dsk</code></pre>
                         <tr><td rowspan="5"><strong>VDM-1</strong><br><span class="sub">64&times;16 characters</span></td>
                             <td><code>TDISK04</code></td><td>CP/M 1.4 for the VDM-1 &mdash; boots, and prints <em>nothing</em> to a port, so the session it was started from stays blank by design</td></tr>
                         <tr><td><code>TDISK05</code></td><td>CP/M 2.2 for the VDM-1</td></tr>
-                        <tr><td><code>DISK11</code></td><td>VDM-1 programs, and boots CP/M. <strong>The boot banner does not warn for this one</strong> &mdash; its VDM driver lives in a CUTER ROM rather than on the disk, so there is nothing in the system tracks to find</td></tr>
+                        <tr><td><code>DISK11</code></td><td>VDM-1 programs, and boots CP/M. Its VDM driver lives in a CUTER ROM rather than on the disk, so the VDM-1 scan finds nothing in the system tracks; the boot banner still points you at the screen, because the disk asks for a monitor ROM</td></tr>
                         <tr><td><code>TDISK06</code></td><td>VDM-1 programs &mdash; a <em>library</em>, with no boot program of its own. <strong>Mount</strong> it beside <code>TDISK05</code>; it is not on the boot list and is not in the download offer</td></tr>
                         <tr><td><code>cpm14-vdm</code>, <code>cpm22-vdm</code>, <code>vdm-stuff</code></td><td>z80pack&rsquo;s <code>altairsim</code> library &mdash; two systems and a programs disk</td></tr>
                         <tr><td rowspan="3"><strong>Dazzler</strong><br><span class="sub">colour, 1976</span></td>
@@ -1451,7 +1467,7 @@ altairhd_cobol.dsk</code></pre>
                     </tbody>
                 </table>
                 <p>
-                    Everything above except <code>TDISK06</code> is in the sample-disk download, so
+                    Every Altair-Duino disk above except <code>TDISK06</code> is in the sample-disk download (the z80pack disks are fetched separately), so
                     the shortest route to a picture is: fetch the disks, set <code>DISK10</code> to
                     boot, and press <strong>VDM / Dazzler</strong>.
                 </p>
@@ -1534,7 +1550,8 @@ altairhd_cobol.dsk</code></pre>
                     Which disks the VDM-1 reaches: <code>TDISK04</code> (CP/M 1.4,
                     <em>VDM VERSION</em>) and <code>altairsim</code>'s <code>cpm14-vdm</code>.
                     <code>DISK11</code>'s VDM driver lives in a CUTER monitor ROM rather than on the
-                    disk, and that ROM is not one the gateway has, so it stays dark. See the
+                    disk; it boots with <code>cpm_boot_rom = cuter_vdm</code>. <code>TDISK05</code>
+                    reaches its prompt through the CUTER stub without a VDM-1 at all. See the
                     <a href="diskreference.html">disk reference</a> for the write-up.
                 </p>
 
@@ -1678,9 +1695,8 @@ altairhd_cobol.dsk</code></pre>
 
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">Two machines, two routes, one document</h3>
                 <p>
-                    This is one of only two settings that reach <em>both</em> CP/M machines &mdash;
-                    <code>cpm_cpu</code> is the other &mdash; and, like that one, they get there by
-                    completely different roads.
+                    Like <code>cpm_cpu</code>, this setting reaches <em>both</em> CP/M machines,
+                    and it gets there by completely different roads.
                 </p>
                 <ul class="bullet-list">
                     <li><strong>The emulator.</strong> Our own BDOS and BIOS sit underneath the
@@ -1748,7 +1764,7 @@ altairhd_cobol.dsk</code></pre>
                     is what arrives through BDOS&nbsp;5, and overstrike keeps its meaning there.
                 </p>
 
-                <h3 style="color: var(--cyan); margin: 22px 0 10px;">What it does not do yet</h3>
+                <h3 style="color: var(--cyan); margin: 22px 0 10px;">Bold and underline</h3>
                 <p>
                     <strong>Bold and underline are real.</strong> Period software does not ask for them
                     with an escape code, it <em>overstrikes</em>: WordStar prints the line, returns
@@ -1945,7 +1961,7 @@ altairhd_cobol.dsk</code></pre>
                 <table class="data-table">
                     <thead><tr><th>Key</th><th>Does</th></tr></thead>
                     <tbody>
-                        <tr><td><code>E</code></td><td>Exit terminal mode, back to the main menu.</td></tr>
+                        <tr><td><code>M</code></td><td>Main menu: leave terminal mode (the old key, <code>E</code>, still works).</td></tr>
                         <tr><td><code>H</code></td><td>Help.</td></tr>
                         <tr><td><code>U</code></td><td>Upload a file to the far end (XMODEM), without leaving the session.</td></tr>
                         <tr><td><code>D</code></td><td>Download a file from the far end (XMODEM), without leaving the session.</td></tr>
@@ -1956,7 +1972,7 @@ altairhd_cobol.dsk</code></pre>
                 <p class="note">
                     <strong>Settings is deliberately not on this menu.</strong> It used to be, and it did not work:
                     the settings screen drew, but keystrokes were still going to the remote, so nothing could be
-                    selected. Press <code>E</code> first &mdash; Settings works properly from the main menu, and
+                    selected. Press <code>M</code> first &mdash; Settings works properly from the main menu, and
                     leaving terminal mode does not drop the line.
                 </p>
 
@@ -2003,8 +2019,8 @@ altairhd_cobol.dsk</code></pre>
                     <p>
                         <strong><code>EGT8080.COM</code> is committed and CI cannot rebuild it.</strong> It is built by
                         running the real period assembler (SLR <code>Z80ASM</code>) under <code>zxcc</code> via
-                        <code>EGT8080/Makefile</code>, with M80+L80 and ZMAC as portability gates. Do not edit
-                        <code>EGT8080.Z80</code> without re-running <code>make</code> &mdash; the compiled-in copy is
+                        <code>EGT8080/Makefile</code>, with M80+L80 and ZMAC as portability gates. Never edit
+                        <code>EGT8080.Z80</code>, which is generated: edit <code>EGT80.Z80</code> and re-run <code>make</code> &mdash; the compiled-in copy is
                         what ships.
                     </p>
                 </div>
@@ -2090,12 +2106,13 @@ altairhd_cobol.dsk</code></pre>
                         <code>EGT8080/README.md</code>.
                     </p>
                     <p>
-                        <strong>The Z180 ASCI ports are not offered at all.</strong> Detecting a Z180 needs
+                        <strong>In this 8080 build the Z180 ASCI ports are refused</strong> (the entry
+                        stays on the menu and says why; <code>EGT80.COM</code> offers them). Detecting a Z180 needs
                         <code>MLT&nbsp;BC</code>, laid down as <code>DB&nbsp;0EDH,4CH</code> because no Z80
                         assembler encodes it &mdash; and on a true 8080 an <code>ED</code> byte is an
                         <em>undocumented CALL</em>, so the probe would not fail, it would jump into the weeds.
-                        The bytes cannot be in an 8080 binary at all. Restoring the ASCI ports needs an
-                        8080/Z80 flag test, using no <code>ED</code> byte, ahead of any Z180 probe.
+                        The bytes cannot be in an 8080 binary at all, which is why the ASCI ports live in
+                        the Z80 build.
                     </p>
                 </div>
             </div>
@@ -2173,7 +2190,7 @@ altairhd_cobol.dsk</code></pre>
                         <tr><td><code>2</code></td><td>Console Output</td><td>Character in <code>E</code>.</td></tr>
                         <tr><td><code>3</code></td><td>Reader Input</td><td><code>AUX:</code> in &mdash; the virtual modem.</td></tr>
                         <tr><td><code>4</code></td><td>Punch Output</td><td><code>AUX:</code> out &mdash; the virtual modem.</td></tr>
-                        <tr><td><code>5</code></td><td>List Output</td><td>Printer, routed to the console.</td></tr>
+                        <tr><td><code>5</code></td><td>List Output</td><td>Printer: spooled to a document per <code>cpm_printer</code> (default <code>text</code>); your terminal only when it is <code>off</code>.</td></tr>
                         <tr><td><code>6</code></td><td>Direct Console I/O</td><td>Non-blocking read / write.</td></tr>
                         <tr><td><code>7</code> / <code>8</code></td><td>Get / Set IOBYTE</td><td>Backed by the page-zero IOBYTE.</td></tr>
                         <tr><td><code>9</code></td><td>Print String</td><td><code>$</code>-terminated string at <code>DE</code>.</td></tr>
@@ -2224,11 +2241,11 @@ altairhd_cobol.dsk</code></pre>
                         <tr><td><code>1</code></td><td>WBOOT</td><td>Warm boot to the <code>A&gt;</code> prompt.</td></tr>
                         <tr><td><code>2</code></td><td>CONST</td><td><code>0xFF</code> if a key is buffered, else <code>0</code>.</td></tr>
                         <tr><td><code>3</code></td><td>CONIN</td><td>Blocking keyboard read, no echo.</td></tr>
-                        <tr><td><code>4</code> / <code>5</code></td><td>CONOUT / LIST</td><td>Character in <code>C</code> to the console.</td></tr>
+                        <tr><td><code>4</code> / <code>5</code></td><td>CONOUT / LIST</td><td>Character in <code>C</code> to the console (CONOUT) or the printer, as BDOS 5 (LIST).</td></tr>
                         <tr><td><code>6</code></td><td>PUNCH</td><td>Character in <code>C</code> to the virtual modem.</td></tr>
                         <tr><td><code>7</code></td><td>READER</td><td>Next modem byte, or <code>^Z</code> if none.</td></tr>
                         <tr><td><code>15</code></td><td>LISTST</td><td>List device always ready.</td></tr>
-                        <tr><td colspan="3" class="dim-text">BOOT, HOME, SELDSK, SETTRK, SETSEC, SETDMA, READ, WRITE and SECTRAN stub to 0 &mdash; there is no raw-sector disk emulation, because the drives are host directories rather than disk images.</td></tr>
+                        <tr><td colspan="3" class="dim-text">BOOT, HOME, SELDSK, SETTRK, SETSEC, SETDMA, READ and WRITE stub to 0, and SECTRAN returns the sector unchanged &mdash; there is no raw-sector disk emulation, because the drives are host directories rather than disk images.</td></tr>
                     </tbody>
                 </table>
 
