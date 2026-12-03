@@ -4003,7 +4003,10 @@ fn test_master_slave_screen_says_restart_only_for_the_role() {
     assert!(r_arm < notice && notice < k_arm, "the restart notice belongs to R");
     assert!(!body.contains("self.config_set_port("), "P must not show the listener restart notice");
     assert_eq!(body.matches("Self::RELAY_MASTER_LIVE").count(), 2, "A and K say live");
-    assert_eq!(body.matches("Self::RELAY_SLAVE_LIVE").count(), 2, "M and U say live");
+    // M/U confirm through `other_set_field`; a second notice after it was a
+    // second key press, measured live 2026-12-03 (the next keys hit the menu).
+    assert_eq!(body.matches("Self::RELAY_SLAVE_LIVE").count(), 0, "M and U say it once");
+    assert!(body.contains("self.relay_master_port_prompt("), "P has its own live notice");
     for line in [TelnetSession::RELAY_MASTER_LIVE, TelnetSession::RELAY_SLAVE_LIVE] {
         assert!(line.len() + 2 <= 40, "{line:?} must fit 40 columns");
     }

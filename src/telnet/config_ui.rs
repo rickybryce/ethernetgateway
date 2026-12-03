@@ -3190,21 +3190,18 @@ impl TelnetSession {
                             "Master settings: Slave role only.",
                         )
                         .await?;
-                    } else if self
-                        // `other_set_field` only persists on a non-empty entry;
-                        // show the restart notice only when it actually changed.
-                        .other_set_field(
+                    } else {
+                        self.other_set_field(
                             "Master host",
                             "slave_master_host",
                             &cfg.slave_master_host,
                             false,
                         )
-                        .await?
-                    {
-                        // Live: a relaying port's registration fingerprint
-                        // includes the master's address and user, so it
-                        // re-registers within a second -- no restart.
-                        self.other_saved_notice(Self::RELAY_SLAVE_LIVE).await?;
+                        .await?;
+                        // `other_set_field` confirms the save itself. Nothing
+                        // more to say: a relaying port's registration
+                        // fingerprint includes the master's address and user,
+                        // so it re-registers within a second -- no restart.
                     }
                 }
                 "p" => {
@@ -3225,19 +3222,18 @@ impl TelnetSession {
                             "Master settings: Slave role only.",
                         )
                         .await?;
-                    } else if self
-                        .other_set_field(
+                    } else {
+                        self.other_set_field(
                             "Master user",
                             "slave_master_username",
                             &cfg.slave_master_username,
                             false,
                         )
-                        .await?
-                    {
-                        // Live: a relaying port's registration fingerprint
-                        // includes the master's address and user, so it
-                        // re-registers within a second -- no restart.
-                        self.other_saved_notice(Self::RELAY_SLAVE_LIVE).await?;
+                        .await?;
+                        // `other_set_field` confirms the save itself. Nothing
+                        // more to say: a relaying port's registration
+                        // fingerprint includes the master's address and user,
+                        // so it re-registers within a second -- no restart.
                     }
                 }
                 "w" => {
@@ -4107,8 +4103,9 @@ impl TelnetSession {
     /// new relay channel, so they are live.  Fits 40 columns with the indent.
     pub(in crate::telnet) const RELAY_MASTER_LIVE: &'static str = "Saved. Live for new relays.";
 
-    /// What `M`/`P`/`U` say: a relaying slave's ports re-register within a
-    /// second of the master's address or user changing.
+    /// What `P` says (`M`/`U` confirm through `other_set_field`): a relaying
+    /// slave's ports re-register within a second of the master's address or
+    /// user changing.
     pub(in crate::telnet) const RELAY_SLAVE_LIVE: &'static str = "Saved. Relaying ports re-register.";
 
     /// `P` on the Master/Slave screen: the master's SSH port, as the slave
