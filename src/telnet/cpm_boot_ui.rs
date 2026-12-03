@@ -483,10 +483,12 @@ fn gap_warning<T>(disks: &[Option<T>]) -> Option<String> {
 /// | guest                                      | 0x08       | 0x7F       |
 /// |--------------------------------------------|------------|------------|
 /// | MITS CP/M 2.2, Altair Disk / Hard Disk BASIC | `08 20 08` | `G`, `\G`  |
-/// | DRI CP/M 2.2, MP/M, UCSD p-System          | `08 20 08` | `08 20 08` |
-/// | **CP/M 1.3 / 1.4 / 1975**                  | **`^H`**   | `G`        |
+/// | DRI CP/M 2.2 / 3, MP/M, Tarbell 2.2, CDOS  | `08 20 08` | `08 20 08` |
+/// | **CP/M 1.3 / 1.4 / 1975, Tarbell 1.3**     | **`^H`**   | `G`        |
 ///
-/// 29 erase on BS and 7 on DEL — but the third row is the one that matters
+/// 30 erase on BS, 8 of them on DEL too (the other four: DISK02 and DISK0E
+/// echo `\G` for both, DISK09 sends a bare `08`, DISK11's console is its
+/// VDM-1, so the wire shows nothing) — but the third row is the one that matters
 /// here: for CP/M 1.x the rubout *is* the editing key and BS prints a literal
 /// `^H`, so translating breaks something that already worked.  Hence
 /// `cpm_boot_backspace`, and hence the boot picker asking again per disk.
