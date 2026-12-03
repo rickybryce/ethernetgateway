@@ -492,8 +492,8 @@ fn gap_warning<T>(disks: &[Option<T>]) -> Option<String> {
 /// DISK11's console is its VDM-1, so the wire shows nothing.  The third row is
 /// the one that matters here: for CP/M 1.x the rubout *is* the editing key
 /// and BS prints a literal `^H`, so translating breaks something that already
-/// worked.  Hence
-/// `cpm_boot_backspace`, and hence the boot picker asking again per disk.
+/// worked.  Hence `cpm_boot_backspace`, and hence the boot picker asking
+/// again per disk.
 fn boot_key_for_guest(byte: u8, is_petscii: bool, erase: bool) -> u8 {
     // Whichever byte this session's guest edits with.
     let del = if erase { 0x08 } else { 0x7F };
