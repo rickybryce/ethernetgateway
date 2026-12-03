@@ -716,8 +716,8 @@ const DEFAULT_CPM_EMU_MAX_MINSTR: u32 = 2000;
 /// does, so it is worth saying why. A Kermit packet longer than 9024 bytes is
 /// *nonsense*, so falling back to the default is the right answer for it. An
 /// operator who writes `4000000000` here is not talking nonsense: they mean "do
-/// not stop my program", and at roughly a hundred million emulated instructions
-/// a second even this cap is over three months of continuous running. Rejecting
+/// not stop my program", and even at roughly a hundred million emulated
+/// instructions a second this cap is hours of continuous running. Rejecting
 /// their number would drop them to the 2000 default — a hundred thousand times
 /// *shorter* than they asked for, written back over their setting the next time
 /// anything saves the config, and with no message to say so. Clamping keeps the
@@ -3913,7 +3913,7 @@ fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
 #   the console is aborted at this count so the A> prompt always returns.
 #   Minimum 1; anything above 1000000 is CAPPED at 1000000 rather than
 #   refused, so asking for `no limit' gets you as close as this goes -- which
-#   at emulated speed is over three months of continuous running.  Note that
+#   at emulated speed is many hours of continuous running.  Note that
 #   this bounds one transient program in the EMULATOR only: a booted disk is
 #   the session and is meant to sit at its prompt, so it has no such ceiling.
 # cpm_emu_uart: how the emulated CP/M reaches the virtual modem.  off = no

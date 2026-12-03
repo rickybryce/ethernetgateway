@@ -1281,7 +1281,7 @@ impl Wizard {
             (
                 "slave",
                 "Slave",
-                "Has no menus of its own — it extends its serial ports to a master over SSH. \
+                "Extends its serial ports to a master over SSH, and keeps its own menus. \
                  Put one next to the vintage machine in another room; files land on the \
                  master.",
             ),

@@ -2975,7 +2975,7 @@ impl App {
              reads the console is stopped at this count so the A> prompt always \
              comes back.  Minimum 1; anything above 1000000 is capped at it \
              rather than refused, so a value meant as \"no limit\" is kept as \
-             far as it goes -- which at emulated speed is over three months of \
+             far as it goes -- which at emulated speed is many hours of \
              continuous running.  This bounds one transient in the emulator \
              only: a booted disk is the session, is meant to sit at its prompt, \
              and has no ceiling.",

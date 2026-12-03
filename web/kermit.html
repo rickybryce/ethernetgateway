@@ -1492,18 +1492,23 @@
                 <div class="section-title">Examples</div>
 
                 <div class="cat">Pull a file from the gateway with C-Kermit</div>
-                <pre><code><span class="prompt-char">$</span> kermit -B -j 192.168.1.160:2323 -i -q -g report.txt -a /tmp/report.txt</code></pre>
+                <pre><code><span class="prompt-char">$</span> kermit -B -j 192.168.1.160:2424 -i -q -g report.txt -a /tmp/report.txt</code></pre>
                 <p class="dim-text">
                     <code>-B</code> batch mode, <code>-j host:port</code> opens a
                     telnet-protocol TCP connection, <code>-i</code> binary (image)
                     transfer, <code>-q</code> quiet, <code>-g remote-name</code> get
                     the named file, <code>-a local-name</code> save it locally as a
-                    different name. The gateway must be in Kermit Server Mode
-                    (File Transfer menu &rarr; <code>K</code>) when ckermit dials in.
+                    different name. Port <code>2424</code> is the standalone Kermit
+                    listener (<code>kermit_server_enabled = true</code>,
+                    <code>kermit_server_port</code>), which drops straight into
+                    protocol mode. The telnet port (<code>2323</code>) answers with
+                    the menu instead: there, connect interactively, open File
+                    Transfer &rarr; <code>K</code>, then escape back to C-Kermit
+                    and give the commands.
                 </p>
 
                 <div class="cat">Upload a file to the gateway</div>
-                <pre><code><span class="prompt-char">$</span> kermit -B -j 192.168.1.160:2323 -i -q -s ./localfile.bin</code></pre>
+                <pre><code><span class="prompt-char">$</span> kermit -B -j 192.168.1.160:2424 -i -q -s ./localfile.bin</code></pre>
                 <p class="dim-text">
                     By default the file lands as <code>LOCALFILE.BIN</code> on
                     the gateway — C-Kermit uppercases filenames in the F-packet
@@ -1512,11 +1517,11 @@
                     one-shot command first to flip the file-names mode to
                     literal:
                 </p>
-                <pre><code><span class="prompt-char">$</span> kermit -B -j 192.168.1.160:2323 -i -q -C "set file names literal, send ./localfile.bin"</code></pre>
+                <pre><code><span class="prompt-char">$</span> kermit -B -j 192.168.1.160:2424 -i -q -C "set file names literal, send ./localfile.bin"</code></pre>
 
                 <div class="cat">Interactive session with multiple commands</div>
                 <pre><code><span class="prompt-char">$</span> kermit
-<span class="output-text">C-Kermit&gt;</span> set host 192.168.1.160:2323 /telnet
+<span class="output-text">C-Kermit&gt;</span> set host 192.168.1.160:2424 /telnet
 <span class="output-text">C-Kermit&gt;</span> set file names literal
 <span class="output-text">C-Kermit&gt;</span> remote kermit version
 <span class="output-text">Ethernet Gateway Kermit 1.1.2</span>

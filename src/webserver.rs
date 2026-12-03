@@ -4486,7 +4486,7 @@ fn render_more_popups(cfg: &Config) -> String {
              A&gt; prompt always comes back. Minimum 1; anything above 1000000 \
              is capped at it rather than refused, so a value meant as \
              &quot;no limit&quot; is kept as far as it goes \u{2014} which at \
-             emulated speed is over three months of continuous running. Bounds \
+             emulated speed is many hours of continuous running. Bounds \
              one transient in the emulator only: a booted disk is the session \
              and has no ceiling.</span></div>\
          <div class=\"row\">{cpmprof}</div>\
