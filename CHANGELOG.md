@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CP/M mount (web and desktop):** swapping a drive's image for one that is
   refused keeps the old image on the drive and in `cpm_mounts`; it used to
   leave the drive empty.
+- **CP/M mount (web and desktop):** moving an image to another drive in one
+  Save works, and so does swapping two drives' images. A move used to be
+  refused at the new drive and still taken off the old one, leaving the
+  image on no drive; a swap was refused on both.
 - **CP/M mount:** an unprefixed disk whose first four files were erased is
   recognised; it was refused as "probably not a CP/M disk".
 - **Telnet CP/M wizard:** an unrecognised key on the emulator's DRIVES step

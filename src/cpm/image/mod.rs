@@ -621,6 +621,16 @@ pub fn apply_config_mounts(cpm_base: &Path, value: &str) {
 /// disk somebody may be using), one that lost its image is unmounted, and one
 /// that gained or changed image is mounted.
 ///
+/// **Two passes, leaving before arriving.**  An image can only be on one
+/// drive, so one moved from B: to A: must be off B: before A: will take it.
+/// Drive order alone got that wrong: A: was refused ("already mounted on drive
+/// B:"), then B: was emptied as asked, and the image ended up on no drive at
+/// all; a swap of two drives was refused on both.  So the first pass unmounts
+/// only the images that are *leaving* their drive -- going elsewhere, or
+/// nowhere -- and the second does the mounts.  A drive whose image is merely
+/// being replaced is not emptied first: there the mount swaps it in one step,
+/// so a refused new image leaves the old one where it was.
+///
 /// Shared by the web and desktop screens on purpose.  They present the same set
 /// of controls, and letting each work out its own diff is exactly how two
 /// surfaces come to disagree about what "no change" means.
@@ -633,48 +643,53 @@ pub fn apply_mount_selection(
 ) -> (Vec<String>, Vec<String>) {
     let mut notes = Vec::new();
     let mut errors = Vec::new();
-    let current = drive_image_names();
+    let mut current = drive_image_names();
+    let want_on = |drive0: u8| desired.iter().find(|(d, _)| *d == drive0).map(|(_, n)| n.as_str());
+    // Images that could not leave their drive (a busy one): their destination
+    // is not tried as well, which would only add "already mounted on drive X:"
+    // to the error that already says why.
+    let mut stuck: Vec<String> = Vec::new();
+
+    // Pass 1: off the drives they are leaving.
     for drive0 in 0..crate::cpm::NUM_DRIVES {
-        let want = desired
-            .iter()
-            .find(|(d, _)| *d == drive0)
-            .map(|(_, n)| n.as_str());
-        let have = current.get(drive0 as usize).and_then(|n| n.as_deref());
-        match (have, want) {
-            // The same image on a drive a boot could not restore: the screen
-            // showed it selected, so a Save of it is the operator asking for
-            // it again -- try the mount.  Treated as "unchanged", the retry
-            // took two Saves (drive folder, then the image) with nothing on
-            // the screen saying so.
-            (Some(_), Some(name)) if have == want && is_unrestored(drive0) => {
-                match mount_image(cpm_base, drive0, name) {
-                    Ok(n) => notes.push(n),
-                    Err(e) => errors.push(e),
-                }
+        let Some(have) = current[drive0 as usize].clone() else { continue };
+        let want = want_on(drive0);
+        if want == Some(have.as_str()) {
+            continue;
+        }
+        let moving = desired.iter().any(|(d, n)| *d != drive0 && *n == have);
+        if want.is_some() && !moving {
+            continue; // replaced in place, in pass 2
+        }
+        match unmount_drive(drive0) {
+            Ok(n) => {
+                notes.push(n);
+                current[drive0 as usize] = None;
             }
-            // Unchanged, including both-absent: touch nothing.
-            (a, b) if a == b => {}
-            (Some(_), None) => match unmount_drive(drive0) {
-                Ok(n) => notes.push(n),
-                Err(e) => errors.push(e),
-            },
-            (_, Some(name)) => {
-                // Replacing one image with another is one step, as on the
-                // telnet screen: the registry swaps the slot only once the new
-                // image is accepted.  Unmounting first left the drive empty --
-                // and `cpm_mounts` without it -- whenever the new one was
-                // refused (no CP/M directory, on another drive, being booted).
-                match mount_image(cpm_base, drive0, name) {
-                    Ok(n) => notes.push(n),
-                    Err(e) => errors.push(e),
-                }
+            Err(e) => {
+                errors.push(e);
+                stuck.push(have);
             }
-            // Unreachable at run time — the leading `a == b` guard already took
-            // both-absent — but **not** removable: a match arm with a guard does
-            // not count towards exhaustivity, so the compiler still requires
-            // this case to be spelled. Deleting it is an E0004, which is how
-            // this comment came to be written instead.
-            (None, None) => {}
+        }
+    }
+
+    // Pass 2: onto the drives that want them.
+    for drive0 in 0..crate::cpm::NUM_DRIVES {
+        let Some(name) = want_on(drive0) else { continue };
+        let have = current[drive0 as usize].as_deref();
+        // The same image on a drive a boot could not restore: the screen
+        // showed it selected, so a Save of it is the operator asking for it
+        // again -- try the mount.  Treated as "unchanged", the retry took two
+        // Saves (drive folder, then the image) with nothing on the screen
+        // saying so.
+        let retry = have == Some(name) && is_unrestored(drive0);
+        // Unchanged: touch nothing.
+        if (have == Some(name) && !retry) || stuck.iter().any(|s| s == name) {
+            continue;
+        }
+        match mount_image(cpm_base, drive0, name) {
+            Ok(n) => notes.push(n),
+            Err(e) => errors.push(e),
         }
     }
     (notes, errors)
@@ -1824,6 +1839,58 @@ mod tests {
         let err = mount_image(&base, 4, "altair8_one.dsk").unwrap_err();
         assert!(err.contains("already mounted on drive D:"), "{err}");
 
+        registry::tests_reset();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The web and desktop screens save all sixteen drives at once, so moving an
+    /// image to another drive arrives as "A: = X, B: = nothing".  Applied in
+    /// drive order, A: was refused (X still on B:) and B: was then emptied: X
+    /// ended up on no drive.  A swap was refused on both drives.
+    #[test]
+    fn test_a_mount_save_can_move_and_swap_images() {
+        let _g = registry::tests_lock();
+        registry::tests_reset();
+        let base = std::env::temp_dir().join("egw_mount_move_swap");
+        let _ = std::fs::remove_dir_all(&base);
+        let images = images_dir(&base);
+        std::fs::create_dir_all(&images).unwrap();
+        let blank = format::by_token("altair8").unwrap().blank_image().unwrap();
+        std::fs::write(images.join("altair8_x.dsk"), &blank).unwrap();
+        std::fs::write(images.join("altair8_y.dsk"), &blank).unwrap();
+        std::fs::write(images.join("altair8_junk.dsk"), b"not a disk").unwrap();
+        let on = |d: u8| registry::get(d).map(|m| m.filename);
+        let x = || "altair8_x.dsk".to_string();
+        let y = || "altair8_y.dsk".to_string();
+
+        // Move: X from B: to A:.
+        mount_image(&base, 1, "altair8_x.dsk").unwrap();
+        let (_, errors) = apply_mount_selection(&base, &[(0, x())]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((on(0), on(1)), (Some(x()), None), "the moved image was lost");
+
+        // Swap: A:=X, B:=Y becomes A:=Y, B:=X.
+        mount_image(&base, 1, "altair8_y.dsk").unwrap();
+        let (_, errors) = apply_mount_selection(&base, &[(0, y()), (1, x())]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!((on(0), on(1)), (Some(y()), Some(x())), "the swap was refused");
+
+        // A replacement that is refused still leaves the old image in place:
+        // only an image that is leaving is taken off first.
+        let (_, errors) = apply_mount_selection(&base, &[(0, y()), (1, "altair8_junk.dsk".to_string())]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(on(1), Some(x()), "a refused new image emptied the drive");
+
+        // An image that cannot leave a busy drive is not also tried at its
+        // destination: one error, and it stays where it was.
+        registry::session_start(4343);
+        registry::session_select(4343, 1);
+        let (_, errors) = apply_mount_selection(&base, &[(0, y()), (2, x())]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("in use"), "{errors:?}");
+        assert_eq!((on(1), on(2)), (Some(x()), None));
+
+        registry::session_end(4343);
         registry::tests_reset();
         let _ = std::fs::remove_dir_all(&base);
     }

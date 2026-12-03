@@ -8991,6 +8991,12 @@ mod tests {
     /// reach it.
     #[test]
     fn test_the_first_mount_row_names_the_disk_that_boots_there() {
+        // The render reads the process-wide mount table, and A: must be empty
+        // for the picker to be the reserved one: a telnet screen test filling
+        // all sixteen drives in parallel put a mount under the boot disk.
+        use crate::cpm::image::registry;
+        let _g = registry::tests_lock();
+        registry::tests_reset();
         let dir = std::env::temp_dir().join(format!("egw_web_slot0_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let images = crate::cpm::image::images_dir(&crate::cpm::layout::cpm_dir(
