@@ -1000,6 +1000,8 @@ impl TelnetSession {
             } else if input == "h" {
                 self.show_help_page("BOOKMARKS HELP", Self::bookmarks_help_lines())
                     .await?;
+                // Back to the list the help just described, on the same page.
+                continue;
             } else if input == "d" {
                 self.send(&format!("  {} (1-{}): ", self.cyan("Delete #"), total)).await?;
                 self.flush().await?;

@@ -264,7 +264,10 @@ pub(crate) async fn consume_telnet_command(
             })
             .await;
             match sb_result {
-                Err(_) => return Err("Telnet subnegotiation timed out".into()),
+                // The same value as a stalled IAC continuation: Punter
+                // decides on it by value, and a stalled SB is just as
+                // recoverable as a stalled option byte.
+                Err(_) => return Err(IAC_TIMEOUT_ERR.into()),
                 Ok(r) => r?,
             }
         }

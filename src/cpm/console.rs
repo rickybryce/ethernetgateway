@@ -7,17 +7,21 @@
 //! board and then went looking for a console, and three of the six Tarbell
 //! disks went looking somewhere we were not.
 //!
-//! # Why this is a setting and not a detection
+//! # Why this is a setting, even though `auto` is the default
 //!
-//! Because guessing is the mistake this path has already made twice. The sector
+//! `cpm_boot_machine` defaults to [`AUTO_MACHINE`], which reads the disk's own
+//! console driver (see that constant); naming a machine overrides it, and the
+//! reason a name is always available is below.  Guessing by *behaviour* is the
+//! mistake this path has already made twice. The sector
 //! step was briefly autodetected by running four candidates and keeping
 //! whichever printed something — and a *wrong* layout that scribbles at a
 //! console beats a right one still loading, so the wrong answer won for five
 //! disks. A console is worse, not better: what a guest polls is exactly as
 //! ambiguous. TDISK04 sits on `IN 04h` forever, but so would any program
 //! waiting on a keyboard that happens to be at `04h` on some *other* machine,
-//! and there is no reply we could send that distinguishes them. So the operator
-//! says which machine, once, and we are simply that machine.
+//! and there is no reply we could send that distinguishes them. So when the
+//! driver does not settle it, the operator says which machine, once, and we
+//! are simply that machine.
 //!
 //! # Where the addresses come from
 //!

@@ -92,7 +92,8 @@ pub struct BankSelect {
     /// Zero until a guest selects otherwise, which is also the power-up state
     /// the manual describes.
     current: usize,
-    /// Banks 1.. , each 64 KB, allocated on first use.
+    /// Banks 1.. , each only the 32 KB banked half (below `COMMON_BASE`),
+    /// allocated on first use.
     ///
     /// Bank 0 is the machine's own memory and is not here: a guest that never
     /// banks must not pay 512 KB for the possibility, and — more importantly —

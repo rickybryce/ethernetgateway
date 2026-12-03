@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **YMODEM send** to a checksum receiver: block 0 and the end-of-batch null
+  block use the trailer the receiver asked for (CRC-16 after `C`, checksum
+  after NAK), and a NAK after block 0 runs the data phase in checksum mode.
+- **Telnet Master/Slave screen:** the restart notice appears only for a role
+  change; master settings say they are live for new relays, and the slave's
+  master host, port, user and password re-register at once. M and U confirm
+  once instead of twice.
+- **CP/M mount (web and desktop):** swapping a drive's image for one that is
+  refused keeps the old image on the drive and in `cpm_mounts`; it used to
+  leave the drive empty.
+- **CP/M mount:** an unprefixed disk whose first four files were erased is
+  recognised; it was refused as "probably not a CP/M disk".
+- **Telnet CP/M wizard:** an unrecognised key on the emulator's DRIVES step
+  stays on the step instead of going back one.
+- **Web browser:** H on the Bookmarks screen returns to the list after the
+  help.
+- **Weather:** an HTTP error from the forecast host is not sent again at
+  once; the MET Norway fallback still applies.
+- **Punter over telnet:** a stalled telnet subnegotiation is treated like any
+  other stalled telnet command, as a pause rather than the sender hanging up.
+- **Startup handover:** if a new copy hits an error while waiting for the
+  running copy to stand down, it withdraws its request, so the running copy
+  keeps serving.
+
 ## [1.1.2] - 2026-12-02
 
 ### Fixed

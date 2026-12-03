@@ -544,7 +544,11 @@ docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0
         assert!(parse_proc_net_route("Iface\tDestination\tGateway\n").is_empty());
         assert!(parse_proc_net_route("").is_empty());
         assert!(parse_proc_net_route("Iface\nnonsense\n").is_empty());
-        assert!(parse_proc_net_route("Iface Dest GW\neth0\tZZZZZZZZ\tQQQQQQQQ\n").is_empty());
+        // A default route whose gateway is not hex: full length, so it reaches
+        // the gateway parse rather than the column-count guard.
+        let junk = "Iface\tDestination\tGateway\n\
+                    eth0\t00000000\tZZZZZZZZ\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert!(parse_proc_net_route(junk).is_empty());
         // A row the kernel would never write, cut short before the Mask: with
         // no mask to read there is no way to tell a default route from a /1,
         // so it is refused rather than guessed at.

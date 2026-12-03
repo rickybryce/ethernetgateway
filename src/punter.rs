@@ -62,11 +62,12 @@
 //! handshake, and the sender finishes by transmitting `S/B` three times.  This
 //! is a *sender* obligation, enforced by `end_off_sender`: a real CCGMS
 //! receiver stalls if fewer than three `S/B` arrive after the final block.
-//! Our own receiver does not mirror that with fixed drain-reads — `end_off_
-//! receiver` runs a tolerant best-effort re-handshake (ACK the final block,
-//! exchange SYN/`S/B`) and any extra `S/B` the peer sends are harmlessly slid
-//! past by `accept_code`'s resync window.  (Do not "fix" the receiver to add
-//! blind drain-reads: they would swallow the next phase's opening signal.)
+//! Our own receiver runs a tolerant best-effort re-handshake in `end_off_
+//! receiver` (ACK the final block, exchange SYN/`S/B`), and after the *last*
+//! phase only it reads the two further `S/B` a CCGMS sender sends.  Left
+//! unread they reached the menu, where the `B` acted as "Back".  It is a
+//! count, and only after the last phase: a drain between phases would
+//! swallow the next phase's opening signal.
 //!
 //! Critically, after the type block CCGMS sends `GOO` **twice** — the block-ack
 //! `GOO` (inside its `recv_block`) and a second `GOO` before the `S/B` — and
@@ -164,14 +165,15 @@ impl Code {
 
 // ─── File type ───────────────────────────────────────────────────────────
 
-/// The one-byte file-type carried by the C1 type block (Phase A).  Matches
-/// Novaterm's directory-entry table (`api/head.src` lines 423-426):
+/// The one-byte file-type carried by the C1 type block (Phase A).  The wire
+/// values, as measured against NovaTerm 9.6c and the CCGMS source (see
+/// `to_byte` for why `head.src`'s name table is *not* the wire order):
 ///
 /// ```text
-/// 0 = PRG     load-address-prefixed Commodore program
-/// 1 = SEQ     flat sequential file
-/// 2 = USR     flat user-defined file
-/// 3 = ---     unknown / none
+/// 0 = ---     unknown / none
+/// 1 = PRG     load-address-prefixed Commodore program
+/// 2 = SEQ     flat sequential file
+/// 3 = USR     flat user-defined file
 /// ```
 ///
 /// CBM filesystems carry this in the directory entry; on Linux we don't have
@@ -431,18 +433,22 @@ struct Tunables {
 impl Tunables {
     fn load() -> Tunables {
         let cfg = config::get_config();
-        // Block size is the *total* block length the user configured; the
-        // payload cap is that minus the 7-byte header.
-        let total = (cfg.punter_block_size as usize).clamp(DATAPOS + 1, MAX_BLOCK);
         Tunables {
             negotiation_timeout: cfg.punter_negotiation_timeout,
             block_timeout: cfg.punter_block_timeout,
             max_retries: cfg.punter_max_retries,
             max_bad_rounds: cfg.punter_max_bad_rounds,
             retry_interval: cfg.punter_negotiation_retry_interval,
-            block_payload: total - DATAPOS,
+            block_payload: block_payload_for(cfg.punter_block_size),
         }
     }
+}
+
+/// The payload cap for a configured block size.  `punter_block_size` is the
+/// *total* block length; the payload is that minus the 7-byte header, with the
+/// total held to `DATAPOS + 1 ..= MAX_BLOCK`.
+fn block_payload_for(configured_total: u16) -> usize {
+    (configured_total as usize).clamp(DATAPOS + 1, MAX_BLOCK) - DATAPOS
 }
 
 // ─── Low-level code I/O ──────────────────────────────────────────────────
@@ -1743,15 +1749,18 @@ mod tests {
 
     #[test]
     fn small_block_size_forces_multiple_payload_blocks() {
-        // block_payload derives from total size; total 47 -> payload 40.
+        // The configured size is the total block; the payload is 7 less.
+        assert_eq!(block_payload_for(47), 40);
+        assert_eq!(block_payload_for(0), 1, "held to one payload byte");
+        assert_eq!(block_payload_for(u16::MAX), MAX_BLOCK - DATAPOS);
         let data: Vec<u8> = (0..100).collect();
-        let blocks = build_data_blocks(&data, 47).unwrap();
+        let blocks = build_data_blocks(&data, block_payload_for(47)).unwrap();
         // 1 header + ceil(100/40)=3 payload blocks = 4.
         assert_eq!(blocks.len(), 4);
         assert!(is_final_block(blocks.last().unwrap()));
     }
 
-    // — File-type mapping (verified against head.src:423-426 prg/seq/usr/---) —
+    // — File-type mapping (wire values measured: PRG 1, SEQ 2, USR 3; see to_byte) —
 
     #[test]
     fn file_type_byte_roundtrips_all_known_types() {

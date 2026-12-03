@@ -120,10 +120,6 @@ pub struct Tarbell {
     chip: Wd1771,
     drives: [Drive; DRIVES],
     selected: u8,
-    /// The extended-command latch, as last strobed.
-    latch: u8,
-    /// Which drive a pending host request is for, since the chip does not know.
-    pending: u8,
     /// The drive a read or write command was issued against, held until it
     /// finishes: a latch strobe between Write Sector and its last byte must
     /// not send the sector to the newly selected drive.
@@ -144,8 +140,6 @@ impl Tarbell {
             chip: Wd1771::new(),
             drives: [Drive { present: false, read_only: true }; DRIVES],
             selected: 0,
-            latch: 0,
-            pending: 0,
             in_flight: None,
             idle_waits: 0,
         }
@@ -182,14 +176,8 @@ impl Tarbell {
         match need {
             Need::None => HostRequest::None,
             Need::Read { track, sector } => match self.offset(track, sector) {
-                Some(offset) if ahead => {
-                    self.pending = drive;
-                    HostRequest::ReadAhead { drive, offset, len: SECTOR_LEN }
-                }
-                Some(offset) => {
-                    self.pending = drive;
-                    HostRequest::Read { drive, offset, len: SECTOR_LEN }
-                }
+                Some(offset) if ahead => HostRequest::ReadAhead { drive, offset, len: SECTOR_LEN },
+                Some(offset) => HostRequest::Read { drive, offset, len: SECTOR_LEN },
                 None => {
                     // A track register written past the disk: no such sector.
                     self.chip.record_not_found();
@@ -197,10 +185,7 @@ impl Tarbell {
                 }
             },
             Need::Write { track, sector } => match self.offset(track, sector) {
-                Some(offset) => {
-                    self.pending = drive;
-                    HostRequest::Write { drive, offset, len: SECTOR_LEN }
-                }
+                Some(offset) => HostRequest::Write { drive, offset, len: SECTOR_LEN },
                 None => {
                     // Not a silent success: the guest is told the write failed.
                     self.chip.record_not_found();
@@ -272,7 +257,6 @@ impl Controller for Tarbell {
                 eprintln!("tarbell ext {value:02x} (fn {:03b})", value & 0b111);
             }
             if value & 0b111 == FN_LATCH {
-                self.latch = value & 0xF0;
                 // Active low: see `LATCH_DRIVE`.
                 self.selected = u8::from(value & LATCH_DRIVE == 0);
                 self.refresh_drive();

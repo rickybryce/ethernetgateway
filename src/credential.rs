@@ -1,9 +1,9 @@
 //! **How the operator's password is stored, and how a login is checked.**
 //!
-//! One home for the rule, because three surfaces authenticate against the
-//! same credential — telnet (`telnet/session.rs`), the SSH server (`ssh.rs`)
-//! and the web config UI (`webserver.rs`) — and a rule written in three
-//! places holds in one.
+//! One home for the rule, because four surfaces authenticate against the
+//! same credential — telnet (`telnet/session.rs`), the SSH server (`ssh.rs`),
+//! the web config UI (`webserver.rs`) and the FTP server (`ftp/session.rs`) —
+//! and a rule written in four places holds in one.
 //!
 //! `egateway.conf`'s `password` may be **either** form:
 //!
@@ -276,10 +276,12 @@ pub(crate) fn verify(stored: &str, supplied: &str) -> bool {
 /// password set", and hashing the empty string would turn "refuse everything"
 /// into a credential someone could actually present.
 ///
-/// Called from the two places an operator's password reaches the config —
+/// Called from the places an operator's password reaches the config —
 /// `config::update_config_values` (telnet and the web UI, which set the
 /// `password` key) and `config::save_config` (the desktop editor and the
-/// first-run wizard, which write the whole struct). **Deliberately not called
+/// first-run wizard, which write the whole struct) — and from the startup
+/// migration in `config::load_or_create_config`, which hashes a cleartext
+/// password left by an older release. **Deliberately not called
 /// from `config::write_config_file`**, the writer both of those funnel into,
 /// because that is also what auto-creates the shipped config: hashing there
 /// would give `Config::default()` a salted value that differs on every write,
@@ -411,7 +413,7 @@ pub(crate) fn verify_cached(stored: &str, supplied: &str) -> bool {
 /// **The KDF never runs on a runtime worker.**
 ///
 /// Every authenticating caller is an async task -- the telnet login, russh's
-/// `auth_password`, the web server's per-request gate -- and a derivation is
+/// `auth_password`, the web server's per-request gate, the FTP `PASS` -- and a derivation is
 /// 237 ms in release and seconds on a Pi or in a debug build. Run inline, that
 /// whole time is a tokio worker doing nothing else, and the same workers drive
 /// the serial pumps and the CP/M speed governor: a burst of logins (or of

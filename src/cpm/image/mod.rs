@@ -470,9 +470,11 @@ fn mount_image_unchecked(
                  has {why} - so writing to it is not safe. If you know the format, \
                  rename it with the prefix to override."
             ),
-            None => "the filename does not say which format this is, so it was \
-                     identified by inspection - rename it with a format prefix to \
-                     allow writing"
+            // Not reached today (Sniffed always carries its reason), but if
+            // it were, this is what it would mean.
+            None => "this image was identified by inspection and its CP/M \
+                     directory did not check out - rename it with a format \
+                     prefix to allow writing"
                 .to_string(),
         }
     } else if host_ro {
@@ -657,14 +659,11 @@ pub fn apply_mount_selection(
                 Err(e) => errors.push(e),
             },
             (_, Some(name)) => {
-                // Replacing one image with another: take the old one off first
-                // so the drive is not briefly holding two.
-                if have.is_some() {
-                    if let Err(e) = unmount_drive(drive0) {
-                        errors.push(e);
-                        continue;
-                    }
-                }
+                // Replacing one image with another is one step, as on the
+                // telnet screen: the registry swaps the slot only once the new
+                // image is accepted.  Unmounting first left the drive empty --
+                // and `cpm_mounts` without it -- whenever the new one was
+                // refused (no CP/M directory, on another drive, being booted).
                 match mount_image(cpm_base, drive0, name) {
                     Ok(n) => notes.push(n),
                     Err(e) => errors.push(e),

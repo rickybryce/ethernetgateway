@@ -1,8 +1,8 @@
 //! How fast a booted guest is allowed to run.
 //!
-//! Nothing paced the CPU before this. The session pump naps when a guest is
-//! *idle* — polling its console for a key it has not been given — but a guest
-//! that is working runs at whatever the host can manage.
+//! Nothing paced the CPU before this. The session pump naps an *idle* guest
+//! with no speed limit — one polling its console for a key it has not been
+//! given — but a guest that is working runs at whatever the host can manage.
 //!
 //! **Two figures, and they are not the same claim.** Stepped in a tight loop with
 //! nothing else to do, this machine manages 21 million instructions a second at
@@ -45,9 +45,10 @@
 //! Not a sleep per instruction, which no operating system's timer granularity
 //! could serve. The guest accrues cycles; those cycles *are* a duration at the
 //! chosen clock; and the pump sleeps whenever the guest has got ahead of the
-//! wall by more than [`SLACK`]. A guest that goes idle and is napped by the
-//! existing idle path simply falls behind and the governor has nothing to do,
-//! which is the right answer rather than a special case.
+//! wall by more than [`SLACK`]. A governed guest is never napped by the idle
+//! path as well: that nap, on top of the governor's own sleeps, measured about
+//! 3.2 MHz at a 4 MHz setting, so the pump naps only a guest with no governor
+//! (see [`Governor::behind`]).
 
 use std::time::Duration;
 

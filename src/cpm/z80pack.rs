@@ -23,7 +23,7 @@
 //!
 //! # The interface
 //!
-//! Seven ports, numbered in *decimal* in the original — which matters, because
+//! Eight ports, numbered in *decimal* in the original — which matters, because
 //! `17` is `0x11` and that is the Altair console's data register:
 //!
 //! | Port | Meaning |

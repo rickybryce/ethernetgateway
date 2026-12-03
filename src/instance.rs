@@ -299,7 +299,19 @@ pub fn request_handover(stop: &AtomicBool) -> std::io::Result<Handover> {
         std::thread::sleep(POLL);
         // An error is not "still held": it is a fault to report now, not to
         // retry for fifteen seconds and then call a timeout.
-        if let Instance::Acquired(lock) = acquire()? {
+        // The request is taken back first if it is still ours: left on disk,
+        // the holder would claim it and stand down while this copy exits on
+        // the error, and nobody would be serving.
+        let got = match acquire() {
+            Ok(got) => got,
+            Err(e) => {
+                if claim_request(&claim) {
+                    clear_request_files();
+                }
+                return Err(e);
+            }
+        };
+        if let Instance::Acquired(lock) = got {
             // Ours now.  Clear the request so our own watcher does not read it
             // as an instruction to stand down the moment it starts.
             clear_request_files();

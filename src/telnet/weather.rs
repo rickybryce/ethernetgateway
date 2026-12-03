@@ -366,8 +366,11 @@ impl TelnetSession {
         Ok(())
     }
 
-    /// GET a URL and read the size-capped body, retrying once on a transient
-    /// transport failure (connect drop, reset).  Returns the body bytes or a
+    /// GET a URL and read the size-capped body, retrying once on a transport
+    /// failure (connect drop, reset, timeout).  An HTTP error status (this
+    /// agent leaves ureq's status-as-error on, so a 4xx/5xx is an `Err`) is
+    /// returned at once: sending a 429 or 403 straight back to the same host
+    /// asks it again for what it just refused.  Returns the body bytes or a
     /// short error string.
     pub(in crate::telnet) fn weather_http_get(agent: &ureq::Agent, url: &str, cap: u64) -> Result<Vec<u8>, String> {
         // MET Norway (the fallback provider) rejects requests without a
@@ -390,6 +393,7 @@ impl TelnetSession {
                         .map_err(|e| e.to_string())?;
                     return Ok(bytes);
                 }
+                Err(e @ ureq::Error::StatusCode(_)) => return Err(e.to_string()),
                 Err(e) => last = e.to_string(),
             }
         }
@@ -446,8 +450,9 @@ impl TelnetSession {
         );
         let wx_bytes = match Self::weather_http_get(&agent, &wx_url, 128 * 1024) {
             Ok(b) => b,
-            // Primary forecast host unreachable — fall back to MET Norway,
-            // reusing the coordinates we already geocoded via Open-Meteo.
+            // Primary forecast host unreachable, or it answered with an HTTP
+            // error (a rate limit, say) — fall back to MET Norway, reusing the
+            // coordinates we already geocoded via Open-Meteo.
             Err(_) => return Self::fetch_weather_metno(&agent, &result),
         };
         let wx: serde_json::Value = serde_json::from_slice(&wx_bytes)

@@ -473,7 +473,10 @@ impl TelnetSession {
                         return Ok(true);
                     }
                 }
-                _ => return Ok(false),
+                // An answer the step does not take (or A with no drive free)
+                // stays on the step, as on MORE DISKS; only Q goes back.
+                Some(_) => {}
+                None => return Ok(false),
             }
         }
     }

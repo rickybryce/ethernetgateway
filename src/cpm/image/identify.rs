@@ -10,8 +10,9 @@
 //! * **Verified** — no token, but the size names exactly one format *and* the
 //!   whole directory holds together as that filesystem.  Mounts read-write.
 //!
-//! * **Sniffed** — the size names a format but the directory does not hold
-//!   together, or several formats fit.  Mounts **read-only**, always.
+//! * **Sniffed** — the size names one format but its directory does not hold
+//!   together.  Mounts **read-only**, always.  (When several formats fit, the
+//!   image is refused as ambiguous instead.)
 //!
 //! # Why the middle one exists
 //!
@@ -63,8 +64,9 @@ pub enum Confidence {
     /// [`directory_is_consistent`], and answering it is better than telling
     /// somebody who dropped a disk in the folder to rename it.
     Verified,
-    /// The size names a format but the directory does not hold together — or
-    /// more than one candidate matched.  Read-only, no exceptions.
+    /// The size names one format but its directory does not hold together.
+    /// Read-only, no exceptions.  (More than one candidate matching is
+    /// [`Unknown::Ambiguous`], a refusal, not this.)
     Sniffed,
 }
 
@@ -425,12 +427,13 @@ mod refusal_tests {
 
 /// Does a plausible CP/M directory sit where `fmt` says one should?
 ///
-/// Only the *first* directory record is examined, and deliberately so.  Sector
-/// skew scatters the rest of the directory among the data sectors, so a linear
-/// scan of what should be "the directory" walks straight into file content and
-/// concludes the disk is corrupt.  Logical sector 0 maps to physical sector 0
-/// under every skew table seen, which makes the first record the one place the
-/// directory is reliably findable before the format is known.
+/// One record is examined: in [`identify`], the first record of the
+/// candidate's de-skewed directory that has any entry in use.  It must not be a
+/// *linear* scan of the image: sector skew scatters the directory among the
+/// data sectors, so reading "the directory" straight through walks into file
+/// content and concludes the disk is corrupt.  The caller reads every record
+/// through the candidate format's own addressing, which is what makes a record
+/// past the first a fair place to look.
 ///
 /// Takes the record itself rather than reading it, so the caller keeps
 /// ownership of the medium and this stays testable without a file.
@@ -475,6 +478,18 @@ pub fn looks_like_directory(record: &[u8; 128]) -> bool {
         live += 1;
     }
     live > 0
+}
+
+/// The first 128-byte record of a de-skewed directory with any entry in use
+/// (an entry is free when its user byte is `E5h`, or it is all zero, the two
+/// spellings [`looks_like_directory`] skips), or `None` if every one is free.
+fn first_used_record(dir: &[u8]) -> Option<&[u8; 128]> {
+    dir.chunks_exact(128)
+        .find(|r| {
+            r.chunks_exact(32)
+                .any(|e| !(e[0] == 0xE5 || (e[0] == 0 && e[1..12].iter().all(|&c| c == 0))))
+        })
+        .and_then(|r| r.try_into().ok())
 }
 
 /// Is every entry in this directory erased — a freshly *formatted* disk?
@@ -739,8 +754,13 @@ where
         if dir.len() < 128 {
             continue;
         }
-        let mut first = [0u8; 128];
-        first.copy_from_slice(&dir[..128]);
+        // The first record that holds anything, not record 0: CP/M reuses the
+        // lowest free slots, so a disk whose first four files were erased has
+        // nothing live in record 0 and its files further on.  `dir` is already
+        // de-skewed by the candidate's own addressing, so a later record is as
+        // reliably directory as the first.  The first *used* record is still
+        // judged strictly, so file data in the directory area fails as before.
+        let first = first_used_record(&dir);
         // A directory with nothing live in it is *also* a CP/M directory — it is
         // a freshly formatted disk, and refusing one as "not a CP/M disk" is
         // wrong. `looks_like_directory` cannot say so on its own, because a
@@ -751,7 +771,7 @@ where
         // a blank we created could not be mounted unless its filename carried a
         // prefix, which `create_blank_image` happens to always add. Rename it and
         // it became unusable.
-        if !looks_like_directory(&first) && !is_erased_directory(&dir) {
+        if !first.is_some_and(looks_like_directory) && !is_erased_directory(&dir) {
             continue;
         }
         matching.push((f, directory_is_consistent(&dir, f)));
@@ -1449,6 +1469,34 @@ mod tests {
         assert!(err.to_string().contains("probably not a CP/M disk"));
         // And it says what to do instead: these disks very often boot.
         assert!(err.to_string().contains("boot disk"));
+    }
+
+    /// CP/M fills the lowest free slots first, so ERA on the first four files
+    /// leaves record 0 with nothing live and the disk's files further on.  The
+    /// directory gate used to look only at record 0 and refused such a disk as
+    /// "probably not a CP/M disk".
+    #[test]
+    fn test_erased_first_slots_do_not_hide_the_directory() {
+        let fmt = by_token("ibm3740").unwrap();
+        let mut dir = vec![0xE5u8; fmt.maxdir as usize * 32];
+        // Record 0: four erased entries, names still in place as ERA leaves them.
+        for (i, name) in [b"OLD1    COM", b"OLD2    COM", b"OLD3    COM", b"OLD4    COM"].iter().enumerate() {
+            dir[i * 32 + 1..i * 32 + 12].copy_from_slice(&name[..]);
+        }
+        dir[128..256].copy_from_slice(&dir_record("STAT    COM"));
+        let id = identify("disk.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| dir.clone()))
+            .expect("a directory past an erased first record was refused");
+        assert_eq!(id.format.token, "ibm3740");
+
+        // The first *used* record is still judged strictly: file data there is
+        // not a directory, however erased the record before it is.
+        let mut data = vec![0xE5u8; fmt.maxdir as usize * 32];
+        for (i, b) in data[128..256].iter_mut().enumerate() {
+            *b = (i % 7) as u8 + 1;
+        }
+        let err = identify("data.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| data.clone()))
+            .unwrap_err();
+        assert!(matches!(err, Unknown::NoDirectory { .. }), "file data passed as a directory: {err:?}");
     }
 
     #[test]

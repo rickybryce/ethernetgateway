@@ -443,7 +443,7 @@ because several images in circulation have one.
         "\
 This is how the disks that are NOT CP/M run: Altair DOS, Altair Disk
 Extended BASIC, Time Sharing BASIC and Hard Disk BASIC all boot, and so
-does CP/M 3.0.  Mounting any of them shows nothing, which is correct — they
+does CP/M 3.0.  Mounting any of them is refused, which is correct — they
 are not CP/M filesystems.  A programs disk (data, with no boot sector) is
 refused.
 
@@ -573,7 +573,7 @@ are sure about was refused, and you want to overrule that.
   as it stands.
 
 Disks that are not CP/M can only be booted, and that is correct rather
-than a fault — mounting one shows no files because there is no CP/M
+than a fault — mounting one is refused because there is no CP/M
 directory in it to read.  In the collections above that means Altair
 DOS, Altair Disk Extended BASIC, Time Sharing BASIC, Hard Disk BASIC,
 the minidisks and the UCSD p-System disks.  Cromemco CDOS is NOT in
@@ -890,7 +890,7 @@ mod generate {
     /// Naming these was the point of the exercise. The old text said
     /// "boots its own operating system" for any disk with no CP/M
     /// filesystem, which flatly claimed a boot for the six that cannot:
-    /// `DISK0B`, `DISK0D`, `DISK0F` and the three `ucsd-*` second disks.
+    /// `DISK0B`, `DISK0D`, `DISK0F` and five `ucsd-*` disks.
     /// Two independent facts had been collapsed into one sentence that only
     /// happened to be right for the disks anyone had tried.
     fn summary(e: &Entry) -> String {
@@ -1261,8 +1261,7 @@ mod generate {
         /// **The marker is the decision, and it must be two readings not one.**
         /// The text this replaced said "boots its own operating system" for any
         /// disk with no CP/M filesystem, which claimed a boot for the eight that
-        /// cannot -- `DISK0B`, `DISK0D`, `DISK0F` and the five `ucsd-*` second
-        /// disks. Sector 0 and the CP/M directory are independent, so all four
+        /// cannot -- `DISK0B`, `DISK0D`, `DISK0F` and five `ucsd-*` disks. Sector 0 and the CP/M directory are independent, so all four
         /// combinations are real and each gets its own answer here.
         #[test]
         fn test_every_entry_says_what_the_disk_can_do() {
@@ -1308,8 +1307,6 @@ mod generate {
             assert!(s.contains("empty CP/M directory"), "{s}");
         }
 
-        /// A system disk that does not boot is a real disk, not a contradiction
-        /// -- `cpm22-2.dsk` carries `CPM64.SYS` beside the BIOS and BOOT
         /// **A disk that needs a monitor ROM says so, and names the setting.**
         ///
         /// The note is the action, not the fact: the file arriving in the ROMs
@@ -1340,6 +1337,8 @@ mod generate {
             assert!(s.contains('\n'), "the note must not run into the summary: {s}");
         }
 
+        /// A system disk that does not boot is a real disk, not a contradiction
+        /// -- `cpm22-2.dsk` carries `CPM64.SYS` beside the BIOS and BOOT
         /// sources and is for *building* a system. So the summary may name the
         /// system, and must not call the disk a system disk.
         #[test]
@@ -1890,8 +1889,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Every format in the table must appear in the readme, because that file
-    /// is the only place an operator learns what to call their image.
     /// **The format list's labels share one column.**  The token column was a
     /// fixed 10 wide, and `cromemcodsdd` is 12, so its label sat out of line.
     #[test]
@@ -1910,6 +1907,8 @@ mod tests {
         assert!(cols.windows(2).all(|w| w[0] == w[1]), "labels at columns {cols:?}");
     }
 
+    /// Every format in the table must appear in the readme, because that file
+    /// is the only place an operator learns what to call their image.
     #[test]
     fn test_readme_documents_every_format() {
         let text = images_readme();
@@ -2100,7 +2099,12 @@ mod tests {
         assert!(text.contains("MOUNTING IS NOT BOOTING"));
         assert!(text.contains("FORMATS YOU CAN MOUNT"));
         assert!(text.contains("ESC twice"), "must say how to get back out");
-        assert!(text.contains("READ-ONLY"), "and that a booted image is protected");
+        // Booted images open writable by default (`cpm_boot_writable`); the
+        // readme said "read-only" for two releases after that stopped being so.
+        assert!(
+            text.contains("WRITABLE unless cpm_boot_writable"),
+            "and that a booted image is written to unless the setting says not"
+        );
     }
 
     /// The readme ships to operators.  Naming the upstream *convention*
@@ -2168,8 +2172,6 @@ mod tests {
         assert!(text.contains("rename"), "must say how to fix it");
     }
 
-    /// Lines must fit a narrow terminal — this file is read over telnet on
-    /// hardware that may be 80 columns, and it is a plain text file besides.
     /// Print the readme exactly as an operator receives it.  Ignored: a
     /// reading aid, not a check — the file is prose and prose is reviewed by
     /// reading it, which is how the stale "not supported" claim was found.
@@ -2179,6 +2181,8 @@ mod tests {
         println!("{}", images_readme());
     }
 
+    /// Lines must fit a narrow terminal — this file is read over telnet on
+    /// hardware that may be 80 columns, and it is a plain text file besides.
     #[test]
     fn test_readme_lines_fit_eighty_columns() {
         for (n, line) in images_readme().lines().enumerate() {
