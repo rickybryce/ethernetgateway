@@ -553,7 +553,7 @@ cmake --version</code></pre>
 
 <p>
 The resulting binary is at <code>target/release/ethernetgateway</code>. The
-first full build pulls a couple of hundred crates and may take 3–8 minutes
+first full build pulls over five hundred crates and may take 3–8 minutes
 depending on your machine; subsequent incremental builds are quick.
 </p>
 
@@ -3765,8 +3765,9 @@ boot &mdash; and carries no boot program of its own. (One of them,
 looked at: it is a full disk of VDM-1 programs, and it is the mount screen that
 wants it, not the boot list.) A fifth used to wait on a video board we did not emulate; it now
 boots and paints its screen in the web UI (&sect;6.4.3).
-Separately, every one of the eleven 4.9&nbsp;MB <code>HDSK*</code> hard-disk
-images boots, as do nine disks in z80pack&rsquo;s own library &mdash; including
+Separately, every one of the seven 4.9&nbsp;MB <code>HDSK*</code> hard-disk
+images boots (Hansel&rsquo;s three and Mike McNeely&rsquo;s four), as do
+twenty-seven disks in z80pack&rsquo;s own libraries &mdash; including
 <strong>MP/M</strong> and <strong>UCSD p-System IV</strong>.
 </p>
 
@@ -5463,8 +5464,10 @@ it later — so one made under settings that have since changed is worse than
 none.  Both ports therefore watch the settings a registration depends on (the
 role, the master's host / port / username / password, and that port's own
 enabled flag, mode, and device path) and re-register within about a second of
-any of them changing, whichever UI made the change.  A serial or server restart
-re-registers too.  Editing something unrelated — a weather location, a
+any of them changing, whichever UI made the change.  (The exception is the role
+itself: a port stops registering as soon as the role is no longer slave, but
+switching a gateway <em>to</em> slave takes a server restart, &sect;9.14.4.)  A
+serial or server restart re-registers too.  Editing something unrelated — a weather location, a
 timeout — deliberately does <em>not</em> disturb a live registration.
 </aside>
 
@@ -5519,11 +5522,17 @@ Only the SSH transport is implemented (<code>relay_transport = ssh</code>).
         refuses to reconnect as a possible MITM and cannot prompt (it is
         headless).  Delete the master's entry from the slave's
         <code>gateway_hosts</code> file to let it re-pin.</li>
-    <li><strong>Role and relay settings apply at server startup.</strong>
-        Changing <code>gateway_role</code> or <code>master_accept_relays</code>
-        (or the slave's master address) takes effect on the next server
-        restart, not live — the telnet Master/Slave screen shows a restart
-        reminder; web/GUI users must restart the server themselves.  An
+    <li><strong>The role applies at server startup.</strong>
+        A change to <code>gateway_role</code> takes effect on the next server
+        restart, not live: a gateway switched to slave does not contact its
+        master until it is restarted.  The telnet Master/Slave screen shows a
+        restart reminder; web/GUI users must restart the server themselves.
+        The other relay settings are live.  A slave that is already relaying
+        re-registers within about a second when its master's host, port,
+        username or password changes (&sect;9.14.3), and a master reads
+        <code>master_accept_relays</code> for every new relay channel, so
+        turning it off refuses new registrations at once (ports already
+        registered stay until they next reconnect).  An
         unrecognized <code>gateway_role</code> or <code>relay_transport</code>
         value (or <code>slave_master_port&nbsp;=&nbsp;0</code>) is silently
         reset to its default.</li>

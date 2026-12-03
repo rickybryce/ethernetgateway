@@ -1352,7 +1352,7 @@
                         <tr><td><code>T</code></td><td>Type</td><td>ACK + X+ + Z</td><td>Field-encoded filename. Server delivers file contents via inverse transfer. Intended for text — sending a binary will spew control bytes to the client's terminal.</td></tr>
                         <tr><td><code>m</code></td><td>Mkdir</td><td>ACK on success, E on failure</td><td><strong>Lowercase</strong> per C-Kermit ckuus7.c:8139. Field-encoded directory name; single component only. E-packet on collision (existing dir) or invalid name.</td></tr>
                         <tr><td><code>d</code></td><td>Rmdir</td><td>ACK on success, E on failure</td><td><strong>Lowercase</strong> — distinct from <code>D</code> (DIR). Removes <em>only</em> empty directories per <code>std::fs::remove_dir</code> semantics; non-empty returns E-packet so the operator clears contents intentionally.</td></tr>
-                        <tr><td><code>I</code></td><td>Logout</td><td>ACK, exit</td><td>What C-Kermit's <code>remote logout</code> sends (<code>setgen('I', …)</code>). Same effect as F/L/B at the gateway. Distinct from the I-<em>packet</em> (TYPE_INIT) which is a different packet type.</td></tr>
+                        <tr><td><code>I</code></td><td>Login (spec); sent empty, a logout</td><td>ACK, exit</td><td>The gateway has no Kermit-level login. An empty G I is what C-Kermit's <code>remote logout</code> sends (<code>setgen('I', …)</code>). Same effect as F/L/B at the gateway. Distinct from the I-<em>packet</em> (TYPE_INIT) which is a different packet type.</td></tr>
                         <tr><td><code>X</code></td><td>Exit</td><td>ACK, exit</td><td>What C-Kermit's <code>remote exit</code> sends. Same effect as F/L/B/I at the gateway.</td></tr>
                         <tr><td>other</td><td>(unsupported)</td><td>E-packet</td><td>Per spec §6, unsupported subcommands return an explicit refusal so the peer's UI surfaces a real error. Pre-2026-05 builds silently ACKed and looked like phantom successes.</td></tr>
                     </tbody>
@@ -1578,7 +1578,7 @@ docs         &lt;dir&gt;</span>
 
                 <div class="callout callout-info">
                     <strong>Test coverage:</strong>
-                    The Kermit module ships with 920+ unit tests covering every
+                    The Kermit module ships with close to 300 unit tests covering every
                     spec-defined packet type, capability negotiation, all 7 typed
                     A-packet sub-attributes, RESEND edge cases, locking-shift
                     round-trips, server-mode dispatch, client-mode primitives,

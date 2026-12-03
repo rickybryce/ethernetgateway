@@ -373,7 +373,7 @@ CFGCPY: LD      A,(HL)          ; LDIR by hand: the 8080 has no block move,
         # of it - all three callers read carry as "not a Z180" and take the
         # path they already had for a plain Z80.
         """ISZ180: LD      BC,0202H
-        DB      0EDH,4CH        ; MLT BC on a Z180; no-op on a Z80
+        DB      0EDH,4CH        ; MLT BC on a Z180; NEG on a Z80
         LD      A,B
         OR      A
         JP      NZ,ISZNOT       ; B still 2: not a Z180

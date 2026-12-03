@@ -1092,12 +1092,12 @@ ASCPAT: LD      A,(PCHAN)
 ; whatever an undefined opcode leaves behind.  Better to know first.
 ;
 ; MLT is the convenient test: on a Z180, ED 4C multiplies B by C into BC;
-; on a Z80 that opcode is undefined and behaves as a two-byte no-op, so
-; BC comes back untouched.  2 x 2 = 4 separates the two with no side
-; effects on either.
+; on a Z80 that opcode is an undocumented duplicate of NEG, so A is
+; negated and BC comes back untouched.  2 x 2 = 4 separates the two; A is
+; reloaded straight after, so the NEG does no harm.
 ;-----------------------------------------------------------------------
 ISZ180: LD      BC,0202H
-        DB      0EDH,4CH        ; MLT BC on a Z180; no-op on a Z80
+        DB      0EDH,4CH        ; MLT BC on a Z180; NEG on a Z80
         LD      A,B
         OR      A
         JR      NZ,ISZNOT       ; B still 2: not a Z180
