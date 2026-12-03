@@ -589,6 +589,12 @@ sudo install -d -m 0750 -o ethernetgateway -g ethernetgateway \
 # Install the binary
 sudo install -m 0755 target/release/ethernetgateway /usr/local/bin/
 
+# Start headless: no GUI window for a service (see below)
+sudo -u ethernetgateway install -d -m 0700 \
+             /var/lib/ethernetgateway/ethernetgateway-data
+echo 'enable_console = false' | sudo -u ethernetgateway tee \
+             /var/lib/ethernetgateway/ethernetgateway-data/egateway.conf
+
 # Install and enable the unit
 sudo install -m 0644 contrib/systemd/ethernetgateway.service \
              /etc/systemd/system/
@@ -597,6 +603,17 @@ sudo systemctl enable --now ethernetgateway.service
 
 # Watch the log
 journalctl -u ethernetgateway -f</code></pre>
+
+<p>
+A service has no desktop to open a window on, so the one-line
+<code>egateway.conf</code> above sets <code>enable_console&nbsp;=&nbsp;false</code>
+before the first start. The gateway fills in every other key with its default on
+that start (&sect;3). Without it, every start tries to open the GUI first; the
+server carries on headless when it cannot, but the attempt is wasted and fills
+the log (&sect;4). An existing install can make the same change in
+<code>/var/lib/ethernetgateway/ethernetgateway-data/egateway.conf</code>, then
+<code>sudo systemctl restart ethernetgateway</code>.
+</p>
 
 <p>
 The unit ships with defensive hardening: <code>NoNewPrivileges</code>,
