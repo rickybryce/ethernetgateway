@@ -1840,7 +1840,7 @@ insights.
 ## GNU General Public License v3.0 or later (GPL-3.0-or-later)
 
 Used by:
-- [ethernetgateway 1.1.2](https://github.com/rickybryce/ethernetgateway)
+- [ethernetgateway 1.1.3](https://github.com/rickybryce/ethernetgateway)
 
 ```
                     GNU GENERAL PUBLIC LICENSE
