@@ -12347,11 +12347,16 @@ mod tests {
 
     /// **Two names that differ only in case are not guessed between.**
     /// DELETE took whichever the directory listed first.
+    ///
+    /// On a case-insensitive filesystem (macOS, Windows) the second write
+    /// is the first file again, so there is one file and nothing ambiguous:
+    /// there the DELETE must succeed.
     #[tokio::test]
     async fn test_client_delete_refuses_an_ambiguous_name() {
         let dir = client_scratch_dir("delete_ambiguous");
         std::fs::write(dir.join("report.txt"), b"a").unwrap();
         std::fs::write(dir.join("Report.txt"), b"b").unwrap();
+        let two_files = std::fs::read_dir(&dir).unwrap().count() == 2;
         let dir_str = dir.to_str().unwrap().to_string();
         let cleanup = dir.clone();
 
@@ -12363,8 +12368,14 @@ mod tests {
         })
         .await;
         let both = dir.join("report.txt").exists() && dir.join("Report.txt").exists();
+        let left = std::fs::read_dir(&dir).unwrap().count();
         let _ = std::fs::remove_dir_all(&cleanup);
 
+        if !two_files {
+            client_result.expect("DELETE of the one file a case-insensitive filesystem holds");
+            assert_eq!(left, 0, "the file is still there");
+            return;
+        }
         let err = client_result.expect_err("an ambiguous DELETE succeeded");
         assert!(err.contains("Ambiguous"), "told something other than ambiguous: {err}");
         assert!(both, "one of the two was deleted");
