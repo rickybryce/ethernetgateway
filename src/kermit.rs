@@ -4515,9 +4515,10 @@ async fn kermit_receive_committing(
                 }
                 // An F name is stored under the saver's strict ruleset
                 // (`[A-Za-z0-9._-]`): any other character becomes `_`, a
-                // long name is shortened, and the ACK says so.  Protocol Manual §3.5: the receiver
-                // "cannot depend upon the sender" to send names in normal
-                // form "and should still take precautions"; §3: the F's ACK
+                // long name is shortened, and the ACK says so.  Protocol
+                // Manual §3.5: the receiver "cannot depend upon the sender"
+                // to send names in normal form "and should still take
+                // precautions"; §3: the F's ACK
                 // "may contain the name under which the receiver will store
                 // the file".  A refusal is an E packet, which ends the whole
                 // batch, so `temp#1.bin` in a `send *` -- or our own server

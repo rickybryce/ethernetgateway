@@ -434,15 +434,17 @@ impl TelnetSession {
     ) -> Result<String, SaveError> {
         const MAX_TRIES: u32 = 100_000;
         // Four Kermit server paths (serial port, ATDT KERMIT, relay, TCP
-        // server) save through here with the sender's name as sent, so on
-        // **Windows** `NUL` or `COM1.TXT` opened the device and `FOO.` was
-        // another name for `FOO`.  Converted there, and only there: on other
-        // hosts those are ordinary names -- Kermit-80's `CON.ASM` renamed
-        // `_CON.ASM` broke the peer's own later `get CON.ASM`, and a resume
-        // looking for its partial under the name as sent.  Kermit's own rule
-        // already refused anything worse.  (The Upload menu converts before
-        // it gets here, on every host, by `validate_new_name`'s rule for a
-        // name being created; nothing fetches a menu upload back by name.)
+        // server) save through here with the sender's name as sent whenever
+        // `validate_filename` takes it, so on **Windows** `NUL` or `COM1.TXT`
+        // opened the device and `FOO.` was another name for `FOO`.  Converted
+        // there, and only there: on other hosts those are ordinary names --
+        // Kermit-80's `CON.ASM` renamed `_CON.ASM` broke the peer's own later
+        // `get CON.ASM`, and a resume looking for its partial under the name
+        // as sent.  A name `validate_filename` refuses was already converted
+        // by the Kermit receiver at the F packet.  (The Upload menu converts
+        // before it gets here, on every host, by `validate_new_name`'s rule
+        // for a name being created; nothing fetches a menu upload back by
+        // name.)
         let converted = if cfg!(windows) {
             match Self::safe_upload_name(filename) {
                 Some(c) => c,
