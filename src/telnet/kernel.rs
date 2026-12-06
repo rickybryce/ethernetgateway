@@ -6,7 +6,7 @@
 //! Presents the configured `transfer_dir` as drive **A:** and gives a
 //! logged-in telnet/SSH user a CP/M CCP-style `A>` prompt with resident
 //! file-management commands (DIR, TYPE, ERA, REN, COPY, MOVE, MKDIR,
-//! RMDIR, CD, PWD, STAT, DUMP, HELP).  Everything is implemented purely
+//! RMDIR, CD, PWD, STAT, DUMP, FIND/WHERE, CLS, VER, HELP).  Everything is implemented purely
 //! in Rust over the host filesystem; there is **no** Z80 / BDOS / BIOS
 //! emulation and **no** `.COM` execution — that is the separate CP/M
 //! emulator (`cpm_emu.rs`), which runs real `.COM` software on an emulated
@@ -459,6 +459,24 @@ impl TelnetSession {
         Some(real)
     }
 
+    /// Whether any of `comps`, walked down from `base`, is a symbolic link.
+    ///
+    /// **The shell does not follow links, anywhere.**  DIR never listed one
+    /// (a link is neither a file nor a folder to `DirEntry::metadata`) and
+    /// FIND skips them, but the commands that take a name followed them to
+    /// the target: `ERA LINK` deleted the file it pointed at, and `REN`,
+    /// which the help calls in-place, moved that file out of its own folder.
+    /// A name DIR cannot show is now one no command can reach.  Links out of
+    /// the transfer folder were already refused by the canonical prefix check;
+    /// this is about the ones that stay inside it.
+    fn cpm_crosses_symlink(base: &std::path::Path, comps: &[String]) -> bool {
+        let mut cur = base.to_path_buf();
+        comps.iter().any(|c| {
+            cur.push(c);
+            std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink())
+        })
+    }
+
     /// Resolve a directory operand to a canonicalized absolute path that is
     /// verified to exist inside the jail.  Component matching is
     /// case-insensitive (see `cpm_real_components`).  Used by CD and as the
@@ -468,6 +486,9 @@ impl TelnetSession {
         let cfg = config::get_config();
         let base = std::fs::canonicalize(&cfg.transfer_dir).map_err(|_| "Access denied.")?;
         let real = Self::cpm_real_components(&base, &comps).ok_or("No such directory.")?;
+        if Self::cpm_crosses_symlink(&base, &real) {
+            return Err("No such directory.");
+        }
         let mut abs = base.clone();
         for c in &real {
             abs.push(c);
@@ -485,8 +506,9 @@ impl TelnetSession {
     /// Resolve a file operand that must already exist, to a canonicalized
     /// absolute path verified inside the jail and confirmed to be a regular
     /// file.  The directory portion and the filename are both matched
-    /// case-insensitively (CP/M semantics); the full path is canonicalized,
-    /// so a symlink leaf pointing outside the jail is still rejected.
+    /// case-insensitively (CP/M semantics).  A symbolic link is not a file
+    /// here (`cpm_crosses_symlink`), and the full path is canonicalized and
+    /// checked against the jail as well.
     fn cpm_existing_file(&self, operand: &str) -> Result<PathBuf, &'static str> {
         let (dir_part, leaf) = Self::cpm_split_leaf(operand);
         if leaf.is_empty() {
@@ -499,6 +521,9 @@ impl TelnetSession {
         let real = Self::cpm_real_components(&dir, std::slice::from_ref(&leaf_owned))
             .ok_or("File not found.")?;
         let path = dir.join(&real[0]);
+        if Self::cpm_crosses_symlink(&dir, &real) {
+            return Err("File not found.");
+        }
         let cfg = config::get_config();
         let base = std::fs::canonicalize(&cfg.transfer_dir).map_err(|_| "Access denied.")?;
         let canon = std::fs::canonicalize(&path).map_err(|_| "File not found.")?;
@@ -1322,6 +1347,13 @@ impl TelnetSession {
             }
             let mut copied = 0u64;
             for (name, _) in &matches {
+                // Asked again per file: one check before a loop of 8 MB
+                // copies let the loop itself fill the disk.
+                if Self::is_disk_full() {
+                    return self
+                        .cpm_err(&format!("Disk space is low; {} copied.", copied))
+                        .await;
+                }
                 // Skipped like any other existing destination -- see
                 // `cpm_name_taken`.
                 if Self::cpm_name_taken(&dst_dir, name, None) {

@@ -153,7 +153,14 @@ fn nonbooting_table() -> &'static std::collections::HashMap<(u64, &'static str),
 ///
 /// Cached on the file's identity like [`image_can_boot`], because the desktop
 /// panel asks this while redrawing and a 4.9 MB hard disk is not free to hash.
+#[cfg(test)]
 pub fn measured_not_booting(path: &std::path::Path) -> Option<&'static str> {
+    measured_not_booting_from(path, None)
+}
+
+/// [`measured_not_booting`], hashing `bytes` -- the image as the caller has
+/// already read it -- rather than reading the file a second time.
+fn measured_not_booting_from(path: &std::path::Path, bytes: Option<&[u8]>) -> Option<&'static str> {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
 
@@ -173,9 +180,11 @@ pub fn measured_not_booting(path: &std::path::Path) -> Option<&'static str> {
     if let Some(hit) = cache.lock().ok().and_then(|c| c.get(&key).copied()) {
         return hit;
     }
-    let verdict = std::fs::read(path)
-        .ok()
-        .and_then(|bytes| table.get(&(len, super::fetch::sha256(&bytes).as_str())).copied());
+    let lookup = |bytes: &[u8]| table.get(&(len, super::fetch::sha256(bytes).as_str())).copied();
+    let verdict = match bytes {
+        Some(b) if b.len() as u64 == len => lookup(b),
+        _ => std::fs::read(path).ok().and_then(|b| lookup(&b)),
+    };
     if let Ok(mut c) = cache.lock() {
         if c.len() >= 512 {
             c.clear();
@@ -223,7 +232,7 @@ pub(crate) fn will_not_boot_here(path: &std::path::Path) -> Option<String> {
 /// [`image_can_boot`]'s own comment exists to watch, and the fix is a seam
 /// rather than a second copy of the rule.
 fn why_not_from(path: &std::path::Path, bytes: &[u8]) -> Option<String> {
-    if let Some(why) = measured_not_booting(path) {
+    if let Some(why) = measured_not_booting_from(path, Some(bytes)) {
         return Some(why.to_string());
     }
     super::detect::image_drives_imsai_fif(bytes)

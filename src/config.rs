@@ -5184,7 +5184,7 @@ pub fn try_load_dialup_mappings() -> Result<Vec<DialupEntry>, std::io::Error> {
             host: "telnetbible.com".into(),
             port: 6400,
         }];
-        save_dialup_mappings(&defaults);
+        let _ = save_dialup_mappings(&defaults);
         glog!("Created default dialup mapping: {}", DIALUP_FILE);
         return Ok(defaults);
     }
@@ -5234,11 +5234,14 @@ fn parse_dialup_mappings(content: &str) -> Vec<DialupEntry> {
     entries
 }
 
-/// Save all dialup mappings to `dialup.conf`.
-pub fn save_dialup_mappings(entries: &[DialupEntry]) {
-    if let Err(e) = write_dialup_file(DIALUP_FILE, entries) {
+/// Save all dialup mappings to `dialup.conf`.  Logged here; returned so a
+/// screen that says "saved" can say otherwise when it was not.
+pub fn save_dialup_mappings(entries: &[DialupEntry]) -> std::io::Result<()> {
+    let written = write_dialup_file(DIALUP_FILE, entries);
+    if let Err(e) = &written {
         glog!("Warning: could not write {}: {}", DIALUP_FILE, e);
     }
+    written
 }
 
 /// Write the mapping file at `path`, atomically and owner-only.

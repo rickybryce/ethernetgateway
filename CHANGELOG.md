@@ -42,6 +42,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Startup handover:** if a new copy hits an error while waiting for the
   running copy to stand down, it withdraws its request, so the running copy
   keeps serving.
+- **Kermit:** a file name containing `#`, `~` or `&` arrives unchanged. The
+  F packet now quotes the name like data, because every receiver decodes it;
+  `temp#1.bin` used to arrive as `temp1.bin`.
+- **Kermit receive:** a file name the gateway cannot hold (`temp#1.bin`,
+  `My File.txt`) is stored converted, as YMODEM and ZMODEM store it
+  (`temp_1.bin`, `My_File.txt`), and the ACK to the F packet tells the sender
+  the stored name. It used to be refused with an E packet, which ended the
+  whole batch. Only a name with no letter or digit is still refused.
+- **Kermit:** `kermit_packet_timeout` takes effect when the peer's Send-Init
+  asks for no timeout (TIME 0). That case used to get 1 second, and the
+  setting did nothing.
+- **Kermit:** with long packets off, the gateway stays within classic
+  94-byte packets even when the peer advertises long ones.
+- **Kermit server:** REMOTE DELETE, RENAME and TYPE find a name regardless
+  of case, as GET does, so a CP/M client can delete the file it just
+  fetched.
+- **CP/M modem:** BUSY and NO ANSWER are reported from ATX3 up and are NO
+  CARRIER below that, as on the serial ports. Result codes use S3/S4 as
+  their line endings, and the escape character is S2 (none above 127).
+- **FTP:** a rename onto a name another session is still uploading is
+  refused as busy. It used to succeed, and the finished upload then
+  replaced the renamed file. STOU with a taken 63- or 64-character name
+  now finds a free name instead of answering "Already exists".
+- **FTP, telnet and Kermit listeners:** after an accept error, the listener
+  waits 100 ms before trying again, as SSH does, instead of spinning a core
+  (for example when out of file descriptors).
+- **Help pages and the Gateway Shell's `--More--`:** one Enter from a
+  client that sends CR LF moves one page, not two.
+- **Gateway bridges:** a peer that trickles a telnet subnegotiation can no
+  longer hold the prompt for minutes after a bridge ends; the leftover
+  command gets one second in total.
+- **Serial dialup mappings:** Add takes a host typed as `host:port`, and
+  refuses a number the dialler could never match or the gateway's own
+  number. Add and Delete report a failed write instead of saying "saved".
+  Long device paths and hosts no longer wrap on a C64.
+- **Power page:** sessions from one address take turns at the sudo
+  password, so parking several sessions at the prompt no longer gets more
+  than three guesses. A refusal is shown on a clear screen, so it fits.
+- **Gateway Shell:** a wildcard COPY checks free disk space before each
+  file, not just once.
+- **Gateway Shell:** symbolic links are not followed by any command. DIR
+  already hid them and FIND skipped them, but ERA, REN, MOVE, COPY, TYPE,
+  DUMP, STAT and CD followed a link inside the transfer folder to its
+  target, so `ERA` on a link deleted the file it pointed at.
+- **Kermit server:** saving an uploaded file no longer blocks the worker
+  thread it runs on, so a large upload no longer pauses other sessions.
+- **CP/M mount (telnet):** the unmount list fits an 80-column terminal that
+  wraps at its last column. The download offer mentions the monitor ROMs
+  only when one is actually missing.
+- **CP/M printer (ODT):** the space between two underlined words is no
+  longer underlined.
+- **CP/M (telnet):** the first check of a boot image after a restart runs on
+  a blocking thread, so it no longer stalls other sessions.
 
 ## [1.1.2] - 2026-12-02
 

@@ -59,7 +59,9 @@ pub(in crate::telnet) fn numeric_confirmation_lines(
 /// screen has.
 ///
 /// Resolves once per screen draw — see [`crate::cpm::boot::boot_target`], which
-/// is two syscalls. These screens redraw on a keypress, so that is nothing.
+/// is two syscalls and a cache hit once warmed; the async screens that call
+/// this warm it first with `boot_target_off_runtime`, because the first call
+/// for an image reads the whole of it.
 ///
 /// The argument order is [`crate::cpm::boot::boot_target`]'s, deliberately:
 /// this takes the same two strings and hands them straight on, and two
@@ -690,6 +692,9 @@ impl TelnetSession {
     pub(in crate::telnet) async fn cpm_settings(&mut self) -> Result<(), std::io::Error> {
         loop {
             let cfg = config::get_config();
+            // Warms `cpm_runs_row`'s lookup off the runtime -- see
+            // `boot_target_off_runtime`.
+            Self::boot_target_off_runtime().await;
 
             self.clear_screen().await?;
             let sep = self.separator();
@@ -1618,6 +1623,9 @@ impl TelnetSession {
     pub(in crate::telnet) async fn cpm_boot_settings(&mut self) -> Result<(), std::io::Error> {
         loop {
             let cfg = config::get_config();
+            // Warms `cpm_runs_row`'s lookup off the runtime -- see
+            // `boot_target_off_runtime`.
+            Self::boot_target_off_runtime().await;
 
             self.clear_screen().await?;
             let sep = self.separator();

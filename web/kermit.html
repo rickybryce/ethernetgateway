@@ -1137,9 +1137,14 @@
                 <div class="cat">F &mdash; File header</div>
                 <p>
                     Names the file the sender is about to deliver. The
-                    payload is the filename, plain (un-quoted) — most
-                    implementations don't escape it because filenames
-                    rarely contain QCTL or control bytes. In a multi-file
+                    payload is the filename, control-quoted like any data
+                    field, so a <code>#</code> in a name goes out as
+                    <code>##</code>. A name the gateway cannot hold (anything
+                    beyond letters, digits, <code>.</code>, <code>-</code>,
+                    <code>_</code>) is stored with <code>_</code> in place of
+                    the rest &mdash; <code>temp#1.bin</code> as
+                    <code>temp_1.bin</code> &mdash; and the gateway's ACK to
+                    the F carries the stored name, as spec &sect;3 allows. In a multi-file
                     batch, each file gets its own F between the initial S
                     and the closing B; the receiver opens a new output
                     file each time.
@@ -1219,8 +1224,7 @@
                 <p>
                     Fatal abort. Payload is a human-readable error message,
                     control-quoted. Sent in either direction when something
-                    irrecoverable happens (filename refused for
-                    path-traversal, file too large, host commands disabled,
+                    irrecoverable happens (a filename with no letter or digit, file too large, host commands disabled,
                     peer abort). The recipient of an E does <em>not</em>
                     reply — per spec, ACKing an E risks an error loop. The
                     session ends silently after the receiver logs the
@@ -1460,7 +1464,7 @@
                     </thead>
                     <tbody>
                         <tr><td><code>kermit_negotiation_timeout</code></td><td>300</td><td>Seconds for the Send-Init handshake.</td></tr>
-                        <tr><td><code>kermit_packet_timeout</code></td><td>10</td><td>Per-packet read deadline after Send-Init.</td></tr>
+                        <tr><td><code>kermit_packet_timeout</code></td><td>10</td><td>Per-packet read deadline after Send-Init, when the peer's TIME is 0 (otherwise the peer's TIME applies).</td></tr>
                         <tr><td><code>kermit_idle_timeout</code></td><td>300</td><td>Seconds the gateway's <em>server-mode</em> dispatch waits between commands from the peer before sending an "idle timeout" E-packet and disconnecting.  Set to <code>0</code> to disable — server idles indefinitely.</td></tr>
                         <tr><td><code>kermit_max_retries</code></td><td>5</td><td>Maximum NAK / timeout retries per packet before giving up.</td></tr>
                         <tr><td><code>kermit_max_packet_length</code></td><td>4096</td><td>MAXL we advertise (10..=9024). Higher = more throughput, more retransmit cost on a flaky line.</td></tr>

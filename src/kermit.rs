@@ -26,11 +26,17 @@
 //!   binary semantics — no NVT CR-NUL stuffing).  Kermit re-syncs on the
 //!   SOH/MARK and counts LEN, so a literal CR terminator needs no stuffing.
 //!
-//! Public surface (used by `telnet.rs`):
-//! - [`kermit_receive`] — read one or more files from the peer (upload).
-//! - `kermit_send` — send one or more files to the peer (download).
-//! - `kermit_server` — idle as a Kermit server until the peer sends
-//!   commands (file uploads, downloads, generic commands).
+//! Public surface (used by `telnet/transfer.rs`, `serial.rs` and `relay.rs`):
+//! - `kermit_receive_in` — read one or more files from the peer (upload)
+//!   into the caller's folder.
+//! - `kermit_send_with_starting_seq` — send one or more files to the peer
+//!   (download).
+//! - `kermit_server_with_outcome` / `kermit_server_with_outcome_in` — idle
+//!   as a Kermit server until the peer sends commands (file uploads,
+//!   downloads, generic commands).
+//!
+//! `kermit_receive`, `kermit_send` and `kermit_server` are the test-only
+//! shorthands for these.
 //!
 //! Within a session we auto-detect the peer's flavor (C-Kermit, G-Kermit,
 //! Kermit-86, C64-Kermit, etc.) from its Send-Init parameters; flavor is
@@ -911,6 +917,25 @@ fn max_payload_for(session: &Capabilities) -> usize {
     (session.maxl as usize).saturating_sub(header_overhead)
 }
 
+/// A file header's name, quoted like data and cut to what one packet holds.
+///
+/// Quoting can double a byte (a `#`, a control) or triple it (an 8-bit byte
+/// under QBIN), so a name that fit raw can overrun a classic 94-byte packet --
+/// and `build_packet` would then send the extended form to a peer that never
+/// agreed to it.  Characters come off the end until the quoted name fits,
+/// never splitting one.  Only an absurd name is ever cut: the room is about
+/// 90 bytes and names here are at most 64.
+fn encoded_header_name(name: &str, q: Quoting, room: usize) -> Vec<u8> {
+    let mut end = name.len();
+    loop {
+        let encoded = encode_data(&name.as_bytes()[..end], q);
+        if encoded.len() <= room || end == 0 {
+            return encoded;
+        }
+        end = name[..end].char_indices().next_back().map_or(0, |(i, _)| i);
+    }
+}
+
 /// Fail-fast backstop for D-packet body size after `encode_data`.  The
 /// chunk-size math uses `QUOTING_HEADROOM` to reserve worst-case
 /// expansion room, but adversarial all-control-byte input can still
@@ -1546,9 +1571,21 @@ pub(crate) fn intersect_capabilities(ours: &Capabilities, theirs: &Capabilities)
         }
     };
     Capabilities {
-        // Sender (us) honors peer's MAXL.
-        maxl: theirs.maxl.min(ours.maxl).max(MIN_PACKET_LEN as u16),
-        time: theirs.time.max(1),
+        // Sender (us) honors peer's MAXL -- and a peer that advertised long
+        // packets has its MAXLX here, so without both sides agreeing to long
+        // packets it is cut back to the classic 94: `kermit_long_packets=off`
+        // has to keep the extended form off the wire whatever the peer offers.
+        maxl: if ours.long_packets && theirs.long_packets {
+            theirs.maxl.min(ours.maxl)
+        } else {
+            theirs.maxl.min(ours.maxl).min(CLASSIC_MAX_PACKET_LEN as u16)
+        }
+        .max(MIN_PACKET_LEN as u16),
+        // Kept as sent: 0 is the peer's "no preference", and
+        // `effective_packet_timeout` turns it into `kermit_packet_timeout`
+        // (floored at 1 s).  Raising it to 1 here made that fallback, and the
+        // setting with it, unreachable.
+        time: theirs.time,
         npad: theirs.npad,
         padc: theirs.padc,
         eol: theirs.eol,
@@ -1869,6 +1906,22 @@ async fn send_nak(
 fn wrap_send_err(context: &str, inner: String) -> String {
     let detail = inner.strip_prefix("Kermit: ").unwrap_or(&inner);
     format!("Kermit send {}: {}", context, detail)
+}
+
+/// Run a per-file commit hook where its disk write cannot stall other sessions.
+///
+/// Every production hook saves the file with blocking `std::fs` -- up to
+/// `MAX_FILE_SIZE`, 8 MiB -- and it has to finish before the Z is ACKed, so it
+/// cannot be deferred.  It borrows the caller's state, so it cannot move to
+/// `spawn_blocking` either.  `block_in_place` is the tool for exactly that: the
+/// runtime hands this worker's other tasks to the rest and the write runs
+/// here.  It panics on a current-thread runtime (the unit tests), where there
+/// are no other workers to hand anything to, so there the hook runs as it is.
+fn commit_off_worker<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
+        _ => f(),
+    }
 }
 
 /// Per-packet retransmit/read timeout *after* Send-Init completes.
@@ -2711,17 +2764,20 @@ async fn kermit_send_impl(
                 f.data.len()
             );
         }
-        // F-packet (filename, plain — not encoded through quoting).
+        // F-packet: the file name, encoded like any data.  Every receiver
+        // decodes it -- ours does, and so does C-Kermit -- so sent raw, a `#`,
+        // `~` or `&` in the name arrived changed (`temp#1.bin` as `temp1.bin`).
         // Switch to X (TEXT header) for G-text replies — Frank da Cruz
         // §5.3 says the receiver should display, not save, anything
         // introduced by an X header.
         let header_type = if text_response { TYPE_TEXT } else { TYPE_FILE };
+        let header_name = encoded_header_name(f.name, send_q, max_payload_for(&session));
         let _ = send_and_await_ack(
             reader,
             writer,
             header_type,
             seq,
-            f.name.as_bytes(),
+            &header_name,
             session.chkt,
             session.npad,
             session.padc,
@@ -3954,11 +4010,12 @@ pub(crate) async fn kermit_receive(
 }
 
 /// Same as `kermit_receive` but accepts an optional pre-read S packet.
-/// Used by `kermit_server` after it dispatches on a peer-supplied S:
-/// the server-mode dispatcher has already consumed the S off the wire,
-/// so the receiver can't read it again.  When `init_pkt` is `Some`,
-/// `expected_seq` is derived from its seq (+1 mod 64) so the rest of
-/// the receive flow lines up regardless of where S was in the stream.
+/// Used by the client side (`kermit_client_get`) once the server's S has
+/// been read off the wire, so the receiver can't read it again.  (The
+/// server's own S dispatch goes through `kermit_receive_committing`.)
+/// When `init_pkt` is `Some`, `expected_seq` is derived from its seq
+/// (+1 mod 64) so the rest of the receive flow lines up regardless of
+/// where S was in the stream.
 pub(crate) async fn kermit_receive_with_init(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -4456,23 +4513,39 @@ async fn kermit_receive_committing(
                         fname
                     );
                 }
-                // Refuse names that won't survive the saver's strict
-                // ruleset (`[A-Za-z0-9._-]`) up front rather than
-                // accepting the upload, consuming all the D-packets,
-                // and silently dropping at save time.  C-Kermit's
-                // default `set file names converted` produces names
-                // that pass; a sender insisting on a literal name
-                // with spaces / parens / unicode hits this and gets
-                // a clean refusal it can show the user, instead of
-                // a successful-looking transfer that vanished.
+                // An F name is stored under the saver's strict ruleset
+                // (`[A-Za-z0-9._-]`): any other character becomes `_`, a
+                // long name is shortened, and the ACK says so.  Protocol Manual §3.5: the receiver
+                // "cannot depend upon the sender" to send names in normal
+                // form "and should still take precautions"; §3: the F's ACK
+                // "may contain the name under which the receiver will store
+                // the file".  A refusal is an E packet, which ends the whole
+                // batch, so `temp#1.bin` in a `send *` -- or our own server
+                // answering a GET, which sends names as they are -- stopped
+                // every file after it.  What has nothing usable left once
+                // converted (no letter or digit) is refused here, before any
+                // D packet, rather than saved and dropped.
                 //
                 // Only applies to F-packet headers (save-to-disk).
                 // X-packet bodies (text-for-display per da Cruz §5.3
                 // — `remote dir`, `remote help`, etc.) carry synthetic
                 // names that legitimate third-party Kermit servers
-                // emit with spaces or punctuation; refusing those
-                // would break interop on text-display replies that
-                // never touch disk.
+                // emit with spaces or punctuation; refusing or renaming
+                // those would change text-display replies that never
+                // touch disk.
+                let sent_name = fname.clone();
+                // Converted only when it would be refused: a name the saver
+                // takes as sent (`CON.ASM` from a Kermit-80, on a host where
+                // that is no device) is kept exactly as it was.  The
+                // conversion is ZMODEM's (`safe_upload_name`), so an upload's
+                // name comes out the same whichever protocol carried it.
+                let fname = if pkt.kind == TYPE_FILE
+                    && crate::telnet::TelnetSession::validate_filename(&fname).is_err()
+                {
+                    crate::telnet::TelnetSession::safe_upload_name(&fname).unwrap_or(fname)
+                } else {
+                    fname
+                };
                 if pkt.kind == TYPE_FILE {
                     if let Err(reason) =
                         crate::telnet::TelnetSession::validate_filename(&fname)
@@ -4490,7 +4563,7 @@ async fn kermit_receive_committing(
                         .await?;
                         return Err(format!(
                             "Kermit recv: refused filename '{}': {}",
-                            fname, reason
+                            sent_name, reason
                         ));
                     }
                 }
@@ -4546,7 +4619,7 @@ async fn kermit_receive_committing(
                     }
                 }
                 received.push(KermitReceive {
-                    filename: fname,
+                    filename: fname.clone(),
                     data: Vec::new(),
                     declared_size: None,
                     text_declared: false,
@@ -4559,16 +4632,33 @@ async fn kermit_receive_committing(
                     // in below before invoking the on_file callback.
                     subdir: String::new(),
                 });
-                send_ack(
-                    writer,
-                    pkt.seq,
-                    session.chkt,
-                    session.npad,
-                    session.padc,
-                    session.eol,
-                    is_tcp,
-                )
-                .await?;
+                if fname != sent_name {
+                    glog!("Kermit recv: '{}' stored as '{}'", sent_name, fname);
+                    // The name has no prefix characters left to quote,
+                    // but it goes out through the encoder like any data.
+                    send_ack_with_payload(
+                        writer,
+                        pkt.seq,
+                        &encode_data(fname.as_bytes(), recv_q),
+                        session.chkt,
+                        session.npad,
+                        session.padc,
+                        session.eol,
+                        is_tcp,
+                    )
+                    .await?;
+                } else {
+                    send_ack(
+                        writer,
+                        pkt.seq,
+                        session.chkt,
+                        session.npad,
+                        session.padc,
+                        session.eol,
+                        is_tcp,
+                    )
+                    .await?;
+                }
             }
             TYPE_ATTRIBUTE => {
                 let raw = decode_data(&pkt.payload, recv_q)?;
@@ -4980,7 +5070,7 @@ async fn kermit_receive_committing(
                 // the ACK that tells it the file is delivered.  Not after a
                 // discard -- `last` is then the previous file, already done.
                 if !discarded && let Some(last) = received.last_mut() {
-                    on_complete(last);
+                    commit_off_worker(|| on_complete(last));
                 }
                 send_ack(
                     writer,
@@ -5081,10 +5171,6 @@ async fn kermit_receive_committing(
 // SERVER STATE MACHINE
 // =============================================================================
 
-/// Validate a CWD argument from a `G C <subdir>` packet.  Accepts an
-/// empty string (root of `transfer_dir`), single names, and multi-
-/// component relative paths separated by `/`.  Refuses anything that
-/// could escape the transfer dir: leading `/`, embedded `\`, NUL,
 /// Decode one field-encoded argument from a Generic-command body.
 ///
 /// Kermit Protocol Manual §6 specifies that arguments to Generic
@@ -5128,6 +5214,10 @@ pub(crate) fn parse_g_field_argument_with_remainder(
     Some((&tail[1..1 + declared_len], &tail[1 + declared_len..]))
 }
 
+/// Validate a CWD argument from a `G C <subdir>` packet.  Accepts an
+/// empty string (root of `transfer_dir`), single names, and multi-
+/// component relative paths separated by `/`.  Refuses anything that
+/// could escape the transfer dir: leading `/`, embedded `\`, NUL,
 /// any `..` component, per-component leading dots, or an over-cap
 /// length.  The matching `session_dir` joins the result onto the
 /// server's base folder.
@@ -5270,6 +5360,38 @@ async fn resolve_get_path(dir: &std::path::Path, requested: &str) -> Option<std:
     }
     None
 }
+
+/// [`resolve_get_path`] for a command that changes the file: the exact name,
+/// or else the **one** name that matches ignoring case.  Two that differ only
+/// in case (`report.txt`, `Report.txt`) are not guessed between -- GET may
+/// send either, but DELETE and RENAME would act on whichever the directory
+/// listed first, and the operator would never learn which.
+///
+/// `Err` is the ambiguous case, so the peer is told that and not "not found";
+/// `Ok(None)` is no match at all.
+async fn resolve_unique_path(dir: &std::path::Path, requested: &str) -> Result<Option<std::path::PathBuf>, ()> {
+    let exact = dir.join(requested);
+    if tokio::fs::metadata(&exact).await.is_ok() {
+        return Ok(Some(exact));
+    }
+    let Ok(mut rd) = tokio::fs::read_dir(dir).await else {
+        return Ok(None);
+    };
+    let mut found = None;
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(requested)) {
+            if found.is_some() {
+                return Err(());
+            }
+            found = Some(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+/// What a server command answers a name [`resolve_unique_path`] could not
+/// choose for.
+const AMBIGUOUS_NAME: &str = "Ambiguous name (two differ only in case)";
 
 /// Build a one-line-per-file directory listing for a `G D` reply.
 /// Skips entries whose names start with `.` (hidden), unreadable
@@ -5465,19 +5587,14 @@ fn kermit_g_help_text() -> &'static str {
 /// (generic command — F/L/B/C/D/$/K/H/?), `I` (re-init), `B` (clean
 /// EOT), `E` (peer abort), and `C` (host command — always refused).
 ///
-/// `on_file` runs once per uploaded file, immediately after the S
-/// dispatch returns (i.e. after the peer's B-packet has been ACKed).
-/// This is the hook the caller uses to commit each file to disk
-/// before the next dispatch — closes the gap where a disconnect or
-/// idle timeout *between* S-batches would have stranded the data
-/// in memory, and lets the user see files right away instead of
-/// waiting for `finish` / idle timeout.  Note: a disconnect *within*
-/// a single S-batch (e.g. mid-way through a multi-file `put a b c`
-/// that the peer sent as one S → F → A → D…Z → F → A → D…Z → B
-/// sequence) still loses the in-flight files — `kermit_receive_with_init`
-/// doesn't fire `on_file` per Z, only at session-batch return.
-/// Pass `|_| {}` if disk-commit timing doesn't matter (in-process
-/// tests do this).
+/// `on_file` runs once per uploaded file, at that file's Z and before
+/// the Z is ACKed (`kermit_receive_committing`).  This is the hook the
+/// caller uses to commit each file to disk, so a disconnect or idle
+/// timeout -- between S-batches or mid-way through a multi-file
+/// `put a b c` -- strands nothing the peer was told had arrived, and the
+/// user sees files right away instead of waiting for `finish` / idle
+/// timeout.  Pass `|_| {}` if disk-commit timing doesn't matter
+/// (in-process tests do this).
 ///
 /// Returns the list of files received from the peer over the lifetime
 /// of the session (one S command per file batch — multiple batches
@@ -6065,7 +6182,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             }
             return Ok(());
         }
-        let path = self.dir().join(&fname);
+        // Found the way GET finds it -- exact name first, then ignoring case
+        // -- so a CP/M peer that uppercases names can delete the file it just
+        // fetched; never a guess between two (`resolve_unique_path`).
+        let path = match resolve_unique_path(&self.dir(), &fname).await {
+            Ok(found) => found.unwrap_or_else(|| self.dir().join(&fname)),
+            Err(()) => {
+                self.refuse(seq, AMBIGUOUS_NAME).await?;
+                return Ok(());
+            }
+        };
         // `remote cd` can reach the CP/M emulator's folders: a disk it is
         // using, or a file a CP/M program is writing, is not deleted.
         if let Some(why) = crate::cpm::outside_change_refusal(&path) {
@@ -6133,7 +6259,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             return Ok(());
         }
         let dir = self.dir();
-        let old_path = dir.join(&old_name);
+        // The source is found as GET finds it (exact, then ignoring case),
+        // never a guess between two (`resolve_unique_path`).
+        let old_path = match resolve_unique_path(&dir, &old_name).await {
+            Ok(found) => found.unwrap_or_else(|| dir.join(&old_name)),
+            Err(()) => {
+                self.refuse(seq, AMBIGUOUS_NAME).await?;
+                return Ok(());
+            }
+        };
         let new_path = dir.join(&new_name);
         // Refuse rename-to-existing — would silently
         // clobber an unrelated file.  Make the operator
@@ -6207,7 +6341,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             }
             return Ok(());
         }
-        let path = self.dir().join(&fname);
+        // Found as GET finds it (exact, then ignoring case).
+        let path = resolve_get_path(&self.dir(), &fname)
+            .await
+            .unwrap_or_else(|| self.dir().join(&fname));
         if path.exists() && !resolves_inside(self.base, &path) {
             self.refuse(seq, "Access denied").await?;
             if self.verbose {
@@ -6678,7 +6815,10 @@ pub(crate) async fn kermit_client_get(
     //    was wrong; we just hadn't exercised QCTL-bearing names in
     //    interop tests.  The server's R handler now mirrors with
     //    `decode_data`.
-    let payload = encode_data(filename.as_bytes(), Quoting::default());
+    // `command_quoting`, the server's own: control-quoted, no repeat
+    // prefix, since nothing negotiates one before the first packet --
+    // `aaa.bin` under the default `~` went out as `~#a.bin`.
+    let payload = encode_data(filename.as_bytes(), command_quoting());
     let r_pkt = build_packet(TYPE_R, 0, &payload, b'1', 0, 0, CR);
     raw_write_bytes(writer, &r_pkt, is_tcp).await?;
 
@@ -6808,7 +6948,7 @@ async fn kermit_client_send_g_simple(
     let mut raw = Vec::with_capacity(1 + arg.len());
     raw.push(action);
     raw.extend_from_slice(arg);
-    let payload = encode_data(&raw, Quoting::default());
+    let payload = encode_data(&raw, command_quoting());
     // **CWD is resent on a NAK, never on a timeout.**  A NAK means the server
     // did not get it; a timeout or an unreadable reply cannot say whether it
     // did, and a relative CWD run twice moves twice.  For CWD the whole
@@ -6877,7 +7017,7 @@ async fn kermit_client_send_g_text(
     // is currently identical to the raw form — but new callers
     // (e.g. a future `remote help <topic>`) get correct behavior
     // without having to re-discover this requirement.
-    let payload = encode_data(&raw, Quoting::default());
+    let payload = encode_data(&raw, command_quoting());
     // 1. Send G — no Y-ACK from the server for long replies.  Per
     //    C-Kermit's ckcpro.w protocol comment ("packet number stays at
     //    zero through I-G-S sequence") and the rgen-state Y handler,
@@ -8465,6 +8605,34 @@ mod tests {
         assert!(!session.streaming);
     }
 
+    /// **A peer's TIME=0 reaches `effective_packet_timeout` as 0**, so the
+    /// `kermit_packet_timeout` setting is what times the session.  Raised to 1
+    /// here, the fallback could never run and the setting did nothing.
+    #[test]
+    fn test_intersect_keeps_a_peer_time_of_zero_for_the_setting() {
+        let ours = Capabilities { time: 7, ..Capabilities::default() };
+        let theirs = Capabilities { time: 0, ..Capabilities::default() };
+        let session = intersect_capabilities(&ours, &theirs);
+        assert_eq!(session.time, 0);
+        assert_eq!(effective_packet_timeout(session.time, 10), tokio::time::Duration::from_secs(10));
+        assert_eq!(effective_packet_timeout(session.time, 0), tokio::time::Duration::from_secs(1), "floored");
+    }
+
+    /// **Long packets off keeps MAXL classic**, whatever MAXLX the peer
+    /// advertised: the sender sizes D packets from `maxl`, and over 94 they go
+    /// out in the extended form the setting is there to keep off the wire.
+    #[test]
+    fn test_intersect_without_long_packets_caps_maxl_at_classic() {
+        let ours = Capabilities { maxl: 4096, long_packets: false, ..Capabilities::default() };
+        let theirs = Capabilities { maxl: 9024, long_packets: true, ..Capabilities::default() };
+        let session = intersect_capabilities(&ours, &theirs);
+        assert!(!session.long_packets);
+        assert_eq!(session.maxl as usize, CLASSIC_MAX_PACKET_LEN);
+        // Both on: the smaller of the two long sizes, as before.
+        let ours = Capabilities { long_packets: true, ..ours };
+        assert_eq!(intersect_capabilities(&ours, &theirs).maxl, 4096);
+    }
+
     // ---------- Flavor detection ----------
 
     #[test]
@@ -9491,10 +9659,16 @@ mod tests {
             );
             let s_pkt = read_server_packet(r).await;
             assert_eq!(s_pkt.kind, TYPE_SEND_INIT);
+            // The server found the file and sends it under its own name,
+            // quoted like data -- which our receiver, strict about names,
+            // decodes intact and stores as `temp_1.bin`.  It used to arrive
+            // as `temp1.bin`, the sender having sent the name raw; then,
+            // quoted, it was refused and the GET ended.
             let received = kermit_receive_with_init(r, w, false, false, false, Some(s_pkt))
                 .await
                 .unwrap();
             assert_eq!(received.len(), 1);
+            assert_eq!(received[0].filename, "temp_1.bin");
             assert_eq!(received[0].data, payload_clone);
             close_server_session(w, r).await;
         })
@@ -9835,6 +10009,127 @@ mod tests {
         let kinds = recv_task.await.unwrap();
         send_result.expect("kermit_send_with_starting_seq failed");
         kinds
+    }
+
+    /// **A commit hook's disk write does not stall the worker it runs on.**
+    /// One worker, so a blocking hook would freeze every other task on the
+    /// runtime: the ticker below counts nothing while it runs unless the
+    /// runtime was told to hand the worker on (`block_in_place`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn test_a_commit_hook_does_not_stall_the_worker() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let ticks = std::sync::Arc::new(AtomicUsize::new(0));
+        let t = ticks.clone();
+        let ticker = tokio::spawn(async move {
+            loop {
+                t.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let seen = ticks.clone();
+        let during = tokio::spawn(async move {
+            commit_off_worker(|| {
+                let before = seen.load(Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                seen.load(Ordering::SeqCst) - before
+            })
+        })
+        .await
+        .unwrap();
+        ticker.abort();
+        assert!(during > 0, "nothing else ran while the hook wrote");
+    }
+
+    /// **A quoted name never outgrows a classic packet.**  Quoting doubles a
+    /// `#`, so 64 of them need 128 bytes; sent whole, that went out in the
+    /// extended form to a peer that had not agreed to long packets.
+    #[test]
+    fn test_a_header_name_is_cut_to_the_packet() {
+        let q = Quoting { qctl: DEFAULT_QCTL, qbin: None, rept: None, locking_shifts: false };
+        let session = Capabilities { maxl: CLASSIC_MAX_PACKET_LEN as u16, long_packets: false, ..Capabilities::default() };
+        let room = max_payload_for(&session);
+        let hashes = "#".repeat(64);
+        let cut = encoded_header_name(&hashes, q, room);
+        assert!(cut.len() <= room, "{} bytes in {room}", cut.len());
+        assert_eq!(decode_data(&cut, q).unwrap(), "#".repeat(room / 2).as_bytes(), "not cut at a whole character");
+        // An ordinary name goes whole.
+        assert_eq!(encoded_header_name("temp#1.bin", q, room), b"temp##1.bin");
+    }
+
+    /// **And on a thread that entered the runtime with `Handle::block_on`**,
+    /// as the serial port's Kermit server does: tokio allows `block_in_place`
+    /// there, so the hook runs rather than panicking the port's thread.
+    #[test]
+    fn test_a_commit_hook_runs_under_handle_block_on() {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+        let handle = rt.handle().clone();
+        let ran = std::thread::spawn(move || handle.block_on(async { commit_off_worker(|| 7) }))
+            .join()
+            .expect("the hook panicked under block_on");
+        assert_eq!(ran, 7);
+    }
+
+    /// **The F packet's name is quoted like data.**  Every receiver decodes
+    /// it -- C-Kermit does, and so does ours -- so a raw `#1` arrived as `1`
+    /// and a raw `~` as a repeat count.  Read off the wire here, because our
+    /// own receiver refuses such a name before anything could compare it.
+    #[tokio::test]
+    async fn test_sender_quotes_the_file_name_in_the_f_packet() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let (sx, rx) = duplex(65536);
+        let (mut rx_r_for_send, mut sx_w_for_send) = split(sx);
+        let (mut sx_r_for_recv, mut rx_w_for_recv) = split(rx);
+        const NAME: &str = "temp#1~x&.bin";
+
+        let send_task = tokio::spawn(async move {
+            let file = KermitSendFile { name: NAME, data: b"x", modtime: None, mode: None };
+            kermit_send_with_starting_seq(
+                &mut rx_r_for_send,
+                &mut sx_w_for_send,
+                &[file],
+                false,
+                false,
+                false,
+                0,
+                false,
+                false,
+            )
+            .await
+        });
+
+        let mut state = ReadState::default();
+        let our_caps = config_capabilities();
+        let deadline = || tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+        let s_pkt = read_packet(&mut sx_r_for_recv, false, false, b'1', CR, false, &mut state, Some(deadline()))
+            .await
+            .unwrap();
+        assert_eq!(s_pkt.kind, TYPE_SEND_INIT);
+        let session = intersect_capabilities(&our_caps, &parse_send_init_payload(&s_pkt.payload));
+        send_ack_with_payload(&mut rx_w_for_recv, s_pkt.seq, &build_send_init_payload(&our_caps), b'1', 0, 0, CR, false)
+            .await
+            .unwrap();
+        let f_pkt = read_packet(
+            &mut sx_r_for_recv,
+            false,
+            false,
+            session.chkt,
+            session.eol,
+            false,
+            &mut state,
+            Some(deadline()),
+        )
+        .await
+        .unwrap();
+        send_task.abort();
+        assert_eq!(f_pkt.kind, TYPE_FILE);
+        assert_ne!(f_pkt.payload, NAME.as_bytes(), "the name went out raw");
+        let q = Quoting {
+            qctl: session.qctl,
+            qbin: session.qbin,
+            rept: session.rept,
+            locking_shifts: session.locking_shifts,
+        };
+        assert_eq!(decode_data(&f_pkt.payload, q).unwrap(), NAME.as_bytes());
     }
 
     /// Strict spec (Frank da Cruz, "Kermit Protocol Manual"): when the sender
@@ -11867,6 +12162,80 @@ mod tests {
         assert!(!existed, "DELETE must actually remove the remote file");
     }
 
+    /// **A name with a run of three is sent as itself.**  The client quoted
+    /// commands with repeat compression on, which nothing has negotiated
+    /// before the first packet and the server does not decode: `aaa.bin`
+    /// went out as `~#a.bin` and came back "File not found".
+    #[tokio::test]
+    async fn test_client_get_a_name_with_a_repeated_run() {
+        let dir = client_scratch_dir("get_run");
+        std::fs::write(dir.join("aaa.bin"), b"triple").unwrap();
+        let dir_str = dir.to_str().unwrap().to_string();
+        let cleanup = dir.clone();
+
+        let (client_result, _) = run_client_against_server(async move |r, w| {
+            config::update_config_value("transfer_dir", &dir_str);
+            let received = kermit_client_get(r, w, "aaa.bin", false, false, false).await;
+            let _ = kermit_client_finish(r, w, false, false, false).await;
+            received
+        })
+        .await;
+        let _ = std::fs::remove_dir_all(&cleanup);
+
+        let received = client_result.expect("GET of a name with a repeated run");
+        assert_eq!(received[0].data, b"triple");
+    }
+
+    /// **DELETE finds a name the way GET does**, ignoring case when nothing
+    /// matches exactly: a CP/M client that uppercases names fetched
+    /// `witness.com` with `get WITNESS.COM` and was then told the same name
+    /// was not there to delete.
+    #[tokio::test]
+    async fn test_client_delete_finds_an_uppercased_name() {
+        let dir = client_scratch_dir("delete_case");
+        std::fs::write(dir.join("witness.com"), b"x").unwrap();
+        let dir_str = dir.to_str().unwrap().to_string();
+        let (cleanup, victim) = (dir.clone(), dir.join("witness.com"));
+
+        let (client_result, _) = run_client_against_server(async move |r, w| {
+            config::update_config_value("transfer_dir", &dir_str);
+            let res = kermit_client_delete(r, w, "WITNESS.COM", false, false, false).await;
+            let _ = kermit_client_finish(r, w, false, false, false).await;
+            res
+        })
+        .await;
+        let existed = victim.exists();
+        let _ = std::fs::remove_dir_all(&cleanup);
+
+        client_result.expect("DELETE of an uppercased name");
+        assert!(!existed, "the file is still there");
+    }
+
+    /// **Two names that differ only in case are not guessed between.**
+    /// DELETE took whichever the directory listed first.
+    #[tokio::test]
+    async fn test_client_delete_refuses_an_ambiguous_name() {
+        let dir = client_scratch_dir("delete_ambiguous");
+        std::fs::write(dir.join("report.txt"), b"a").unwrap();
+        std::fs::write(dir.join("Report.txt"), b"b").unwrap();
+        let dir_str = dir.to_str().unwrap().to_string();
+        let cleanup = dir.clone();
+
+        let (client_result, _) = run_client_against_server(async move |r, w| {
+            config::update_config_value("transfer_dir", &dir_str);
+            let res = kermit_client_delete(r, w, "REPORT.TXT", false, false, false).await;
+            let _ = kermit_client_finish(r, w, false, false, false).await;
+            res
+        })
+        .await;
+        let both = dir.join("report.txt").exists() && dir.join("Report.txt").exists();
+        let _ = std::fs::remove_dir_all(&cleanup);
+
+        let err = client_result.expect_err("an ambiguous DELETE succeeded");
+        assert!(err.contains("Ambiguous"), "told something other than ambiguous: {err}");
+        assert!(both, "one of the two was deleted");
+    }
+
     #[tokio::test]
     async fn test_client_delete_missing_file_surfaces_server_error() {
         // The server answers an absent file with an E-packet; the client
@@ -12580,8 +12949,8 @@ mod tests {
     #[tokio::test]
     async fn test_receive_refuses_invalid_filename_at_f_packet() {
         // Locks in the early-refusal: a sender F-packet whose name
-        // wouldn't survive `validate_filename` (e.g. spaces, parens,
-        // any ASCII outside [A-Za-z0-9._-]) must be rejected with an
+        // wouldn't survive `validate_filename` even converted (nothing
+        // but punctuation) must be rejected with an
         // E-packet at F-packet receipt — BEFORE any D-packet body
         // is consumed.  Without the early check the upload would
         // appear successful on the wire (full S/F/A/D…/Z/B), get
@@ -12599,12 +12968,13 @@ mod tests {
         };
         let init_payload = build_send_init_payload(&peer_caps);
         let mut wire = build_packet(TYPE_SEND_INIT, 0, &init_payload, b'1', 0, 0, CR);
-        // F-packet at seq 1 with a name containing a space — common-
-        // form-disabled C-Kermit sending `My File.txt` would emit this.
+        // F-packet at seq 1 with a name that has nothing usable left once
+        // converted: no letter or digit.  (`My File.txt` is converted to
+        // `My_File.txt` now, and kept -- see the stored-name test.)
         wire.extend_from_slice(&build_packet(
             TYPE_FILE,
             1,
-            b"My File.txt",
+            b"(( ))",
             b'1',
             0,
             0,
@@ -12666,6 +13036,46 @@ mod tests {
         );
     }
 
+
+    #[tokio::test]
+    async fn test_receive_stores_an_unusual_name_converted_and_says_so() {
+        // Protocol Manual §3.5 has the receiver take "precautions" with a
+        // name it cannot use, and §3 lets the ACK to the F carry "the name
+        // under which the receiver will store the file".  `a#b c.txt` is
+        // stored as `a_b_c.txt` and the ACK names it; `CON.ASM`, a name the
+        // saver takes as it is, comes back with an empty ACK, unconverted.
+        let _guard = ConfigTestGuard::acquire().await;
+        let peer_caps = Capabilities { chkt: b'1', maxl: 80, ..Capabilities::default() };
+        let mut wire = build_packet(TYPE_SEND_INIT, 0, &build_send_init_payload(&peer_caps), b'1', 0, 0, CR);
+        let q = Quoting::default();
+        let mut seq = 1;
+        for (name, body) in [("a#b c.txt", &b"one"[..]), ("CON.ASM", &b"two"[..])] {
+            wire.extend(build_packet(TYPE_FILE, seq, &encode_data(name.as_bytes(), q), b'1', 0, 0, CR));
+            wire.extend(build_packet(TYPE_DATA, seq + 1, body, b'1', 0, 0, CR));
+            wire.extend(build_packet(TYPE_EOF, seq + 2, b"", b'1', 0, 0, CR));
+            seq += 3;
+        }
+        wire.extend(build_packet(TYPE_EOT, seq, b"", b'1', 0, 0, CR));
+        let mut reader = &wire[..];
+        let mut out = Vec::new();
+        let received = kermit_receive(&mut reader, &mut out, false, false, false).await.unwrap();
+        let names: Vec<&str> = received.iter().map(|r| r.filename.as_str()).collect();
+        assert_eq!(names, ["a_b_c.txt", "CON.ASM"]);
+        assert_eq!(received[0].data, b"one");
+        // The ACKs to the two F packets, by sequence: the first names the
+        // stored file, the second is empty.
+        let mut acks = Vec::new();
+        let mut sent = &out[..];
+        let mut state = ReadState::default();
+        while let Ok(p) = read_packet(&mut sent, false, false, b'1', CR, false, &mut state, None).await {
+            if p.kind == TYPE_ACK {
+                acks.push(p);
+            }
+        }
+        let ack_for = |n: u8| acks.iter().find(|p| p.seq == n).expect("an ACK for the F").payload.clone();
+        assert_eq!(decode_data(&ack_for(1), q).unwrap(), b"a_b_c.txt");
+        assert!(ack_for(4).is_empty(), "a name kept as sent needs no answer");
+    }
     #[tokio::test]
     async fn test_receive_rejects_data_before_file() {
         // Hand-build a wire stream: peer's Send-Init, then a D-packet

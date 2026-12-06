@@ -958,12 +958,24 @@ impl TelnetSession {
     /// here is the announcing: this is the one caller with a session behind it,
     /// and it runs once per visit rather than once per frame.
     ///
-    /// The `stat` is synchronous. It is a single one at session entry, on the
-    /// same local folder this path is about to read a whole disk image out of,
-    /// and every other CP/M screen here already stats from an async fn.
-    async fn cpmemu_boot_target(&mut self) -> Option<PathBuf> {
+    /// Resolved off the runtime ([`Self::boot_target_off_runtime`]): the first
+    /// call for an image reads the whole of it and cold-starts it, which on a
+    /// Pi's SD card stalls every other session on this worker.
+    /// [`crate::cpm::boot::boot_target`] for the current settings, on a
+    /// blocking thread as its own doc asks of async callers.  Cached behind it,
+    /// so a screen that calls this before drawing makes its own synchronous
+    /// lookups (`cpm_runs_row`, `MountContext::resolve`) a hash hit.
+    pub(in crate::telnet) async fn boot_target_off_runtime() -> crate::cpm::boot::BootTarget {
         let cfg = config::get_config();
-        let target = crate::cpm::boot::boot_target(&cfg.transfer_dir, &cfg.cpm_boot_image);
+        let (dir, image) = (cfg.transfer_dir.clone(), cfg.cpm_boot_image.clone());
+        match tokio::task::spawn_blocking(move || crate::cpm::boot::boot_target(&dir, &image)).await {
+            Ok(target) => target,
+            Err(_) => crate::cpm::boot::boot_target(&cfg.transfer_dir, &cfg.cpm_boot_image),
+        }
+    }
+
+    async fn cpmemu_boot_target(&mut self) -> Option<PathBuf> {
+        let target = Self::boot_target_off_runtime().await;
         match &target {
             crate::cpm::boot::BootTarget::UnsafeName(name) => {
                 glog!("CP/M: cpm_boot_image '{}' is not a valid image name — running the emulator", name);

@@ -807,10 +807,28 @@ pub(crate) fn record_auth_failure(lockouts: &LockoutMap, ip: IpAddr) -> u32 {
 /// lockout counts failed credentials only.  Shared by telnet, SSH and the web
 /// listener, as the lockout map is.
 pub(crate) async fn auth_turn(ip: IpAddr) -> tokio::sync::OwnedMutexGuard<()> {
-    type Turns = Mutex<HashMap<IpAddr, Arc<tokio::sync::Mutex<()>>>>;
     static TURNS: std::sync::OnceLock<Turns> = std::sync::OnceLock::new();
+    turn_in(&TURNS, ip).await
+}
+
+/// [`auth_turn`] for the power page's `sudo` password, kept apart from it.
+///
+/// **Its own turns, not the login's.**  `sudo -v` can take up to
+/// `SUDO_TIMEOUT` (a slow PAM or LDAP), and on the login's turn every login
+/// from that address -- a NAT'd office is one address -- waited it out.  The
+/// two counters are separate (`power_lockouts`), so their turns can be too.
+#[cfg(unix)]
+pub(crate) async fn power_turn(ip: IpAddr) -> tokio::sync::OwnedMutexGuard<()> {
+    static TURNS: std::sync::OnceLock<Turns> = std::sync::OnceLock::new();
+    turn_in(&TURNS, ip).await
+}
+
+type Turns = Mutex<HashMap<IpAddr, Arc<tokio::sync::Mutex<()>>>>;
+
+/// Take `ip`'s turn in `turns`.
+async fn turn_in(turns: &'static std::sync::OnceLock<Turns>, ip: IpAddr) -> tokio::sync::OwnedMutexGuard<()> {
     let turn = {
-        let mut map = TURNS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = turns.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
         // Nobody holds or waits on an entry whose only reference is the map's,
         // so it can go: the map does not grow one entry per address for ever.
         map.retain(|_, t| Arc::strong_count(t) > 1);
@@ -1453,7 +1471,7 @@ pub(crate) struct TelnetSession {
     /// configuration and held in the default one only because
     /// `security_enabled` off means there is no login to clear anything.
     ///
-    /// Defaulted from one process-wide map (`power::shared_power_lockouts`)
+    /// Defaulted from one process-wide map (`shared_power_lockouts`, in this module)
     /// rather than threaded from `main`, so every listener counts into the
     /// same total and no constructor can forget it -- while a test can still
     /// hand a session a map of its own, which a bare global would not allow.
@@ -1669,7 +1687,7 @@ impl TelnetSession {
     /// four protocols agree on a single value.  Cast to `usize` once
     /// because telnet UI math is `usize`-shaped.
     const MAX_FILE_SIZE: usize = crate::tnio::MAX_FILE_SIZE as usize;
-    const MAX_FILENAME_LEN: usize = 64;
+    pub(crate) const MAX_FILENAME_LEN: usize = 64;
 
     /// Whether this session's own link is telnet, and so frames `0xFF` as IAC.
     ///
@@ -2969,6 +2987,9 @@ pub fn start_server(
                         }
                         Err(e) => {
                             glog!("Telnet: accept error: {}", e);
+                            // Out of descriptors does not clear by retrying
+                            // at once: back off rather than spin, as SSH does.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -3144,6 +3165,9 @@ pub fn start_kermit_server(
                         }
                         Err(e) => {
                             glog!("Kermit server: accept error: {}", e);
+                            // Out of descriptors does not clear by retrying
+                            // at once: back off rather than spin, as SSH does.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     }
                 }

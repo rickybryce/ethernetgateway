@@ -122,7 +122,12 @@ pub fn start_ftp_server(
             tokio::select! {
                 accepted = listener.accept() => match accepted {
                     Ok((stream, addr)) => accept(stream, addr, &sessions, &lockouts, &conn_rates, &shutdown, &shutdown_notify),
-                    Err(e) => glog!("FTP: accept error: {}", e),
+                    Err(e) => {
+                        // Out of descriptors does not clear by retrying at
+                        // once: back off rather than spin, as SSH does.
+                        glog!("FTP: accept error: {}", e);
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    }
                 },
                 _ = shutdown_notify.notified() => {}
                 _ = tokio::time::sleep(std::time::Duration::from_secs(30)) => {}

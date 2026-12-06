@@ -71,16 +71,22 @@ impl TelnetSession {
     /// What these screens are mounting into: drive letters or board slots, and
     /// which images the thing that will run could actually reach.
     ///
-    /// Resolved once per screen rather than per row — it stats the boot image —
-    /// and shared with the web and desktop, so the three cannot disagree about
-    /// what a drive is called.
-    pub(in crate::telnet) fn cpmmount_context(&self) -> crate::cpm::boot::MountContext {
+    /// Resolved once per screen rather than per row — it stats the boot image,
+    /// and the first time reads it whole — on a blocking thread, and shared
+    /// with the web and desktop, so the three cannot disagree about what a
+    /// drive is called.
+    pub(in crate::telnet) async fn cpmmount_context() -> crate::cpm::boot::MountContext {
         let cfg = config::get_config();
-        crate::cpm::boot::MountContext::resolve(
-            &cfg.transfer_dir,
-            &cfg.cpm_boot_image,
-            &cfg.cpm_boot_machine,
-        )
+        let (dir, image, machine) =
+            (cfg.transfer_dir.clone(), cfg.cpm_boot_image.clone(), cfg.cpm_boot_machine.clone());
+        match tokio::task::spawn_blocking(move || crate::cpm::boot::MountContext::resolve(&dir, &image, &machine)).await {
+            Ok(ctx) => ctx,
+            Err(_) => crate::cpm::boot::MountContext::resolve(
+                &cfg.transfer_dir,
+                &cfg.cpm_boot_image,
+                &cfg.cpm_boot_machine,
+            ),
+        }
     }
 
     /// Offer to fetch the sample disks, then do it.
@@ -153,9 +159,12 @@ impl TelnetSession {
         self.send_line(&format!("  {}", self.dim("already there is left alone."))).await?;
         // Said before the operator agrees, because it is a second thing arriving
         // from a second author -- and because a disk that needs it is in the set.
-        self.send_line(&format!("  {}", self.dim("Brings the CP/M monitor ROMs too,"))).await?;
-        self.send_line(&format!("  {}", self.dim("which one sample disk needs. They"))).await?;
-        self.send_line(&format!("  {}", self.dim("are not switched on by arriving."))).await?;
+        // Only when a ROM is really coming, like the count above.
+        if !wanted_roms.is_empty() {
+            self.send_line(&format!("  {}", self.dim("Brings the CP/M monitor ROMs too,"))).await?;
+            self.send_line(&format!("  {}", self.dim("which one sample disk needs. They"))).await?;
+            self.send_line(&format!("  {}", self.dim("are not switched on by arriving."))).await?;
+        }
         self.send_line("").await?;
         self.send(&format!("  Download them? {}: ", self.cyan("y/N"))).await?;
         self.flush().await?;
@@ -275,7 +284,7 @@ impl TelnetSession {
             // One context for the whole screen: the naming and the slot names
             // both come from it, so this list cannot disagree with the two
             // screens it leads to.
-            let ctx = self.cpmmount_context();
+            let ctx = Self::cpmmount_context().await;
             let naming = ctx.naming.clone();
             let lent = image::registry::boot_loans();
             // Drives a booted session could not put back: still in
@@ -647,7 +656,7 @@ impl TelnetSession {
         // booted disk, a drive letter only where our BDOS makes it one -- and
         // read-only by the same rule, `mount_refuses_writes`, which under a
         // booted disk is the host's say alone.
-        let ctx = self.cpmmount_context();
+        let ctx = Self::cpmmount_context().await;
         let mut listed: Vec<(u8, String, bool)> = mounts
             .iter()
             .enumerate()
@@ -677,7 +686,9 @@ impl TelnetSession {
         self.send_line(&sep).await?;
         // 39 columns at most on a C64, as on the disks screen: a row that
         // reaches the 40th wraps, and the CR after it costs a second row.
-        let row_w = if self.terminal_type == TerminalType::Petscii { 37 } else { 78 };
+        // The same on an 80-column terminal that wraps at its last column:
+        // 79 there, so 77 (the row is `row_w` plus its two-space indent).
+        let row_w = if self.terminal_type == TerminalType::Petscii { 37 } else { 77 };
         for (n, (drive0, name, ro)) in listed.iter().enumerate() {
             let slot = ctx.slot(*drive0);
             let busy = usage
@@ -745,7 +756,7 @@ impl TelnetSession {
     /// Mount, step 1: a paginated list of the images folder.
     async fn cpmmount_pick_image(&mut self) -> Result<(), std::io::Error> {
         let base = self.cpmmount_base();
-        let ctx = self.cpmmount_context();
+        let ctx = Self::cpmmount_context().await;
         let all = image::available_images(&base);
         // Only images the thing that is going to run could actually reach.
         // Under the emulator that is all of them; with a disk set to boot it is
@@ -880,7 +891,7 @@ impl TelnetSession {
         self.clear_screen().await?;
         let sep = self.separator();
         self.send_line(&sep).await?;
-        let ctx = self.cpmmount_context();
+        let ctx = Self::cpmmount_context().await;
         let booting = ctx.booting();
         self.send_line(&format!(
             "  {}",
@@ -1002,7 +1013,7 @@ impl TelnetSession {
         drive0: u8,
     ) -> Result<bool, std::io::Error> {
         let letter = (b'A' + drive0) as char;
-        let ctx = self.cpmmount_context();
+        let ctx = Self::cpmmount_context().await;
         self.clear_screen().await?;
         let sep = self.separator();
         self.send_line(&sep).await?;
@@ -1098,7 +1109,14 @@ impl TelnetSession {
     /// directory ... not safe" is our BDOS declining to write, which a booted
     /// guest does not consult.  Never booting described by drive letters.
     fn cpmmount_boot_note(&self, drive0: u8) -> Option<String> {
-        let ctx = self.cpmmount_context();
+        // Synchronous, and a cache hit: the screen that mounted resolved the
+        // same boot image off the runtime a moment ago (`cpmmount_context`).
+        let cfg = config::get_config();
+        let ctx = crate::cpm::boot::MountContext::resolve(
+            &cfg.transfer_dir,
+            &cfg.cpm_boot_image,
+            &cfg.cpm_boot_machine,
+        );
         if !ctx.booting() {
             return None;
         }

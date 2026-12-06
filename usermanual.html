@@ -970,7 +970,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>zmodem_max_retries</code></td><td>u32</td><td><code>10</code></td><td>Retry cap for ZRQINIT, ZRPOS, and ZDATA frames.</td></tr>
         <tr><td><code>zmodem_negotiation_retry_interval</code></td><td>u64</td><td><code>5</code></td><td>Seconds between ZRINIT / ZRQINIT re-sends during the handshake. Analogous to <code>xmodem_negotiation_retry_interval</code> but for ZMODEM.</td></tr>
         <tr><td><code>kermit_negotiation_timeout</code></td><td>u64</td><td><code>300</code></td><td>Send-Init handshake timeout in seconds.</td></tr>
-        <tr><td><code>kermit_packet_timeout</code></td><td>u64</td><td><code>10</code></td><td>Per-packet read timeout in seconds.</td></tr>
+        <tr><td><code>kermit_packet_timeout</code></td><td>u64</td><td><code>10</code></td><td>Per-packet read timeout in seconds, when the peer's Send-Init sets none (TIME&nbsp;0); a peer that sends a TIME is waited for that long instead, as the Kermit spec asks.</td></tr>
         <tr><td><code>kermit_idle_timeout</code></td><td>u64</td><td><code>300</code></td><td>Server-mode idle timeout between commands. <code>0</code> disables.</td></tr>
         <tr><td><code>kermit_max_retries</code></td><td>u32</td><td><code>5</code></td><td>NAK / timeout retransmits per packet.</td></tr>
         <tr><td><code>kermit_max_packet_length</code></td><td>u16</td><td><code>4096</code></td><td>Advertised long-packet length (10–9024).</td></tr>
@@ -2745,7 +2745,7 @@ The five choices differ in how the incoming transfer is handled:
     <li><strong>XMODEM</strong> (key <code>X</code>) — asks for a filename (and whether to overwrite one that exists), then accepts classic XMODEM (128-byte <code>SOH</code>), XMODEM-1K (1024-byte <code>STX</code>), or YMODEM, <em>auto-detecting which one the sender is using</em> (the logic is detailed below).  A YMODEM sender's first file takes the name you typed.</li>
     <li><strong>YMODEM</strong> (key <code>Y</code>) — the same receiver, asking no filename: each file keeps the name in its block 0, with characters the gateway cannot hold turned into <code>_</code> (<code>My Report.pdf</code> &rarr; <code>My_Report.pdf</code>).  A file whose name already exists is skipped, never overwritten.  A file that arrives with no name (plain XMODEM sent under <code>Y</code>) is saved as the first free <code>ymodem_file_N</code>.</li>
     <li><strong>ZMODEM</strong> (key <code>Z</code>) — asks no filename: each file keeps its sender's name, converted as for YMODEM, and a file that is too large, has no usable name, or already exists is declined before it is sent (ZSKIP), with the reason in the summary.</li>
-    <li><strong>Kermit</strong> (key <code>K</code>) — asks no filename and receives any Kermit flavor; the peer's capabilities are read from its Send-Init.  Kermit holds names to its own rule (letters, digits, <code>.</code>, <code>-</code>, <code>_</code>) and refuses the transfer on any other; a name that already exists is numbered rather than overwritten, as in server mode.  (Kermit's own <strong>server mode</strong>, main menu &rarr; <span class="kbd">F</span> &rarr; <span class="kbd">K</span>, remains available as an alternative — see §8.8.)</li>
+    <li><strong>Kermit</strong> (key <code>K</code>) — asks no filename and receives any Kermit flavor; the peer's capabilities are read from its Send-Init.  A name the gateway cannot hold is converted as for YMODEM (<code>temp#1.bin</code> &rarr; <code>temp_1.bin</code>), and the gateway tells the sender the name it stored, as the Kermit protocol allows; only a name with no letter or digit at all is refused; a name that already exists is numbered rather than overwritten, as in server mode.  (Kermit's own <strong>server mode</strong>, main menu &rarr; <span class="kbd">F</span> &rarr; <span class="kbd">K</span>, remains available as an alternative — see §8.8.)</li>
     <li><strong>Punter</strong> (key <code>P</code>) — receives a single-file Punter C1 transfer (§8.9). The file is saved under the name you entered, with a <code>.prg</code>/<code>.seq</code>/<code>.usr</code> extension appended to match the sender-declared CBM type when your filename has none.</li>
 </ul>
 
@@ -3513,8 +3513,11 @@ one screenful at a time. At each <code>--More--</code> prompt, press
 Every command is confined to the transfer directory and its
 subdirectories; nothing above the drive-A root can ever be reached. Path
 operands are validated and canonicalised, and any attempt to climb out
-(<code>../../..</code>, an absolute host path, or a symlink pointing
-outside) is refused with <code>Access denied.</code> Filenames follow the
+(<code>../../..</code> or an absolute host path) is refused with
+<code>Access denied.</code> Symbolic links are not followed at all, inside
+the directory or out of it: <code>DIR</code> does not list them and no
+command reaches through one, so a link answers <code>File not found.</code>
+or <code>No such directory.</code> Filenames follow the
 same rules as the rest of the file-transfer subsystem &mdash; up to 64
 characters of letters, digits, dots, hyphens, and underscores. Uploaded
 files are shown with uppercased names for CP/M authenticity, but their real
@@ -4489,9 +4492,13 @@ inspected or repaired without booting CP/M.
 The command layer understands a chained Hayes init string
 (<code>ATE0Q0V1X4S0=1</code> applies each clause): <code>E</code> echo,
 <code>Q</code> quiet, <code>V</code> verbose vs numeric result codes,
-<code>X</code> result-code level, <code>S</code><em>n</em><code>=</code>/<code>?</code>
-S-register set/query (<code>S0</code> auto-answer, <code>S7</code> peer-dial
-carrier wait),
+<code>X</code> result-code level (<code>BUSY</code> and <code>NO ANSWER</code>
+from <code>X3</code> up, <code>NO CARRIER</code> below, as on the serial ports),
+<code>S</code><em>n</em><code>=</code>/<code>?</code>
+S-register set/query (<code>S0</code> auto-answer, <code>S2</code> escape
+character, above 127 none, <code>S3</code>/<code>S4</code> the line endings
+around result codes, <code>S7</code> peer-dial carrier wait, <code>S12</code>
+escape guard time),
 <code>&amp;C</code>/<code>&amp;D</code> DCD/DTR, <code>ATZ</code> / <code>AT&amp;F</code>
 reset, and <code>ATI</code> identify. Carrier is surfaced to the guest as the
 UART&rsquo;s DCD bit, and flow control is honoured both ways (the UART reports

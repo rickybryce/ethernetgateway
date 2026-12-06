@@ -954,6 +954,9 @@ impl TelnetSession {
         // the operator was shown sudo's *second* line, a hint about container
         // configuration, and would reasonably have concluded they mistyped.
         if elev == Elevate::Blocked {
+            // On a clear screen, like the sudo refusal: under the
+            // confirmation page it ran past 22 rows.
+            self.clear_screen().await?;
             self.show_error_lines(&blocked_lines()).await?;
             glog!(
                 "Power: {} refused -- no_new_privs is set on this process \
@@ -971,6 +974,7 @@ impl TelnetSession {
         // before the password, in the same place and for the same reason: a
         // screen must not promise a step that cannot happen.
         if elev != Elevate::SudoPassword && !self.authenticated {
+            self.clear_screen().await?;
             self.show_error_lines(&unverified_lines(self.power_arrived_by_relay)).await?;
             // **Says what was observed, not what the setting must be.**  The
             // first version of both this line and the screen asserted
@@ -1016,6 +1020,33 @@ impl TelnetSession {
         // on -- but the file said both that the timestamp exists (the re-feed
         // below) and that it does not, ten lines apart.
         if elev == Elevate::SudoPassword {
+            // **Inside this address's turn, and asked again**, as the login
+            // does (`auth_turn`; this page's own turns are `power_turn`, so a
+            // slow `sudo` never holds up a login).  The check above runs
+            // before a prompt that waits for a human, so sessions parked there
+            // from one address all passed it while the count was 0 and each
+            // got a guess; held from here until the refusal is counted, the
+            // fourth finds the lockout the third set.  A session with no
+            // address has no turn: it is the modem or a CP/M guest, one at a
+            // time by nature.
+            //
+            // **Given back before any screen that waits for a key**: held
+            // across a refusal page, it froze this address's other sessions at
+            // this step until the operator pressed one.
+            let turn = match self.peer_addr {
+                Some(ip) => Some(crate::telnet::power_turn(ip).await),
+                None => None,
+            };
+            if self.power_attempts_exhausted() {
+                glog!(
+                    "Power: {} has used its attempts; not trying the password",
+                    self.power_requester(),
+                );
+                drop(turn);
+                self.clear_screen().await?;
+                self.show_error("Too many tries. Try again later.").await?;
+                return Ok(true);
+            }
             let out = run_elevated(elev, password.as_deref(), &["-v"]).await;
             match out {
                 Ok(o) if !o.status.success() => {
@@ -1038,11 +1069,16 @@ impl TelnetSession {
                     // with no address -- the modem, a CP/M guest -- left no
                     // trace of a refused system password at all.
                     let n = self.record_power_failure();
+                    drop(turn);
                     glog!(
                         "Power: sudo refused for {} (failure {})",
                         self.power_requester(),
                         n,
                     );
+                    // On a clear screen: under the confirmation page and the
+                    // password prompt the refusal ran to 27-29 rows, and the
+                    // title and the question scrolled off a C64's 25.
+                    self.clear_screen().await?;
                     let stderr = String::from_utf8_lossy(&o.stderr);
                     let msg = sudo_error_line(&stderr, self.confirmation_content_width());
                     // **sudo's own line, and then what it cannot say.**  Its
@@ -1083,6 +1119,7 @@ impl TelnetSession {
                 // Including the 30 s timeout, which must read as itself --
                 // see `sudo_spawn_error_line`.
                 Err(e) => {
+                    drop(turn);
                     let msg = sudo_spawn_error_line(&e, self.confirmation_content_width());
                     self.show_error(&msg).await?;
                     return Ok(true);

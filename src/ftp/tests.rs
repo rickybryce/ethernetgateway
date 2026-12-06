@@ -829,6 +829,61 @@ async fn test_a_file_being_uploaded_is_busy() {
     assert_eq!(b.cmd("DELE F.BIN").await.0, 250, "free once the upload is done");
 }
 
+/// **A rename onto a name still being uploaded is busy**, though no file of
+/// that name exists yet: the upload's finish renames over whatever is there by
+/// then, so the renamed file would have been lost under both names.
+#[tokio::test]
+async fn test_a_rename_onto_a_new_name_being_uploaded_is_busy() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("busy_new", false);
+    std::fs::write(s.dir.join("OLD.TXT"), b"keep me").unwrap();
+    let mut a = connect(no_lockouts()).await;
+    a.cmd("USER x").await;
+    a.cmd("PASS y").await;
+    let addr = a.pasv().await;
+    a.w.write_all(b"STOR NEW.TXT\r\n").await.unwrap();
+    let mut data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(a.reply().await.0, 150);
+    data.write_all(b"upload").await.unwrap();
+    let mut b = connect(no_lockouts()).await;
+    b.cmd("USER x").await;
+    b.cmd("PASS y").await;
+    assert_eq!(b.cmd("RNFR OLD.TXT").await.0, 350);
+    assert_eq!(b.cmd("RNTO NEW.TXT").await.0, 450, "renamed onto a name being uploaded");
+    data.shutdown().await.unwrap();
+    drop(data);
+    assert_eq!(a.reply().await.0, 226);
+    assert_eq!(std::fs::read(s.dir.join("OLD.TXT")).unwrap(), b"keep me");
+    assert_eq!(std::fs::read(s.dir.join("NEW.TXT")).unwrap(), b"upload");
+}
+
+/// **STOU on a taken name at the length limit still finds a free one**: the
+/// suffix comes off the end of the name.  Every `name.N` was over 64
+/// characters, so it answered "Already exists".
+#[tokio::test]
+async fn test_stou_with_a_taken_name_at_the_length_limit() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("stou_long", false);
+    let long = "A".repeat(64);
+    std::fs::write(s.dir.join(&long), b"taken").unwrap();
+    let mut c = connect(no_lockouts()).await;
+    c.cmd("USER x").await;
+    c.cmd("PASS y").await;
+    let addr = c.pasv().await;
+    c.w.write_all(format!("STOU {long}\r\n").as_bytes()).await.unwrap();
+    let mut data = TcpStream::connect(addr).await.unwrap();
+    let (code, text) = c.reply().await;
+    assert_eq!(code, 150, "{text}");
+    let fresh = format!("{}.1", "A".repeat(62));
+    assert!(text.contains(&format!("FILE: {fresh}")), "{text}");
+    data.write_all(b"fresh").await.unwrap();
+    data.shutdown().await.unwrap();
+    drop(data);
+    assert_eq!(c.reply().await.0, 226);
+    assert_eq!(std::fs::read(s.dir.join(&fresh)).unwrap(), b"fresh");
+    assert_eq!(std::fs::read(s.dir.join(&long)).unwrap(), b"taken");
+}
+
 /// STOU names a fresh file (RFC 1123: the 150 carries it) in the folder the
 /// argument gives; MLST answers on the control connection; EPRT carries a
 /// real transfer; STAT reports the type; HOST belongs before USER; CWD

@@ -940,7 +940,7 @@
                     <ol>
                         <li>Start the receive: press <strong>U</strong> on the File Transfer menu and choose <strong>K</strong> (no filename is asked: each file keeps the name the peer sends) &mdash; or use the gateway's <strong>Kermit server mode</strong> and have the peer <code>SEND</code> to it.</li>
                         <li>The peer sends an <code>S</code> (Send-Init) with its parameters. The gateway replies with a <code>Y</code> (ACK) carrying its own params; both sides settle on the common subset (block-check type, packet length, window size, capabilities).</li>
-                        <li>The peer sends an <code>F</code> packet with the filename; the gateway validates the path (no traversal) and <code>ACK</code>s.</li>
+                        <li>The peer sends an <code>F</code> packet with the filename; the gateway stores a name it cannot hold with <code>_</code> in place of the unusual characters (<code>temp#1.bin</code> &rarr; <code>temp_1.bin</code>) and <code>ACK</code>s, naming the stored file in the <code>ACK</code> when it changed it.</li>
                         <li>If the peer supports attributes it sends an <code>A</code> packet (size, modification time, mode); the gateway records it and <code>ACK</code>s.</li>
                         <li>The peer streams <code>D</code> (data) packets. The gateway un-quotes each (<code>#</code> / <code>&amp;</code> / <code>~</code>), verifies the block check, and <code>ACK</code>s &mdash; or, with sliding windows, acknowledges several outstanding packets at once and asks for selective retransmit of any that are missing or bad. A corrupt or timed-out packet is <code>NAK</code>'d to re-prompt the sender, up to <code>kermit_max_retries</code> times in a row; one failure more and the gateway sends an <code>E</code> (Error) packet and aborts.</li>
                         <li>The peer sends <code>Z</code> (EOF); the gateway closes the file, applying mtime / mode from the <code>A</code> packet when present.</li>
@@ -1045,7 +1045,7 @@
                 <table class="data-table">
                     <tr><th>Key</th><th>Default</th><th>Meaning</th></tr>
                     <tr><td><code>kermit_negotiation_timeout</code></td><td>300 s</td><td>Time to complete the Send-Init handshake.</td></tr>
-                    <tr><td><code>kermit_packet_timeout</code></td><td>10 s</td><td>Per-packet read deadline after Send-Init.</td></tr>
+                    <tr><td><code>kermit_packet_timeout</code></td><td>10 s</td><td>Per-packet read deadline after Send-Init, when the peer's TIME is 0 (otherwise the peer's TIME applies).</td></tr>
                     <tr><td><code>kermit_max_retries</code></td><td>5</td><td>NAK / timeout retransmits per packet.</td></tr>
                     <tr><td><code>kermit_max_packet_length</code></td><td>4096</td><td>Advertised long-packet length (10&ndash;9024).</td></tr>
                     <tr><td><code>kermit_window_size</code></td><td>4</td><td>Sliding-window depth (1&ndash;31; 1 = stop-and-wait).</td></tr>

@@ -81,8 +81,8 @@ pub(in crate::telnet) fn serial_menu_keys(mode: &str, on_own_port: bool) -> Vec<
 
 /// The wrong-key hint for [`serial_menu_keys`]: alphabetical, with a run of
 /// three or more adjacent letters written as a range, so the busiest screen --
-/// thirteen keys in modem mode -- still prints inside a C64's 38 columns after
-/// `show_error`'s indent (`Press B-I, P, Q, S, T, or X.`).  Same idiom as the
+/// fourteen keys in modem mode -- still prints inside a C64's 38 columns after
+/// `show_error`'s indent (`Press A-I, P, Q, S, T, or X.`).  Same idiom as the
 /// main menu's `A-C` and `R-T`.
 pub(in crate::telnet) fn serial_menu_key_hint(keys: &[char]) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -258,9 +258,16 @@ impl TelnetSession {
             _ => return Ok(()),
         };
 
-        // Validate: must contain at least one digit
-        if !number.chars().any(|c| c.is_ascii_digit()) {
-            self.show_error("Number must contain digits.").await?;
+        // The dialler's own test, or the mapping can never be reached: a
+        // `.` or a letter makes ATDT treat the number as a host name, and an
+        // `=` is the file's separator.  The gateway's own number is answered
+        // before any mapping is looked at.
+        if !crate::serial::is_phone_number(&number) {
+            self.show_error("Use digits, spaces and - ( ) + * #.").await?;
+            return Ok(());
+        }
+        if config::normalize_phone_number(&number) == crate::serial::GATEWAY_PHONE_NUMBER {
+            self.show_error("That is the gateway's own number.").await?;
             return Ok(());
         }
 
@@ -271,20 +278,42 @@ impl TelnetSession {
             Some(s) if !s.is_empty() => s,
             _ => return Ok(()),
         };
+        // `host:port` typed here, as the list shows targets: the port is
+        // taken from it and not asked for.  Saved with the Port prompt's
+        // default added, it became `host:6400:23`, which no dial can parse.
+        // A bare IPv6 address keeps its colons and gets the Port prompt.
+        // `[addr]` without a port is the address, brackets off.
+        let host = match host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            Some(inner) if inner.parse::<std::net::Ipv6Addr>().is_ok() => inner.to_string(),
+            _ => host,
+        };
+        let (host, typed_port) = match crate::relay::split_dial_host_port(&host) {
+            Some((h, p)) if !h.is_empty() => (h, Some(p)),
+            _ if host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err() => {
+                self.show_error("Host is name, or name:port.").await?;
+                return Ok(());
+            }
+            _ => (host, None),
+        };
 
-        self.send(&format!("  {} ", self.cyan("Port (23):")))
-            .await?;
-        self.flush().await?;
-        let port: u16 = match self.get_line_input().await? {
-            Some(s) if s.is_empty() => 23,
-            Some(s) => match s.parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    self.show_error("Invalid port number.").await?;
-                    return Ok(());
-                }
+        if typed_port.is_none() {
+            self.send(&format!("  {} ", self.cyan("Port (23):")))
+                .await?;
+            self.flush().await?;
+        }
+        let port: u16 = match typed_port {
+            Some(p) => p,
+            None => match self.get_line_input().await? {
+                Some(s) if s.is_empty() => 23,
+                Some(s) => match s.parse::<u16>() {
+                    Ok(p) if p > 0 => p,
+                    _ => {
+                        self.show_error("Invalid port number.").await?;
+                        return Ok(());
+                    }
+                },
+                None => return Ok(()),
             },
-            None => return Ok(()),
         };
 
         // Checked load: this path writes the whole file back, so a read
@@ -318,7 +347,10 @@ impl TelnetSession {
             host,
             port,
         });
-        config::save_dialup_mappings(&entries);
+        if config::save_dialup_mappings(&entries).is_err() {
+            self.show_error_lines(&["Could not write the dialup mapping", "file; nothing was saved."]).await?;
+            return Ok(());
+        }
 
         self.send_line("").await?;
         self.send_line("  Mapping saved.").await?;
@@ -356,8 +388,8 @@ impl TelnetSession {
 
         // **The entry shown, from the file as it is now.**  This removed by
         // index from the list read when the screen was drawn and saved that
-        // whole list back, so a mapping added or changed meanwhile -- from the
-        // web page, the desktop editor or another session -- was erased by a
+        // whole list back, so a mapping added or changed meanwhile -- from
+        // another session or by hand in the file -- was erased by a
         // delete of something else.  Read again, checked so a failed read
         // cannot save an empty list, and only the entry the operator saw goes.
         let shown = entries[idx].clone();
@@ -382,12 +414,15 @@ impl TelnetSession {
             return Ok(());
         };
         let removed = current.remove(at);
-        config::save_dialup_mappings(&current);
-        self.send_line(&format!(
-            "  Removed: {} = {}:{}",
-            removed.number, removed.host, removed.port
-        ))
-        .await?;
+        if config::save_dialup_mappings(&current).is_err() {
+            self.show_error_lines(&["Could not write the dialup mapping", "file; nothing was deleted."]).await?;
+            return Ok(());
+        }
+        // Bounded like the list it came from: a long host wrapped here.
+        let w = if self.terminal_type == TerminalType::Petscii { 38 } else { 78 };
+        let removed_line = format!("Removed: {} = {}:{}", removed.number, removed.host, removed.port);
+        self.send_line(&format!("  {}", crate::webbrowser::truncate_to_width(&removed_line, w - 2)))
+            .await?;
         self.send_line("").await?;
         self.send("  Press any key to continue.").await?;
         self.flush().await?;
@@ -1892,9 +1927,12 @@ impl TelnetSession {
             return Ok(());
         }
 
+        // The device path elided as the settings screens elide it: a
+        // by-id path is 70 columns and wrapped twice on a C64.
+        let w = (if self.terminal_type == TerminalType::Petscii { 38 } else { 78 }) - "  Calling ...".len();
         self.send_line(&format!(
             "  Calling {}...",
-            self.amber(&port.port)
+            self.amber(&crate::webbrowser::truncate_path_to_width(&port.port, w))
         ))
         .await?;
         self.send_line("").await?;

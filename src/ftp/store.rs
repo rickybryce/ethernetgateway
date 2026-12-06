@@ -174,12 +174,18 @@ impl Upload {
         }
         self.file.sync_all().await.map_err(io_err)?;
         if let Some(temp) = self.temp.take() {
-            if let Some(why) = crate::cpm::outside_change_refusal(&self.target) {
-                let _ = std::fs::remove_file(&temp);
+            // Off the runtime like every other store operation: the guard
+            // stats each mounted and booted image.
+            let target = self.target.clone();
+            let refusal = tokio::task::spawn_blocking(move || crate::cpm::outside_change_refusal(&target))
+                .await
+                .unwrap_or(Some("Busy."));
+            if let Some(why) = refusal {
+                let _ = tokio::fs::remove_file(&temp).await;
                 return Err(StoreError::Locked(Cow::Borrowed(why)));
             }
             if let Err(e) = tokio::fs::rename(&temp, &self.target).await {
-                let _ = std::fs::remove_file(&temp);
+                let _ = tokio::fs::remove_file(&temp).await;
                 return Err(io_err(e));
             }
         }
@@ -649,12 +655,16 @@ impl LocalStore {
             if dst == src {
                 return Ok(());
             }
+            // Busy whether or not the name exists yet: a STOR to a new name
+            // holds its claim before the file is on disk, and its finish
+            // renames the upload over whatever is there by then -- so a
+            // rename onto that name went through and was then overwritten.
+            if is_being_written(&dst) {
+                return Err(StoreError::Busy);
+            }
             if let Ok(meta) = std::fs::symlink_metadata(&dst) {
                 if meta.is_dir() || src.is_dir() {
                     return Err(StoreError::Exists);
-                }
-                if is_being_written(&dst) {
-                    return Err(StoreError::Busy);
                 }
                 if let Some(why) = crate::cpm::outside_change_refusal(&dst) {
                     return Err(StoreError::Locked(Cow::Borrowed(why)));
@@ -683,7 +693,20 @@ impl LocalStore {
                 .filter(|h| TelnetSession::validate_new_name(h).is_ok())
                 .unwrap_or_else(|| "ftp-upload".to_string());
             for n in 0..10_000u32 {
-                let name = if n == 0 { stem.clone() } else { format!("{stem}.{n}") };
+                // The suffix comes off the stem's end when the two together
+                // would pass the name limit -- a 63- or 64-character hint
+                // that was taken had no candidate left, and STOU, whose whole
+                // job is a free name, answered "Already exists."
+                let name = if n == 0 {
+                    stem.clone()
+                } else {
+                    let suffix = format!(".{n}");
+                    let mut cut = TelnetSession::MAX_FILENAME_LEN.saturating_sub(suffix.len()).min(stem.len());
+                    while !stem.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    format!("{}{suffix}", &stem[..cut])
+                };
                 if TelnetSession::validate_new_name(&name).is_ok() && !parent.join(&name).exists() {
                     let sep = if dir == "/" { "" } else { "/" };
                     return Ok(format!("{dir}{sep}{name}"));

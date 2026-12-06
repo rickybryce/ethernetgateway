@@ -1017,7 +1017,10 @@ fn odt_paragraph_cells(style: &str, row: &[Cell]) -> String {
             continue;
         }
         let want = span_style(cell);
-        if want != open && open.is_some() {
+        // Closed before any space as well as on a change of style: a space
+        // cell carries no emphasis (nothing was struck over it), and left
+        // inside an underline span the gap between two words was underlined.
+        if open.is_some() && (want != open || spaces > 0) {
             body.push_str("</text:span>");
             open = None;
         }
@@ -2070,6 +2073,27 @@ mod tests {
         assert!(
             !xml.contains("<text:span text:style-name=\"EB\">ONE"),
             "the first word must not be caught up in it: {xml}"
+        );
+    }
+
+    /// **Two underlined words keep the gap between them plain**, as it was on
+    /// paper: WordStar underlines `ONE TWO` with `___ ___`, and the space cell
+    /// carries no emphasis.  The span stayed open across it, so the document
+    /// underlined the gap -- and a column-header row's layout spaces with it.
+    #[test]
+    fn test_underlined_words_do_not_underline_the_gap() {
+        let mut job = SpoolJob::with_auto_lf(false);
+        for &b in b"ONE TWO\r___ ___\r\nA    B\r_    _\r\n" {
+            job.push(b);
+        }
+        let xml = odt_content(&job.live_pages());
+        assert!(
+            xml.contains("<text:span text:style-name=\"EU\">ONE</text:span> <text:span text:style-name=\"EU\">TWO</text:span>"),
+            "the space between the words is underlined: {xml}"
+        );
+        assert!(
+            xml.contains("<text:span text:style-name=\"EU\">A</text:span><text:s text:c=\"4\"/><text:span text:style-name=\"EU\">B</text:span>"),
+            "the layout spaces are underlined: {xml}"
         );
     }
 

@@ -404,20 +404,20 @@ impl CpmModem {
                 }
             }
         }
+        if self.mode == Mode::Dialing {
+            self.poll_call(&mut out).await;
+        }
+        // A `+` or two left held with no third: once guard time has passed
+        // they were data.  Checked every cycle, because a guest that types one
+        // `+` and then waits sends no byte that would flush it.
+        if self.mode == Mode::Online {
+            self.release_stale_plus(Instant::now(), &mut out).await;
+        }
         // Drain anything the peer has sent us while online, up to what the
         // guest's RX ring can still hold (backpressure) -- less what this call
         // has already put in `out` (an echo, `CONNECT`), or the caller's
         // `queue_rx` truncates the tail and peer bytes that should have stayed
         // in the socket are lost.
-        // A `+` or two left held with no third: once guard time has passed
-        // they were data.  Checked every cycle, because a guest that types one
-        // `+` and then waits sends no byte that would flush it.
-        if self.mode == Mode::Dialing {
-            self.poll_call(&mut out).await;
-        }
-        if self.mode == Mode::Online {
-            self.release_stale_plus(Instant::now(), &mut out).await;
-        }
         if self.mode == Mode::Online {
             let budget = rx_budget.saturating_sub(out.len());
             self.poll_connection(&mut out, budget, guest_has_rx).await;
@@ -589,8 +589,6 @@ impl CpmModem {
         self.result(out, "OK");
     }
 
-    /// Dial an outbound call: a local serial Port A/B (peer-dial) or a TCP
-    /// `host:port`.
     /// Carrier-wait timeout for a local serial-port peer-dial, from S7
     /// (seconds; power-on default 50).  `S7=0` selects the built-in
     /// `ANSWER_WAIT` fallback.  Bounds a TCP `ATDT host:port` connect too.
@@ -601,6 +599,9 @@ impl CpmModem {
         }
     }
 
+    /// Dial an outbound call: the gateway's menu (keyword or number), a
+    /// local serial Port A/B (peer-dial), `A@`/`B@`/`CPM@host` on another
+    /// gateway, a phonebook number, or a TCP `host:port`.
     async fn dial(&mut self, target: &str, out: &mut Vec<u8>) {
         // Off the free lines for as long as this takes: a dial to the
         // gateway's menu goes online without `start_call`, and a caller must
@@ -802,7 +803,9 @@ impl CpmModem {
         if self.mode != Mode::Online {
             return; // the release found the peer gone
         }
-        if b == b'+' {
+        // The escape character is S2's, as on the physical modem, and above
+        // 127 there is none (Hayes; `PlusEscape::feed` in serial.rs).
+        if self.s_regs[2] <= 127 && b == self.s_regs[2] {
             // A candidate first '+' needs a preceding idle gap (the S12
             // guard); once a run has started, the rest continue it.
             let starts = self.plus_run > 0
@@ -833,7 +836,7 @@ impl CpmModem {
         }
         // Not an escape, or the run broke: flush anything held, then this byte.
         let held = std::mem::replace(&mut self.plus_run, 0) as usize;
-        let mut bytes = vec![b'+'; held];
+        let mut bytes = vec![self.s_regs[2]; held];
         bytes.push(b);
         if !self.write_to_peer(&bytes).await {
             self.hangup(out, true);
@@ -863,7 +866,7 @@ impl CpmModem {
         let held = std::mem::replace(&mut self.plus_run, 0) as usize;
         // They were data, and the last of them is the last data byte.
         self.last_online_at = Some(at);
-        if !self.write_to_peer(&vec![b'+'; held]).await {
+        if !self.write_to_peer(&vec![self.s_regs[2]; held]).await {
             self.hangup(out, true);
         }
     }
@@ -1009,21 +1012,25 @@ impl CpmModem {
     }
 
     /// Emit a Hayes result code, honouring `ATQ` (quiet), `ATV` (verbose vs
-    /// numeric) and `ATX` (low levels collapse BUSY / NO ANSWER to NO CARRIER,
-    /// as a modem without call-progress detection does).
+    /// numeric) and `ATX` (below X3, BUSY / NO ANSWER collapse to NO CARRIER,
+    /// as a modem without call-progress detection does).  Framed with S3/S4,
+    /// as the physical modem frames them.
     fn result(&self, out: &mut Vec<u8>, code: &str) {
         if self.quiet {
             return;
         }
-        let code = if self.x_level == 0 && matches!(code, "BUSY" | "NO ANSWER") {
+        // Below X3, as the physical modem and a real Hayes do: BUSY and NO
+        // ANSWER need call-progress detection, which X3 and up report.
+        let code = if self.x_level < 3 && matches!(code, "BUSY" | "NO ANSWER") {
             "NO CARRIER"
         } else {
             code
         };
+        let (cr, lf) = (self.s_regs[3], self.s_regs[4]);
         if self.verbose {
-            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(&[cr, lf]);
             out.extend_from_slice(code.as_bytes());
-            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(&[cr, lf]);
         } else {
             let n: u8 = match code {
                 "OK" => b'0',
@@ -1035,7 +1042,7 @@ impl CpmModem {
                 _ => b'4', // ERROR and anything unmapped
             };
             out.push(n);
-            out.push(b'\r');
+            out.push(cr);
         }
     }
 }
@@ -1085,7 +1092,7 @@ async fn call_remote_peer(label: &'static str, host: String) -> Placed {
     // `CONNECT` is only written for `Answered`: the guest's software treats
     // it as carrier, so it must not stand for a channel that was merely
     // claimed.  Busy and no-answer are told apart exactly as the local
-    // peer-dial tells them, and `result` folds both to NO CARRIER at X0.
+    // peer-dial tells them, and `result` folds both to NO CARRIER below X3.
     match crate::relay::claim_remote_peer(ip, label).await {
         crate::relay::PeerClaim::Answered(dup) => Placed::connected(dup),
         crate::relay::PeerClaim::Failed(why) => {
@@ -2150,6 +2157,70 @@ mod tests {
         assert_eq!(peer_got(&mut near).await, b"");
         let out = m.service(b"++".to_vec(), 65536, false).await;
         assert!(String::from_utf8_lossy(&out).contains("OK"), "+++ under S12=0 escapes");
+    }
+
+    /// **BUSY and NO ANSWER need X3 or higher**, as on the physical modem and a
+    /// real Hayes; below it they are NO CARRIER.  Only X0 folded them, so a
+    /// guest at X1 got numeric 7 where it parses only 0-4.
+    #[tokio::test]
+    async fn test_busy_and_no_answer_fold_to_no_carrier_below_x3() {
+        let mut m = CpmModem::new(true);
+        for (x, busy, no_answer) in [
+            (0, "NO CARRIER", "NO CARRIER"),
+            (1, "NO CARRIER", "NO CARRIER"),
+            (2, "NO CARRIER", "NO CARRIER"),
+            (3, "BUSY", "NO ANSWER"),
+            (4, "BUSY", "NO ANSWER"),
+        ] {
+            m.x_level = x;
+            let mut out = Vec::new();
+            m.result(&mut out, "BUSY");
+            assert_eq!(out, format!("\r\n{busy}\r\n").into_bytes(), "BUSY at X{x}");
+            let mut out = Vec::new();
+            m.result(&mut out, "NO ANSWER");
+            assert_eq!(out, format!("\r\n{no_answer}\r\n").into_bytes(), "NO ANSWER at X{x}");
+        }
+    }
+
+    /// **Result codes are framed with S3 and S4**, which `ATS3=`/`ATS4=`
+    /// set, `AT&W` saves and `ATS3?` reports -- as the physical modem frames
+    /// them.  They were always CR LF.
+    #[tokio::test]
+    async fn test_result_codes_follow_s3_and_s4() {
+        let mut m = CpmModem::new(true);
+        m.s_regs[3] = b'!';
+        m.s_regs[4] = b'^';
+        let mut out = Vec::new();
+        m.result(&mut out, "OK");
+        assert_eq!(out, b"!^OK!^");
+        m.verbose = false;
+        let mut out = Vec::new();
+        m.result(&mut out, "OK");
+        assert_eq!(out, b"0!");
+    }
+
+    /// **The escape character is S2's.**  `ATS2=33` makes `!!!` the escape
+    /// and `+++` plain data, as on the physical modem; it was always `+`.
+    #[tokio::test]
+    async fn test_the_escape_character_follows_s2() {
+        let (mut m, mut near) = online_modem().await;
+        m.s_regs[2] = b'!';
+        m.last_online_at = None;
+        let out = m.service(b"+++".to_vec(), 65536, false).await;
+        assert!(!String::from_utf8_lossy(&out).contains("OK"), "+++ escaped under S2=33");
+        assert_eq!(peer_got(&mut near).await, b"+++", "+++ is data now");
+        m.last_online_at = Some(Instant::now() - m.escape_guard());
+        let out = m.service(b"!!!".to_vec(), 65536, false).await;
+        assert!(String::from_utf8_lossy(&out).contains("OK"), "!!! did not escape under S2=33");
+        assert_eq!(peer_got(&mut near).await, b"", "the escape went to the peer");
+
+        // Above 127, no escape at all: the byte is data, however it arrives.
+        let (mut m, mut near) = online_modem().await;
+        m.s_regs[2] = 200;
+        m.last_online_at = None;
+        let out = m.service(vec![200, 200, 200], 65536, false).await;
+        assert!(!String::from_utf8_lossy(&out).contains("OK"), "S2=200 escaped");
+        assert_eq!(peer_got(&mut near).await, vec![200, 200, 200]);
     }
 
     #[tokio::test]

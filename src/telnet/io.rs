@@ -129,21 +129,27 @@ impl InboundTelnet {
 
     /// Read the rest of a command a bridge left half-read when it ended, so
     /// the next prompt's reader -- which starts in data -- does not take its
-    /// tail (a NAWS body, an option byte) as a keypress.  Bounded twice over:
-    /// each byte is waited for at most `FINISH_BYTE_WAIT`, and no more bytes
-    /// are read than a capped subnegotiation can hold.  What it gives up on is
-    /// dropped, and the state starts afresh.
+    /// tail (a NAWS body, an option byte) as a keypress.  Bounded as a whole,
+    /// like the session's `finish_iac`: one second for the rest of the
+    /// command, however it arrives, and no more bytes than a capped
+    /// subnegotiation can hold.  (A bound per byte let a peer that trickled
+    /// a subnegotiation hold the prompt for most of an hour.)  What it gives
+    /// up on is dropped, and the state starts afresh.  `next` is cancel-safe,
+    /// so the timeout cannot tear a byte.
     pub(crate) async fn finish(&mut self, reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send)) {
-        const FINISH_BYTE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
-        for _ in 0..MAX_SB_BODY_BYTES + 8 {
-            if self.state == InboundState::Data {
-                return;
+        const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+        let _ = tokio::time::timeout(FINISH_WAIT, async {
+            for _ in 0..MAX_SB_BODY_BYTES + 8 {
+                if self.state == InboundState::Data {
+                    return;
+                }
+                match self.next(reader).await {
+                    Ok(Some(_)) => {}
+                    _ => return,
+                }
             }
-            match tokio::time::timeout(FINISH_BYTE_WAIT, self.next(reader)).await {
-                Ok(Ok(Some(_))) => {}
-                _ => break,
-            }
-        }
+        })
+        .await;
         self.state = InboundState::Data;
     }
 
@@ -328,12 +334,9 @@ impl TelnetSession {
         }
     }
 
-    /// Read a single data byte from the session. In telnet mode, IAC
-    /// sequences are consumed transparently. DO/WILL option requests
-    /// get WONT/DONT replies (RFC 855) except for options we support
-    /// (ECHO, SGA, TTYPE, NAWS). AYT (Are You There) gets a visible
-    /// reply. IP (Interrupt Process) and BRK (Break) surface as the
-    /// terminal's ESC byte so callers treat them like a Ctrl+C / ESC.
+    /// Read a single data byte from the session -- see
+    /// `session_read_byte_inner` -- through the byte trace.
+    ///
     /// Byte trace wrapper.  Every session byte -- telnet, SSH or serial --
     /// passes through here, whichever reader eventually consumes it, so this
     /// is the one place that can answer "what did the gateway actually receive
@@ -380,6 +383,11 @@ impl TelnetSession {
         r
     }
 
+    /// Read a single data byte from the session. In telnet mode, IAC
+    /// sequences are consumed transparently, and option requests are
+    /// answered by [`Self::handle_telnet_option`]. AYT (Are You There) gets a
+    /// visible reply. IP (Interrupt Process) and BRK (Break) surface as the
+    /// terminal's ESC byte so callers treat them like a Ctrl+C / ESC.
     async fn session_read_byte_inner(&mut self) -> Result<Option<u8>, std::io::Error> {
         if let Some(b) = self.pushback.take() {
             // A pushed-back byte is a real one, so it decides what "straight
@@ -581,7 +589,9 @@ impl TelnetSession {
 
     /// Reply to peer WILL/WONT/DO/DONT per RFC 855. Options we want
     /// enabled (ECHO, SGA on our side; SGA, TTYPE, NAWS on peer's side)
-    /// treat the matching ack as a no-op. Everything else is refused
+    /// treat the matching ack as a no-op. BINARY is agreed both ways, DO
+    /// STATUS gets WILL, and DO TIMING-MARK gets a WILL every time (it marks
+    /// a point in the stream, not a mode). Everything else is refused
     /// once. DONT/WONT get a matching ack only if we had actually
     /// advertised the corresponding WILL/DO.
     pub(in crate::telnet) async fn handle_telnet_option(
@@ -846,6 +856,23 @@ impl TelnetSession {
     /// `Y/N` prompt read via BDOS 1/6), skipping the prompt.
     pub(in crate::telnet) async fn drain_trailing_eol(&mut self, max: usize) {
         self.drain_trailing_eol_muted(max, false).await
+    }
+
+    /// After an Enter answered a key prompt: drop the LF (or NUL) of its CR LF
+    /// and nothing else.  Unlike `drain_trailing_eol` a second CR is kept --
+    /// it is a second Enter, pasted or typed fast, and answers the next page.
+    pub(in crate::telnet) async fn drain_lf_after_cr(&mut self) {
+        if self.pushback.is_some() {
+            return;
+        }
+        match tokio::time::timeout(std::time::Duration::from_millis(20), self.session_read_byte()).await {
+            Ok(Ok(Some(b'\n' | 0))) => {}
+            Ok(Ok(Some(b))) => self.pushback = Some(b),
+            // A read dropped on the timeout can leave a telnet command half
+            // read (a NAWS from a resize at the same moment): settled, as
+            // `drain_trailing_eol` settles it, so the next reader starts in data.
+            _ => self.finish_iac().await,
+        }
     }
 
     /// `drain_trailing_eol`, with the byte trace suppressed.
@@ -1275,6 +1302,11 @@ impl TelnetSession {
                         || b == b'\n'
                         || is_esc_key(b, self.terminal_type == TerminalType::Petscii) =>
                 {
+                    // Enter is one key: the LF of a CR LF goes with it, or it
+                    // answers whatever waits next (see `wait_for_key_returning`).
+                    if b == b'\r' {
+                        self.drain_lf_after_cr().await;
+                    }
                     return Ok(());
                 }
                 None => {
@@ -1893,6 +1925,14 @@ impl TelnetSession {
                         || b == b'\n'
                         || is_esc_key(b, self.terminal_type == TerminalType::Petscii) =>
                 {
+                    // Enter is one key.  A client that sends CR LF (PuTTY,
+                    // Windows telnet) left the LF queued, and the next page's
+                    // wait took it at once: one Enter turned two pages.  Only
+                    // the LF goes (`drain_lf_after_cr`): a second CR is a
+                    // second Enter, unlike the menus' `drain_trailing_eol`.
+                    if b == b'\r' {
+                        self.drain_lf_after_cr().await;
+                    }
                     return Ok(b);
                 }
                 None => {

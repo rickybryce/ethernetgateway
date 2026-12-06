@@ -60,9 +60,10 @@ use crate::logger::glog;
 /// How long to wait for our own machine to answer.
 ///
 /// Generous for a connection that never leaves the host, and deliberately short
-/// enough that checking four listeners cannot hang a configuration screen. A
-/// firewall that DROPs rather than REJECTs gives no answer at all, so the
-/// timeout *is* the detection in the commonest case.
+/// enough that checking all five listeners (telnet, SSH, Kermit, FTP, web: 6 s
+/// at worst) cannot hang a configuration screen. A firewall that DROPs rather
+/// than REJECTs gives no answer at all, so the timeout *is* the detection in
+/// the commonest case.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// What one probe found.
@@ -359,7 +360,7 @@ pub fn cycle() -> u64 {
 /// stored unconditionally. Both run the probes on a blocking thread that a
 /// restart does not stop -- the web page's `POST /save` is itself a
 /// `spawn_blocking`, and a Save and Restart from another surface can land
-/// while it is still inside four connect timeouts -- so their check could
+/// while it is still inside five connect timeouts -- so their check could
 /// store the old cycle's answers (refused, because those listeners had just
 /// closed) over the new cycle's cleared table, and redden ports the new cycle
 /// never tested. The guard existed for the desktop and the startup check and

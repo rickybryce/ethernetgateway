@@ -515,6 +515,42 @@ async fn test_credential_checks_take_turns_per_address() {
     }
 }
 
+/// **The power page's sudo guess is inside a turn, as the login's is**:
+/// asked again once the password is typed, counted, and the turn given back
+/// before anything is shown.  Checked once before the prompt, sessions parked
+/// at it from one address each got a guess; held across the refusal page,
+/// the turn froze the address until a key.  Bounded to `power_action`.
+#[cfg(unix)]
+#[test]
+fn test_the_power_page_guesses_inside_a_turn() {
+    let src = include_str!("power.rs").replace("\r\n", "\n");
+    let f = &src[src.find("async fn power_action(").expect("the fn")..];
+    let f = &f[..f.find("\n    }\n").expect("its end")];
+    let turn = f.find("power_turn(").expect("no turn");
+    let check = turn + f[turn..].find("power_attempts_exhausted()").expect("not asked again in the turn");
+    let guess = f.find("&[\"-v\"]").expect("no sudo -v");
+    let count = f.find("record_power_failure()").expect("no count");
+    assert!(turn < check && check < guess && guess < count, "the check and the count are not inside one turn");
+    let back = count + f[count..].find("drop(turn)").expect("the turn is kept after the count");
+    let shown = count + f[count..].find(".await?").expect("nothing shown");
+    assert!(back < shown, "the turn is held while the refusal is shown");
+    assert!(!f.contains("auth_turn("), "the login's turn: a slow sudo holds up logins");
+}
+
+/// **A power-page turn does not hold up a login from the same address**: the
+/// two are separate, so `sudo -v` taking its full timeout delays nobody's
+/// login.  And each is still one at a time.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_power_turn_does_not_block_a_login() {
+    let ip: IpAddr = "192.0.2.77".parse().unwrap();
+    let short = std::time::Duration::from_millis(100);
+    let held = power_turn(ip).await;
+    assert!(tokio::time::timeout(short, auth_turn(ip)).await.is_ok(), "a login waited on the power page");
+    assert!(tokio::time::timeout(short, power_turn(ip)).await.is_err(), "two sudo guesses overlapped");
+    drop(held);
+}
+
 #[test]
 fn test_lockout_different_ips() {
     let lockouts: LockoutMap = Arc::new(Mutex::new(HashMap::new()));
@@ -10515,6 +10551,52 @@ async fn test_is_symlink_sees_the_link_not_its_target() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// **The Gateway Shell does not follow a symbolic link**, as DIR and FIND
+/// never did.  `ERA LINK` deleted the file the link pointed at, and `REN`
+/// moved that file out of its folder; a link to a folder could be walked
+/// through.  Both links stay inside the transfer folder, which is the case
+/// the jail's prefix check let through.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_the_gateway_shell_does_not_follow_a_symlink() {
+    use tokio::io::AsyncReadExt;
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    struct TransferDirGuard(String);
+    impl Drop for TransferDirGuard {
+        fn drop(&mut self) {
+            config::update_config_value("transfer_dir", &self.0);
+        }
+    }
+    let _dir_guard = TransferDirGuard(config::get_config().transfer_dir);
+    let base = std::env::temp_dir().join(format!("eg_cpm_symlink_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("REAL")).unwrap();
+    std::fs::write(base.join("REAL").join("TARGET.TXT"), b"keep").unwrap();
+    std::os::unix::fs::symlink(base.join("REAL").join("TARGET.TXT"), base.join("LINK.TXT")).unwrap();
+    std::os::unix::fs::symlink(base.join("REAL"), base.join("DIRLINK")).unwrap();
+    config::update_config_value("transfer_dir", &base.to_string_lossy());
+
+    async fn shell(f: impl AsyncFnOnce(&mut TelnetSession)) -> String {
+        let (mut session, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+        f(&mut session).await;
+        drop(session);
+        let mut out = Vec::new();
+        peer.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    }
+    let era = shell(async |s| s.cpm_era("LINK.TXT").await.unwrap()).await;
+    let ren = shell(async |s| s.cpm_ren("MOVED.TXT", "LINK.TXT").await.unwrap()).await;
+    let through = shell(async |s| s.cpm_era("DIRLINK/TARGET.TXT").await.unwrap()).await;
+    let target_kept = std::fs::read(base.join("REAL").join("TARGET.TXT")).ok();
+    let moved = base.join("MOVED.TXT").exists();
+    let _ = std::fs::remove_dir_all(&base);
+
+    assert_eq!(target_kept.as_deref(), Some(&b"keep"[..]), "a command reached the target: {era} | {ren} | {through}");
+    assert!(!moved, "REN moved the link's target: {ren}");
+    assert!(era.contains("File not found"), "{era}");
+    assert!(through.contains("No such directory"), "{through}");
+}
+
 /// `numbered_received_name` implements the DOS/CP-M-Kermit 8.3 collision
 /// scheme exactly as the user specified (and as kercpm3 does on a
 /// download collision): keep the base within 8 chars, appending the
@@ -12192,6 +12274,45 @@ async fn test_the_arming_window_still_lets_a_person_continue() {
     .await
     .expect("a keypress after the arming window must be accepted")
     .expect("wait_for_key must not error on a real key");
+}
+
+/// **One Enter is one key** to a pager, from a client that sends CR LF
+/// (PuTTY, Windows telnet).  The LF stayed queued and the next page's wait
+/// took it at once, so one Enter turned two help pages; the same for the
+/// Gateway Shell's `--More--`, and `wait_for_key` left it for the next screen.
+#[tokio::test]
+async fn test_a_cr_lf_enter_is_one_keypress() {
+    let (mut session, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+    use tokio::io::AsyncWriteExt;
+    let wait = std::time::Duration::from_millis(1000);
+
+    peer.write_all(b"\r\nq").await.unwrap();
+    peer.flush().await.unwrap();
+    assert_eq!(tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap(), b'\r');
+    assert_eq!(
+        tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap(),
+        b'q',
+        "the LF of the Enter answered the next page"
+    );
+
+    peer.write_all(b"\r\nk").await.unwrap();
+    peer.flush().await.unwrap();
+    tokio::time::timeout(wait, session.wait_for_key()).await.unwrap().unwrap();
+    assert_eq!(
+        tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap(),
+        b'k',
+        "wait_for_key left the LF for the next screen"
+    );
+
+    // Two Enters in a row are two keys: only an LF goes with a CR.
+    peer.write_all(b"\r\r").await.unwrap();
+    peer.flush().await.unwrap();
+    assert_eq!(tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap(), b'\r');
+    assert_eq!(
+        tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap(),
+        b'\r',
+        "the second Enter was swallowed"
+    );
 }
 
 /// The menu drawn after a transfer must not act on the protocol's leftovers.
@@ -16846,6 +16967,34 @@ async fn test_a_half_read_command_is_finished_not_left_for_the_prompt() {
     assert_eq!(ser.matches("inbound.finish(&mut *self.reader).await;").count(), 1, "the ring screen");
 }
 
+/// **A bridge's finish is bounded as a whole**, like the session's
+/// `finish_iac`.  Bounded per byte, a peer that trickled a subnegotiation --
+/// one byte every 400 ms, each inside the per-byte wait -- held the prompt for
+/// as long as it kept going, most of an hour at the subnegotiation cap.
+#[tokio::test(start_paused = true)]
+async fn test_a_bridge_finish_is_bounded_against_a_trickled_subnegotiation() {
+    use tokio::io::AsyncWriteExt;
+    let (mut peer, mut local) = tokio::io::duplex(64);
+    peer.write_all(&[IAC, SB, OPT_NAWS]).await.unwrap();
+    let trickle = tokio::spawn(async move {
+        for _ in 0..1000 {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            if peer.write_all(b"x").await.is_err() {
+                break;
+            }
+        }
+    });
+    let reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send) = &mut local;
+    let mut inbound = InboundTelnet::default();
+    let short = std::time::Duration::from_millis(50);
+    assert!(tokio::time::timeout(short, read_gateway_event(reader, true, &mut inbound)).await.is_err());
+    let start = tokio::time::Instant::now();
+    inbound.finish(reader).await;
+    let took = start.elapsed();
+    trickle.abort();
+    assert!(took <= std::time::Duration::from_millis(1100), "finish took {took:?}");
+}
+
 /// **A caller who never answers detection is an abandoned session, not an
 /// error.**  Detection says goodbye and ends with `TimedOut`, and `run` used to
 /// pass that up through its `?` -- outside the arm that treats an idle timeout
@@ -18454,7 +18603,7 @@ fn test_a_dialup_delete_rereads_and_removes_only_what_was_shown() {
     let body = &src[start..start + src[start..].find("\n    }\n").expect("its end")];
     let load = body.find("config::try_load_dialup_mappings()").expect("the delete does not read the file again");
     let find = body.find("current.iter().position(|e| *e == shown)").expect("the delete does not match the shown entry");
-    let save = body.find("config::save_dialup_mappings(&current);").expect("the delete does not save the fresh list");
+    let save = body.find("config::save_dialup_mappings(&current)").expect("the delete does not save the fresh list");
     assert!(load < find && find < save, "read, match, then save");
     assert!(!body.contains("entries.remove("), "the delete still removes from the stale list");
 }
