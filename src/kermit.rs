@@ -7390,6 +7390,139 @@ fn parse_kermit_date(s: &str) -> Option<u64> {
 // TESTS
 // =============================================================================
 
+/// One drill of every Kermit server command, for each real transport to run:
+/// the TCP listener (`kermit::tests`) and an always-on serial port down a pty
+/// (`serial::tests`).  The unit tests above drive each command over an
+/// in-memory pipe; this proves the same commands through the code a real
+/// connection takes.
+#[cfg(test)]
+pub(crate) mod server_drill {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    /// The config lock, the shared test settings, and a fresh `transfer_dir`
+    /// of the drill's own -- each put back on drop.
+    pub(crate) struct DrillGuard {
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+        saved: String,
+        pub(crate) dir: std::path::PathBuf,
+    }
+
+    impl DrillGuard {
+        pub(crate) async fn acquire(tag: &str) -> DrillGuard {
+            let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+            let saved = config::get_config().transfer_dir;
+            super::tests::init_test_config();
+            let dir = std::env::temp_dir().join(format!("egw-kdrill-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            config::update_config_value("transfer_dir", dir.to_str().unwrap());
+            DrillGuard { _lock, saved, dir }
+        }
+    }
+
+    impl Drop for DrillGuard {
+        fn drop(&mut self) {
+            config::update_config_value("transfer_dir", &self.saved);
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Every byte value, several times over: NUL, the control range, 0xFF,
+    /// and the prefix characters `#`, `&` and `~`.
+    fn binary() -> Vec<u8> {
+        (0..=255u8).cycle().take(3000).collect()
+    }
+
+    /// Run every command once against a server already listening on `r`/`w`,
+    /// checking each one's effect on `dir` (the server's `transfer_dir`).
+    /// Leaves the server idle and serving; the caller ends the session.
+    pub(crate) async fn every_command(
+        r: &mut (impl AsyncRead + Unpin),
+        w: &mut (impl AsyncWrite + Unpin),
+        dir: &std::path::Path,
+    ) {
+        let bin = binary();
+        std::fs::write(dir.join("data.bin"), &bin).unwrap();
+        std::fs::write(dir.join("note.txt"), b"line one\r\nline two\r\n").unwrap();
+
+        // K / G K, G H, G U.
+        let version = kermit_client_version(r, w, false, false, false).await.expect("REMOTE KERMIT");
+        assert!(version.contains(env!("CARGO_PKG_VERSION")), "REMOTE KERMIT: {version:?}");
+        let help = kermit_client_help(r, w, false, false, false).await.expect("REMOTE HELP");
+        assert!(help.to_ascii_lowercase().contains("kermit"), "REMOTE HELP: {help:?}");
+        kermit_client_space(r, w, false, false, false).await.expect("REMOTE SPACE");
+
+        // S: an upload, every byte value, under a name stored converted.
+        let up = [KermitSendFile { name: "up#1.bin", data: &bin, modtime: None, mode: None }];
+        kermit_send(r, w, &up, false, false, false).await.expect("SEND");
+        assert_eq!(
+            std::fs::read(dir.join("up_1.bin")).expect("SEND did not store up#1.bin as up_1.bin"),
+            bin,
+            "SEND stored different bytes"
+        );
+
+        // R: a download, every byte value.
+        let got = kermit_client_get(r, w, "data.bin", false, false, false).await.expect("GET");
+        assert_eq!(got.len(), 1, "GET");
+        assert!(got[0].data == bin, "GET returned different bytes");
+
+        // G D, G T.
+        let listing = kermit_client_dir(r, w, false, false, false).await.expect("REMOTE DIR");
+        assert!(listing.contains("data.bin") && listing.contains("up_1.bin"), "REMOTE DIR: {listing:?}");
+        let typed = kermit_client_type(r, w, "note.txt", false, false, false).await.expect("REMOTE TYPE");
+        assert!(typed.contains("line two"), "REMOTE TYPE: {typed:?}");
+
+        // G R, G E.
+        kermit_client_rename(r, w, "up_1.bin", "moved.bin", false, false, false).await.expect("REMOTE RENAME");
+        assert!(dir.join("moved.bin").is_file() && !dir.join("up_1.bin").exists(), "REMOTE RENAME");
+        kermit_client_delete(r, w, "moved.bin", false, false, false).await.expect("REMOTE DELETE");
+        assert!(!dir.join("moved.bin").exists(), "REMOTE DELETE");
+
+        // G m, G C, then S and R inside the folder, G C .., G d.
+        kermit_client_mkdir(r, w, "sub", false, false, false).await.expect("REMOTE MKDIR");
+        assert!(dir.join("sub").is_dir(), "REMOTE MKDIR");
+        kermit_client_cwd(r, w, "sub", false, false, false).await.expect("REMOTE CD");
+        let inner = [KermitSendFile { name: "inner.txt", data: b"inside", modtime: None, mode: None }];
+        kermit_send(r, w, &inner, false, false, false).await.expect("SEND after CD");
+        assert_eq!(std::fs::read(dir.join("sub").join("inner.txt")).ok().as_deref(), Some(&b"inside"[..]), "SEND after CD");
+        let got = kermit_client_get(r, w, "inner.txt", false, false, false).await.expect("GET after CD");
+        assert_eq!(got[0].data, b"inside", "GET after CD");
+        kermit_client_delete(r, w, "inner.txt", false, false, false).await.expect("REMOTE DELETE after CD");
+        kermit_client_cwd(r, w, "..", false, false, false).await.expect("REMOTE CD ..");
+        kermit_client_rmdir(r, w, "sub", false, false, false).await.expect("REMOTE RMDIR");
+        assert!(!dir.join("sub").exists(), "REMOTE RMDIR");
+
+        // Refusals, each answered and the server still serving after them.
+        kermit_client_get(r, w, "absent.bin", false, false, false)
+            .await
+            .expect_err("GET of a missing file");
+        kermit_client_rmdir(r, w, "absent", false, false, false)
+            .await
+            .expect_err("REMOTE RMDIR of a missing folder");
+        w.write_all(&build_packet(TYPE_HOST, 0, b"ls", b'1', 0, 0, CR)).await.unwrap();
+        w.flush().await.unwrap();
+        let mut state = ReadState::default();
+        let answer = read_packet(
+            r,
+            false,
+            false,
+            b'1',
+            CR,
+            false,
+            &mut state,
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(5)),
+        )
+        .await
+        .expect("no answer to a host command");
+        assert_eq!(answer.kind, TYPE_ERROR, "a host command is refused");
+        let version = kermit_client_version(r, w, false, false, false)
+            .await
+            .expect("the server stopped serving after its refusals");
+        assert!(version.contains(env!("CARGO_PKG_VERSION")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12552,7 +12685,7 @@ mod tests {
 
     /// Initialise the global config singleton with reasonable defaults
     /// for tests.  No-op if already initialised.
-    fn init_test_config() {
+    pub(super) fn init_test_config() {
         // Setting the singleton via update_config_value is the
         // simplest way to ensure the kermit_* fields are populated
         // even if the config file isn't present.
@@ -15104,18 +15237,10 @@ mod tests {
     /// runs to completion and ckermit exits).  Verifies the server's
     /// S-dispatch path with a real ckermit peer end-to-end.
     ///
-    /// Why we don't have script-driven server-mode interop tests for
-    /// `finish` / `bye` / `remote dir` / `remote cd` / `remote kermit`:
-    /// those are interactive commands that ckermit refuses to run
-    /// without a tty even in `-B` batch mode (it errors out with
-    /// "/dev/tty is not a terminal device" before sending the
-    /// command).  Working around that requires a pseudo-tty wrapper
-    /// (e.g. `script -qc` / `unbuffer`) which is platform-fragile and
-    /// out of scope for an `#[ignore]`'d test.  Those code paths are
-    /// instead covered by in-process tests using `kermit_server` as
-    /// the peer (see `test_server_g_*` and `test_client_*` above) —
-    /// the wire flow is identical, so the test value is in the
-    /// protocol-level coverage rather than the cross-process exercise.
+    /// The REMOTE commands, FINISH and the rest are driven from real
+    /// C-Kermit by `test_ckermit_every_command_through_the_tcp_listener`:
+    /// C-Kermit refuses them without a terminal ("/dev/tty is not a terminal
+    /// device"), so that test runs it under `script`, which gives it one.
     ///
     /// As of the G-text inverse-file-transfer fix, all four G-text
     /// responses (DIR / SPACE / KERMIT / HELP) drive the *same*
@@ -15596,5 +15721,155 @@ mod tests {
         // spawn terminates cleanly — otherwise the join below deadlocks.
         drop(gw_w);
         let _ = peer_task.await;
+    }
+
+    /// **Every server command, through the TCP listener's own connection
+    /// code and a real socket** -- not the in-memory pipe the tests above
+    /// use.  The drill is [`server_drill::every_command`], the one the serial
+    /// port runs too.  FINISH then ends the session and the listener closes
+    /// the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_every_server_command_over_the_tcp_listener() {
+        use tokio::io::AsyncReadExt;
+        let guard = server_drill::DrillGuard::acquire("tcp").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            crate::telnet::serve_kermit_connection(stream, addr).await;
+        });
+        let (mut r, mut w) = tokio::net::TcpStream::connect(at).await.unwrap().into_split();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            server_drill::every_command(&mut r, &mut w, &guard.dir),
+        )
+        .await
+        .expect("the drill did not finish over TCP");
+        kermit_client_finish(&mut r, &mut w, false, false, false).await.expect("FINISH");
+        let mut rest = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(5), r.read_to_end(&mut rest))
+            .await
+            .expect("the connection stayed open after FINISH")
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the session did not end after FINISH")
+            .unwrap();
+    }
+
+    /// **Every server command from real C-Kermit, through the TCP listener's
+    /// own connection code** -- connected as the Kermit page tells people to
+    /// (`set host … /raw-socket`; `/telnet` there waits two minutes for
+    /// telnet replies the listener never sends, measured).  The two tests
+    /// above run `kermit_server` in telnet framing, which port 2424 does not
+    /// use, and only GET and SEND.
+    /// C-Kermit refuses REMOTE commands without a terminal, so it runs under
+    /// `script`, which gives it one; its screen goes to a log that the
+    /// markers below are read from.
+    ///
+    /// `#[ignore]`: needs `kermit` and `script` on PATH.  Measured with
+    /// C-Kermit 10.0.416 Beta.12.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn test_ckermit_every_command_through_the_tcp_listener() {
+        use std::process::Stdio;
+        use tokio::process::Command;
+        for tool in ["kermit", "script"] {
+            let found = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("command -v {tool}"))
+                .stdout(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !found {
+                crate::interop::skipping("ckermit and script on PATH");
+                return;
+            }
+        }
+        let guard = server_drill::DrillGuard::acquire("ckermit").await;
+        let served = &guard.dir;
+        let bin: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
+        std::fs::write(served.join("data.bin"), &bin).unwrap();
+        std::fs::write(served.join("note.txt"), b"line one\r\nline two\r\n").unwrap();
+        let local = served.with_extension("local");
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        std::fs::write(local.join("up#1.bin"), &bin).unwrap();
+        std::fs::write(local.join("inner.txt"), b"inside").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            crate::telnet::serve_kermit_connection(stream, addr).await;
+        });
+
+        // Each command is followed by a marker C-Kermit prints only when it
+        // failed (or, for the host command, when it did not).
+        let steps: &[(&str, &str)] = &[
+            ("remote kermit version", "version"),
+            ("remote help", "help"),
+            ("remote space", "space"),
+            ("send {up#1.bin}", "send"),
+            ("get data.bin", "get"),
+            ("remote dir", "dir"),
+            ("remote type note.txt", "type"),
+            ("remote rename up_1.bin moved.bin", "rename"),
+            ("remote delete moved.bin", "delete"),
+            ("remote mkdir sub", "mkdir"),
+            ("remote cd sub", "cd"),
+            ("send inner.txt", "send-in-sub"),
+            ("get /as-name:inner_back.txt inner.txt", "get-in-sub"),
+            ("remote delete inner.txt", "delete-in-sub"),
+            ("remote cd ..", "cd-up"),
+            ("remote rmdir sub", "rmdir"),
+        ];
+        let mut take = format!(
+            "set host 127.0.0.1:{port} /raw-socket\nif fail exit 2\ncd {}\nset file type binary\nset file names literal\nset exit warning off\n",
+            local.display()
+        );
+        for (cmd, name) in steps {
+            take.push_str(&format!("{cmd}\nif fail echo STEP-FAILED:{name}\n"));
+        }
+        take.push_str("remote host ls\nif success echo STEP-FAILED:host-accepted\n");
+        take.push_str("remote kermit version\nif fail echo STEP-FAILED:after-refusal\n");
+        take.push_str("finish\nif fail echo STEP-FAILED:finish\necho ALL-STEPS-RAN\nexit 0\n");
+        let take_path = local.join("drill.ksc");
+        std::fs::write(&take_path, take).unwrap();
+        let log = local.join("screen.log");
+
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            Command::new("script")
+                .arg("-qec")
+                .arg(format!("kermit {} -Y", take_path.display()))
+                .arg(&log)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status(),
+        )
+        .await
+        .expect("C-Kermit did not finish within 120 s")
+        .expect("spawn script");
+        let screen = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
+        let failed: Vec<&str> = screen
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("STEP-FAILED:"))
+            .collect();
+        assert!(failed.is_empty(), "C-Kermit reported failures: {failed:?}\n{screen}");
+        assert!(screen.contains("ALL-STEPS-RAN"), "the script stopped early ({status:?}):\n{screen}");
+        assert!(screen.contains(env!("CARGO_PKG_VERSION")), "REMOTE KERMIT VERSION:\n{screen}");
+        assert!(screen.contains("up_1.bin"), "REMOTE DIR did not list the stored upload:\n{screen}");
+        assert!(screen.contains("line two"), "REMOTE TYPE:\n{screen}");
+        assert!(std::fs::read(local.join("data.bin")).ok() == Some(bin), "GET returned different bytes");
+        assert_eq!(std::fs::read(local.join("inner_back.txt")).ok().as_deref(), Some(&b"inside"[..]), "GET after CD");
+        assert!(!served.join("moved.bin").exists() && !served.join("sub").exists(), "DELETE / RMDIR");
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the session did not end after FINISH")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&local);
     }
 }

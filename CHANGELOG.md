@@ -50,6 +50,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`temp_1.bin`, `My_File.txt`), and the ACK to the F packet tells the sender
   the stored name. It used to be refused with an E packet, which ended the
   whole batch. Only a name with no letter or digit is still refused.
+- **Kermit page:** the interactive C-Kermit example connects to the Kermit
+  port with `set host … /raw-socket`. With `/telnet`, as it said, C-Kermit
+  waited two minutes for telnet replies the port never sends, then closed.
 - **Kermit:** `kermit_packet_timeout` takes effect when the peer's Send-Init
   asks for no timeout (TIME 0). That case used to get 1 second, and the
   setting did nothing.

@@ -3063,105 +3063,7 @@ pub fn start_kermit_server(
                     match result {
                         Ok((stream, addr)) => {
                             glog!("Kermit server: connection from {}", addr);
-                            tokio::spawn(async move {
-                                // Counted for Save and Restart's warning.
-                                let _live = LiveConnection::new();
-                                let _ = stream.set_nodelay(true);
-                                let (mut read_half, mut write_half) = stream.into_split();
-                                // Single snapshot of the config for this
-                                // session — verbose flag and transfer_dir
-                                // are stable for the duration of one
-                                // connection, and folding the two
-                                // independent get_config() calls into one
-                                // avoids re-locking the global mutex
-                                // mid-session-setup.
-                                let session_cfg = config::get_config();
-                                let verbose = session_cfg.verbose;
-                                let target_dir =
-                                    std::path::PathBuf::from(&session_cfg.transfer_dir);
-                                if let Err(e) = tokio::fs::create_dir_all(&target_dir).await {
-                                    glog!(
-                                        "Kermit server: cannot create transfer dir {:?}: {}",
-                                        target_dir,
-                                        e
-                                    );
-                                    return;
-                                }
-                                let mut saved: Vec<(String, usize)> = Vec::new();
-                                let mut skipped: Vec<(String, &'static str)> = Vec::new();
-                                let result = crate::kermit::kermit_server_with_outcome(
-                                    &mut read_half,
-                                    &mut write_half,
-                                    false, // not telnet — no IAC escaping on the wire
-                                    false, // not PETSCII
-                                    verbose,
-                                    |rx| {
-                                        if TelnetSession::validate_filename(&rx.filename).is_err() {
-                                            // Sanitize before the name can reach the terminal summary.
-                                            skipped.push((crate::aichat::sanitize_for_terminal(&rx.filename), "invalid filename"));
-                                            return;
-                                        }
-                                        // Defense-in-depth: re-validate the
-                                        // subdir before joining.  This
-                                        // standalone listener bypasses auth and
-                                        // the IP allowlist by design, so
-                                        // re-checking matters even though
-                                        // rx.subdir is only set after kermit's
-                                        // own is_safe_relative_subdir today.
-                                        if !crate::kermit::is_safe_relative_subdir(&rx.subdir) {
-                                            skipped.push((rx.filename.clone(), "unsafe subdir"));
-                                            return;
-                                        }
-                                        let dir = if rx.subdir.is_empty() {
-                                            target_dir.clone()
-                                        } else {
-                                            target_dir.join(&rx.subdir)
-                                        };
-                                        if let Err(e) = std::fs::create_dir_all(&dir) {
-                                            glog!(
-                                                "Kermit server: cannot create subdir {:?}: {}",
-                                                dir,
-                                                e
-                                            );
-                                            skipped.push((rx.filename.clone(), "subdir create failed"));
-                                            return;
-                                        }
-                                        let meta = crate::xmodem::YmodemReceiveMeta {
-                                            size: rx.declared_size,
-                                            modtime: rx.modtime,
-                                            mode: rx.mode,
-                                        };
-                                        // Collision-safe: a name clash is renamed
-                                        // DOS/Kermit-style, not dropped.
-                                        match TelnetSession::save_received_file_collision_safe(
-                                            &dir,
-                                            &rx.filename,
-                                            &rx.data,
-                                            Some(&meta),
-                                            rx.resumed,
-                                        ) {
-                                            Ok(saved_name) => saved.push((saved_name, rx.data.len())),
-                                            Err(SaveError::AlreadyExists) => {
-                                                skipped.push((rx.filename.clone(), "already exists"));
-                                            }
-                                            Err(SaveError::WriteFailed) => {
-                                                skipped.push((rx.filename.clone(), "write failed"));
-                                            }
-                                        }
-                                    },
-                                )
-                                .await;
-                                let _ = write_half.shutdown().await;
-                                match result {
-                                    Ok(_) => glog!(
-                                        "Kermit server: {} closed — saved {}, skipped {}",
-                                        addr,
-                                        saved.len(),
-                                        skipped.len()
-                                    ),
-                                    Err(e) => glog!("Kermit server: {} session error: {}", addr, e),
-                                }
-                            });
+                            tokio::spawn(serve_kermit_connection(stream, addr));
                         }
                         Err(e) => {
                             glog!("Kermit server: accept error: {}", e);
@@ -3176,6 +3078,104 @@ pub fn start_kermit_server(
             }
         }
     });
+}
+
+/// One connection to the Kermit server's TCP port, served to its end: the
+/// raw Kermit wire (no telnet framing), uploads committed under
+/// `transfer_dir`.  Its own function so a test can drive the real thing over
+/// a real socket (`test_every_server_command_over_the_tcp_listener`).
+pub(crate) async fn serve_kermit_connection(stream: tokio::net::TcpStream, addr: std::net::SocketAddr) {
+    // Counted for Save and Restart's warning.
+    let _live = LiveConnection::new();
+    let _ = stream.set_nodelay(true);
+    let (mut read_half, mut write_half) = stream.into_split();
+    // Single snapshot of the config for this session — verbose flag and
+    // transfer_dir are stable for the duration of one connection, and folding
+    // the two independent get_config() calls into one avoids re-locking the
+    // global mutex mid-session-setup.
+    let session_cfg = config::get_config();
+    let verbose = session_cfg.verbose;
+    let target_dir =
+        std::path::PathBuf::from(&session_cfg.transfer_dir);
+    if let Err(e) = tokio::fs::create_dir_all(&target_dir).await {
+        glog!(
+            "Kermit server: cannot create transfer dir {:?}: {}",
+            target_dir,
+            e
+        );
+        return;
+    }
+    let mut saved: Vec<(String, usize)> = Vec::new();
+    let mut skipped: Vec<(String, &'static str)> = Vec::new();
+    let result = crate::kermit::kermit_server_with_outcome(
+        &mut read_half,
+        &mut write_half,
+        false, // not telnet — no IAC escaping on the wire
+        false, // not PETSCII
+        verbose,
+        |rx| {
+            if TelnetSession::validate_filename(&rx.filename).is_err() {
+                // Sanitize before the name can reach the terminal summary.
+                skipped.push((crate::aichat::sanitize_for_terminal(&rx.filename), "invalid filename"));
+                return;
+            }
+            // Defense-in-depth: re-validate the subdir before joining.  This
+            // standalone listener bypasses auth and the IP allowlist by
+            // design, so re-checking matters even though rx.subdir is only
+            // set after kermit's own is_safe_relative_subdir today.
+            if !crate::kermit::is_safe_relative_subdir(&rx.subdir) {
+                skipped.push((rx.filename.clone(), "unsafe subdir"));
+                return;
+            }
+            let dir = if rx.subdir.is_empty() {
+                target_dir.clone()
+            } else {
+                target_dir.join(&rx.subdir)
+            };
+            if let Err(e) = std::fs::create_dir_all(&dir) {
+                glog!(
+                    "Kermit server: cannot create subdir {:?}: {}",
+                    dir,
+                    e
+                );
+                skipped.push((rx.filename.clone(), "subdir create failed"));
+                return;
+            }
+            let meta = crate::xmodem::YmodemReceiveMeta {
+                size: rx.declared_size,
+                modtime: rx.modtime,
+                mode: rx.mode,
+            };
+            // Collision-safe: a name clash is renamed
+            // DOS/Kermit-style, not dropped.
+            match TelnetSession::save_received_file_collision_safe(
+                &dir,
+                &rx.filename,
+                &rx.data,
+                Some(&meta),
+                rx.resumed,
+            ) {
+                Ok(saved_name) => saved.push((saved_name, rx.data.len())),
+                Err(SaveError::AlreadyExists) => {
+                    skipped.push((rx.filename.clone(), "already exists"));
+                }
+                Err(SaveError::WriteFailed) => {
+                    skipped.push((rx.filename.clone(), "write failed"));
+                }
+            }
+        },
+    )
+    .await;
+    let _ = write_half.shutdown().await;
+    match result {
+        Ok(_) => glog!(
+            "Kermit server: {} closed — saved {}, skipped {}",
+            addr,
+            saved.len(),
+            skipped.len()
+        ),
+        Err(e) => glog!("Kermit server: {} session error: {}", addr, e),
+    }
 }
 
 // ─── Tests ──────────────────────────────────────────────────

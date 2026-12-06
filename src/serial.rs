@@ -12018,4 +12018,92 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// **Every Kermit server command, through an always-on serial port** --
+    /// `run_kermit_server_port` on one end of a pty, its inline bridge and
+    /// all, with the client on the other end.  The drill is the TCP
+    /// listener's (`kermit::server_drill::every_command`).  FINISH then ends
+    /// the exchange but not the port: it answers the next command, and BYE.
+    #[cfg(unix)]
+    #[test]
+    fn test_every_kermit_server_command_over_a_serial_port() {
+        let _g = lock_global_state();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        rt.block_on(async {
+            use crate::kermit::{kermit_client_bye, kermit_client_finish, kermit_client_version, server_drill};
+            let guard = server_drill::DrillGuard::acquire("serial").await;
+            let (master, slave) = serialport::TTYPort::pair().expect("a pty pair");
+            let stop = Arc::new(AtomicBool::new(false));
+            let handle = tokio::runtime::Handle::current();
+            let (h, sd) = (handle.clone(), stop.clone());
+            let port = std::thread::spawn(move || run_kermit_server_port(SerialPortId::A, Box::new(slave), h, sd));
+            let (client_end, pump_end) = tokio::io::duplex(65536);
+            let (h, sd) = (handle.clone(), stop.clone());
+            let pump = std::thread::spawn(move || pump_pty(master, pump_end, h, sd));
+            let (mut r, mut w) = tokio::io::split(client_end);
+
+            tokio::time::timeout(
+                Duration::from_secs(120),
+                server_drill::every_command(&mut r, &mut w, &guard.dir),
+            )
+            .await
+            .expect("the drill did not finish over the serial port");
+            kermit_client_finish(&mut r, &mut w, false, false, false).await.expect("FINISH");
+            let version = kermit_client_version(&mut r, &mut w, false, false, false)
+                .await
+                .expect("the port stopped serving after FINISH");
+            assert!(version.contains(env!("CARGO_PKG_VERSION")));
+            kermit_client_bye(&mut r, &mut w, false, false, false).await.expect("BYE");
+
+            stop.store(true, Ordering::SeqCst);
+            drop((r, w));
+            let lost = tokio::task::spawn_blocking(move || {
+                let _ = pump.join();
+                port.join().unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(!lost, "a shutdown read as a lost port");
+            drop(guard);
+        });
+    }
+
+    /// The client's end of the pty, pumped to and from a pipe the async
+    /// client reads and writes, until `stop` or either side closes.
+    #[cfg(unix)]
+    fn pump_pty(
+        mut port: serialport::TTYPort,
+        stream: tokio::io::DuplexStream,
+        handle: tokio::runtime::Handle,
+        stop: Arc<AtomicBool>,
+    ) {
+        use std::io::{Read, Write};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _ = serialport::SerialPort::set_timeout(&mut port, Duration::from_millis(10));
+        let (mut from_client, mut to_client) = tokio::io::split(stream);
+        let (mut wire, mut client) = ([0u8; 4096], [0u8; 4096]);
+        while !stop.load(Ordering::SeqCst) {
+            match port.read(&mut wire) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if handle.block_on(to_client.write_all(&wire[..n])).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {}
+                Err(_) => break,
+            }
+            match handle.block_on(async {
+                tokio::time::timeout(Duration::from_millis(10), from_client.read(&mut client)).await
+            }) {
+                Ok(Ok(0)) | Ok(Err(_)) => break,
+                Ok(Ok(n)) => {
+                    if port.write_all(&client[..n]).and_then(|_| port.flush()).is_err() {
+                        break;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+    }
 }

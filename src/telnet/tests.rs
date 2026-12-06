@@ -16805,7 +16805,7 @@ fn test_server_session_live_counts_every_connection_a_restart_drops() {
     let ssh = include_str!("../ssh.rs").replace("\r\n", "\n");
     for (src, marker, what) in [
         (&src, "sw.lock().await.push(writer_arc.clone());", "a telnet session"),
-        (&src, "glog!(\"Kermit server: connection from {}\", addr);", "a Kermit server connection"),
+        (&src, "pub(crate) async fn serve_kermit_connection(", "a Kermit server connection"),
         (&ssh, "let mut sess = telnet::TelnetSession::new_ssh(", "an SSH shell"),
         (&ssh, "if kermit_target {", "a master relay task"),
     ] {
@@ -16813,6 +16813,12 @@ fn test_server_session_live_counts_every_connection_a_restart_drops() {
         let window = &src[at.saturating_sub(250)..(at + 250).min(src.len())];
         assert!(window.contains("LiveConnection::new()"), "{what} is not counted");
     }
+    // The Kermit listener's accept loop serves each connection through it.
+    let accept = &src[src.find("glog!(\"Kermit server: connection from {}\", addr);").expect("the Kermit accept")..];
+    assert!(
+        accept[..200.min(accept.len())].contains("tokio::spawn(serve_kermit_connection(stream, addr));"),
+        "the Kermit listener no longer serves through serve_kermit_connection"
+    );
 }
 
 /// **A telnet command split across reads survives a dropped read.**  The
