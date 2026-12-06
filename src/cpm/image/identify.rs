@@ -484,12 +484,12 @@ pub fn looks_like_directory(record: &[u8; 128]) -> bool {
 /// (an entry is free when its user byte is `E5h`, or it is all zero, the two
 /// spellings [`looks_like_directory`] skips), or `None` if every one is free.
 fn first_used_record(dir: &[u8]) -> Option<&[u8; 128]> {
-    dir.chunks_exact(128)
-        .find(|r| {
-            r.chunks_exact(32)
-                .any(|e| !(e[0] == 0xE5 || (e[0] == 0 && e[1..12].iter().all(|&c| c == 0))))
-        })
-        .and_then(|r| r.try_into().ok())
+    dir.as_chunks::<128>().0.iter().find(|r| {
+        r.as_chunks::<32>()
+            .0
+            .iter()
+            .any(|e| !(e[0] == 0xE5 || (e[0] == 0 && e[1..12].iter().all(|&c| c == 0))))
+    })
 }
 
 /// Is every entry in this directory erased — a freshly *formatted* disk?
