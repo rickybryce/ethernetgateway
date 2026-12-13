@@ -1199,7 +1199,7 @@ impl CpmFs {
         // claim one block -- a directory checker sees a sound disk.
         let mut next_block = super::VD_DIR_BLOCKS as u16;
         for f in files {
-            for e in dir_entries_for_file(&f.name, &f.ext, f.size, f.ro, &mut next_block) {
+            for e in dir_entries_for_file(self.user, &f.name, &f.ext, f.size, f.ro, &mut next_block) {
                 if every_slot || fcb.search_matches_entry(&e, super::VD_EXM) {
                     out.push(e);
                 }
@@ -1348,7 +1348,13 @@ const EMPTY_ENTRY: u8 = 0xE5;
 /// `ro` sets the t1' attribute — the high bit of the first extension byte —
 /// which is how CP/M marks a file read-only, so a host-side `chmod -w` shows
 /// up as `R/O` in `STAT` and is refused by erase/rename in the guest.
+///
+/// `user` is the caller's user number, written into the user byte as real
+/// CP/M returns a search hit: a folder drive is one flat namespace every user
+/// sees, so each file is the caller's own.  (It was 0, which agreed with CP/M
+/// in user 0 only.)
 fn dir_entries_for_file(
+    user: u8,
     name: &[u8; 8],
     ext: &[u8; 3],
     size: u64,
@@ -1363,7 +1369,7 @@ fn dir_entries_for_file(
     let mut out = Vec::new();
     for j in 0..entries {
         let mut e: DirEntry = [0u8; 32];
-        e[0] = 0; // user number 0
+        e[0] = user;
         e[1..9].copy_from_slice(name);
         e[9..12].copy_from_slice(ext);
         if ro {
@@ -2298,6 +2304,22 @@ mod tests {
         assert!(base.join("A").join("TWO.TXT").is_file(), "R/O one stays");
         assert_eq!(fs.count_ro_matches(&fcb), 1);
         set_ro(&base.join("A").join("TWO.TXT"), false);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **A search hit carries the caller's user number**, as real CP/M's does
+    /// (a folder drive is one namespace every user sees, so each file is the
+    /// caller's own).  It was always 0.
+    #[test]
+    fn test_folder_search_reports_the_callers_user_number() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        let base = temp_base("user_byte");
+        let mut fs = CpmFs::new(base.clone());
+        std::fs::write(base.join("A").join("MINE.TXT"), b"z").unwrap();
+        let fcb = fcb_named(1, "MINE", "TXT");
+        assert_eq!(fs.search_first(&fcb).expect("entry")[0], 0, "user 0");
+        fs.set_user(3);
+        assert_eq!(fs.search_first(&fcb).expect("entry")[0], 3, "user 3 was told 0");
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -1102,9 +1102,10 @@ impl ImageFs {
     /// These are the disk's **real** entries, not synthesized ones — an image
     /// has a genuine CP/M directory, so a program that inspects the allocation
     /// map or the extent numbering sees the truth rather than a plausible
-    /// fiction.  Only the user byte is normalized to 0, as the folder drives
-    /// write it.  (Real CP/M returns the entry's own user byte, which is the
-    /// caller's: the two agree in user 0 only.)
+    /// fiction -- the user byte included, which is the entry's own (and so
+    /// the caller's), as real CP/M returns it.  It used to be written as 0,
+    /// which agreed with CP/M in user 0 only: a directory tool in user 3 that
+    /// checks the byte against its own user threw every hit away.
     pub fn dir_entries_matching(&self, user: u8, fcb: &Fcb) -> Vec<RawEntry> {
         // Matched under the disk's own EXM, which is the one its entries were
         // written with and the one BDOS 31 reports for this drive.
@@ -1115,13 +1116,7 @@ impl ImageFs {
             .filter(|e| e.user == user && fcb.search_matches_entry(&e.raw, exm))
             .collect();
         hits.sort_by_key(|e| (e.name, e.ext, e.extent));
-        hits.iter()
-            .map(|e| {
-                let mut raw = e.raw;
-                raw[0] = 0;
-                raw
-            })
-            .collect()
+        hits.iter().map(|e| e.raw).collect()
     }
 
     /// One raw byte of the image, for tests that need to see what a write put
@@ -2186,6 +2181,23 @@ mod tests {
             sixteen |= want == 16;
         }
         assert!(sixteen, "no format with a sixteen-block directory was checked");
+    }
+
+    /// **A search hit carries the file's own user number**, as real CP/M
+    /// returns it.  It was written as 0, so a directory tool in user 3 that
+    /// checks the byte against its own user threw every hit away.
+    #[test]
+    fn test_image_search_reports_the_real_user_number() {
+        let fmt = by_token("altairhd").unwrap();
+        let mut img = blank(fmt);
+        put_entry(&mut img, fmt, 0, 3, "MINE.TXT", 0, 1, &[3]);
+        let fs = mount(img, fmt);
+        let mut raw = [0u8; 36];
+        raw[1..9].copy_from_slice(b"MINE    ");
+        raw[9..12].copy_from_slice(b"TXT");
+        let hits = fs.dir_entries_matching(3, &Fcb::from_bytes(&raw));
+        assert_eq!(hits.len(), 1, "the file in user 3 was not found from user 3");
+        assert_eq!(hits[0][0], 3, "the hit did not carry its own user number");
     }
 
     /// Search on an image matches the extent byte under the disk's own EXM,
