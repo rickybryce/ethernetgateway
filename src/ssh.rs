@@ -525,7 +525,19 @@ pub(crate) fn key_is_authorized(
 /// the only at-rest protection; the private key itself has no
 /// passphrase because the gateway process needs to use it without user
 /// interaction.
+///
+/// **One caller at a time.**  The startup log, the GUI, the web page and the
+/// relay all ask, and two first calls at once each made a key: with the file
+/// writable the second overwrote the first's file (the first caller then used
+/// a key nothing kept), and with it unwritable they returned two different
+/// "this session" keys.
 pub(crate) fn load_or_generate_client_key() -> Result<russh::keys::PrivateKey, String> {
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    load_or_generate_client_key_locked()
+}
+
+fn load_or_generate_client_key_locked() -> Result<russh::keys::PrivateKey, String> {
     use russh::keys::ssh_key::LineEnding;
 
     if std::path::Path::new(GATEWAY_CLIENT_KEY_FILE).exists() {

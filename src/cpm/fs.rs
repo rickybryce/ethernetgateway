@@ -660,11 +660,13 @@ impl CpmFs {
             // Creating truncates, so it is a write: refuse if another session
             // is already writing this file, exactly as on a folder-backed drive.
             let key = self.image_file_key(fcb, drive0);
-            if let Some(k) = &key {
-                if self.claim_write(k).is_err() {
-                    return false;
-                }
-            }
+            let fresh = match &key {
+                Some(k) => match self.claim_write(k) {
+                    Ok(fresh) => fresh,
+                    Err(_) => return false,
+                },
+                None => false,
+            };
             let made = self
                 .with_image(fcb, |img, user| {
                     // CP/M's "make" truncates an existing file, so an existing
@@ -673,8 +675,9 @@ impl CpmFs {
                     img.create(user, &fcb.name, &fcb.ext).is_ok()
                 })
                 .unwrap_or(false);
+            // Only a claim this call took (see `claim_write`).
             if !made {
-                if let Some(k) = &key {
+                if let (Some(k), true) = (&key, fresh) {
                     self.release_write(k);
                 }
             }
@@ -693,14 +696,17 @@ impl CpmFs {
         }
         // Creating truncates, so it is a write: refuse if another session is
         // already writing this file.
-        if self.claim_write(&path).is_err() {
+        let Ok(fresh) = self.claim_write(&path) else {
             return false;
-        }
+        };
         match std::fs::File::create(&path) {
             Ok(_) => true,
             Err(_) => {
-                // Nothing was created, so hold nothing — see write_record.
-                self.release_write(&path);
+                // Nothing was created, so hold nothing this call took — see
+                // write_record.
+                if fresh {
+                    self.release_write(&path);
+                }
                 false
             }
         }
