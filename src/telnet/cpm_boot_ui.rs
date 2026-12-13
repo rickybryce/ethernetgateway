@@ -1767,6 +1767,57 @@ impl TelnetSession {
 mod tests {
     use super::*;
 
+    /// **A drive is lent before its image is read, and given straight back
+    /// if no guest gets it.**  Read first, a record written through the
+    /// still-published mount between the read and the loan was lost when the
+    /// guest's write-back put the old bytes over it.  Nothing here drives a
+    /// whole boot, so the order is read from the source, bounded to the
+    /// function that does it.
+    #[test]
+    fn test_a_drive_is_lent_before_its_image_is_read() {
+        let src = include_str!("cpm_boot_ui.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").expect("the test module")];
+        let at = src.find("fn cpm_boot_attach_mounts(").expect("the function");
+        let end = at + src[at..].find("\n    }\n").expect("its end");
+        let body = &src[at..end];
+        let claim = body.find("BootClaim::take(&step.path)").expect("the claim");
+        let rest = &body[claim..];
+        let lend = rest.find("let lent = registry::lend_for_boot(step.unit);").expect("the loan");
+        let wait = rest.find("drop(m.fs.lock());").expect("an in-flight write waited out");
+        let read = rest.find("std::fs::read(&step.path)").expect("the read");
+        let insert = rest.find("machine.insert(step.unit").expect("the insert");
+        assert!(lend < wait && wait < read && read < insert, "lent, waited, read, inserted -- in that order");
+        // Both failures give the drive back.
+        let after_read = &rest[read..insert];
+        assert!(after_read.contains("give_back(step.unit, lent, &mut remounts.taken);"), "a failed read keeps the loan");
+        let after_insert = &rest[insert..];
+        let insert_err = &after_insert[..after_insert.find("continue;").expect("the insert's error arm")];
+        assert!(insert_err.contains("give_back(step.unit, lent, &mut remounts.taken);"), "a failed insert keeps the loan");
+    }
+
+    /// `give_back` puts the very mount back, ends the loan, and drops the
+    /// drive from the end-of-session remount list; with nothing lent it does
+    /// nothing.
+    #[test]
+    fn test_give_back_returns_a_lent_drive_whole() {
+        use crate::cpm::image::registry;
+        let _cfg = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _g = registry::tests_lock();
+        registry::clear_all();
+        let _ = registry::end_boot_loan(3);
+        registry::mount_exclusive(3, registry::test_mount("work.dsk"), false).expect("mounted");
+        let lent = registry::lend_for_boot(3);
+        assert!(lent.is_some());
+        let mut taken = vec![(3u8, "work.dsk".to_string()), (4u8, "other.dsk".to_string())];
+        give_back(3, lent, &mut taken);
+        assert_eq!(registry::get(3).map(|m| m.filename), Some("work.dsk".to_string()), "back on its drive");
+        assert!(registry::boot_loans().iter().all(|(d, _)| *d != 3), "the loan is over");
+        assert_eq!(taken, vec![(4u8, "other.dsk".to_string())], "and not remounted again at the end");
+        give_back(5, None, &mut taken);
+        assert_eq!(taken.len(), 1);
+        registry::clear_all();
+    }
+
     /// **A full console queue holds the client back, until the guest is
     /// plainly not reading.**  Past 4 KB a paste used to be dropped; now the
     /// pump stops reading while the queue is full -- but not for ever, or a

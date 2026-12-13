@@ -472,6 +472,50 @@ async fn test_a_lockout_is_checked_before_every_guess() {
     assert_eq!(count, Some(MAX_AUTH_ATTEMPTS), "the guess was verified after the lockout tripped");
 }
 
+/// **"Attempts remaining" counts what the address has left, not this
+/// session.**  The lockout is per IP across telnet, SSH and the web page; one
+/// failed SSH login before this session leaves one guess after this one, and
+/// the screen said two -- then the next wrong guess locked the address out.
+#[tokio::test]
+async fn test_attempts_remaining_counts_the_addresses_earlier_failures() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _cfg = crate::config::CONFIG_TEST_LOCK.lock().await;
+    let (mut s, mut peer) = make_test_session_with_peer(TerminalType::Ascii);
+    let ip: IpAddr = "192.0.2.78".parse().unwrap();
+    s.peer_addr = Some(ip);
+    // A failed SSH login from the same address, before this session.
+    record_auth_failure(&s.lockouts, ip);
+    let driver = async {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        for (wait, keys) in [("Username:", &b"nobody\r"[..]), ("Password:", &b"wrong\r"[..])] {
+            while !String::from_utf8_lossy(&seen).contains(wait) {
+                let n = peer.read(&mut buf).await.unwrap();
+                assert!(n > 0, "hung up before {wait}");
+                seen.extend_from_slice(&buf[..n]);
+            }
+            seen.clear();
+            peer.write_all(keys).await.unwrap();
+        }
+        while !String::from_utf8_lossy(&seen).contains("remaining") {
+            let n = peer.read(&mut buf).await.unwrap();
+            assert!(n > 0, "hung up before saying what was left");
+            seen.extend_from_slice(&buf[..n]);
+        }
+        drop(peer);
+        String::from_utf8_lossy(&seen).into_owned()
+    };
+    let (_, said) = tokio::join!(
+        async {
+            let r = tokio::time::timeout(std::time::Duration::from_secs(30), s.authenticate()).await;
+            drop(s);
+            r
+        },
+        driver
+    );
+    assert!(said.contains("(1 attempt remaining)"), "one SSH failure + one here leaves one: {said:?}");
+}
+
 /// **One credential check at a time per address.**  The lockout check and the
 /// failure count sit either side of the KDF -- seconds on a Pi -- so guesses
 /// that overlapped it all passed the check before any was counted: twenty
@@ -1093,6 +1137,26 @@ async fn test_a_half_closed_peer_ends_the_menu_loop() {
     let done = tokio::time::timeout(std::time::Duration::from_secs(10), s.run_menu_loop()).await;
     assert!(done.is_ok(), "the main menu spun on a closed reader");
     assert!(s.peer_eof, "EOF was not recorded");
+}
+
+/// **A peer gone during detection does not come through the door.**  A port
+/// scan or `nc -z` closes before detection ends, and detection returns `Ok` on
+/// EOF; with security off the door let it through to the menu -- and the
+/// welcome page's one-week window opened for a page nobody saw.
+#[tokio::test(start_paused = true)]
+async fn test_a_peer_gone_during_detection_does_not_come_through_the_door() {
+    let mut s = make_test_session(TerminalType::Ascii);
+    s.reader = Box::new(tokio::io::empty());
+    let sink: Box<dyn tokio::io::AsyncWrite + Unpin + Send> = Box::new(tokio::io::sink());
+    s.writer = Arc::new(tokio::sync::Mutex::new(sink));
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(600),
+        s.through_the_door(false, Some(crate::telnet::PRE_LOGIN_DEADLINE)),
+    )
+    .await
+    .expect("the door hung on a closed peer");
+    assert!(matches!(got, Ok(false)), "a closed peer came through with security off: {got:?}");
+    assert!(s.peer_eof);
 }
 
 // ─── Test session helper ─────────────────────────────

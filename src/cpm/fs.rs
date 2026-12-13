@@ -1540,6 +1540,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    /// **A failed write keeps a claim earlier writes took.**  Only a claim the
+    /// failing call took itself is given back: one bad record (a disk full, a
+    /// file pulled from under it) must not hand a file other records are
+    /// already in to a second session to interleave with.  `make` the same.
+    #[test]
+    fn test_a_failed_write_keeps_an_earlier_claim() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        let base = std::env::temp_dir().join(format!("cpm_keepclaim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("A")).unwrap();
+        let file = base.join("A").join("KEEP.TXT");
+        std::fs::write(&file, vec![0u8; 128]).unwrap();
+        let fcb = Fcb::from_bytes(&{
+            let mut raw = [0u8; FCB_SIZE];
+            raw[1..9].copy_from_slice(b"KEEP    ");
+            raw[9..12].copy_from_slice(b"TXT");
+            raw
+        });
+
+        let one = CpmFs::new(base.clone());
+        let two = CpmFs::new(base.clone());
+        one.write_record(&fcb, 0, &[b'a'; 128]).unwrap();
+        // The file goes from under it: the next record fails.
+        std::fs::remove_file(&file).unwrap();
+        assert!(one.write_record(&fcb, 1, &[b'b'; 128]).is_err());
+        std::fs::write(&file, vec![0u8; 128]).unwrap();
+        assert!(two.write_record(&fcb, 0, &[b'z'; 128]).is_err(), "the failed record gave the claim away");
+
+        // `make` failing (a folder where the file was) keeps it too.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!one.make(&fcb), "made over a folder");
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, vec![0u8; 128]).unwrap();
+        assert!(two.write_record(&fcb, 0, &[b'z'; 128]).is_err(), "the failed make gave the claim away");
+
+        // Closed, it is free.
+        one.release_file(&fcb);
+        assert!(two.write_record(&fcb, 0, &[b'z'; 128]).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **Truncation is a write**: it takes the claim, so it cannot cut a file
+    /// another session is writing, and it gives back a claim it took itself.
+    #[test]
+    fn test_truncate_takes_the_write_claim() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        let base = std::env::temp_dir().join(format!("cpm_truncclaim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("A")).unwrap();
+        let file = base.join("A").join("SUB.TXT");
+        std::fs::write(&file, vec![b'x'; 128 * 4]).unwrap();
+        let fcb = Fcb::from_bytes(&{
+            let mut raw = [0u8; FCB_SIZE];
+            raw[1..9].copy_from_slice(b"SUB     ");
+            raw[9..12].copy_from_slice(b"TXT");
+            raw
+        });
+
+        let one = CpmFs::new(base.clone());
+        let two = CpmFs::new(base.clone());
+        one.write_record(&fcb, 0, &[b'a'; 128]).unwrap();
+        assert_eq!(two.truncate_to_records(&fcb, 1), None, "cut a file another session is writing");
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 128 * 4);
+        // The owner may.
+        assert_eq!(one.truncate_to_records(&fcb, 3), Some(3));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), 128 * 3);
+        one.release_file(&fcb);
+
+        // A truncation's own claim is given back: the other session writes next.
+        assert_eq!(two.truncate_to_records(&fcb, 2), Some(2));
+        assert!(one.write_record(&fcb, 0, &[b'b'; 128]).is_ok(), "the truncation kept its claim");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// Leaving the emulator releases everything, even if the guest never closed
     /// its file — otherwise a program that crashes mid-write would lock that
     /// file for the life of the gateway.

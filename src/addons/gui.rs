@@ -350,6 +350,20 @@ mod tests {
     #[cfg(unix)]
     static WINDOWS: Mutex<()> = Mutex::new(());
 
+    /// **A line of stderr that is not UTF-8 does not end the reading.**  Read
+    /// as text, it ended the loop and dropped the pipe, and the window's next
+    /// write to stderr killed it with SIGPIPE.  Every line is read, the bad
+    /// one shown lossily.
+    #[test]
+    fn test_stderr_that_is_not_utf8_is_read_to_the_end() {
+        let last = Mutex::new(None);
+        log_stderr("test-bytes", &b"ok\nbad \xff\xfe line\nthe last word\n"[..], &last);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("the last word"), "reading stopped early");
+        let last = Mutex::new(None);
+        log_stderr("test-bytes", &b"only \xff\n"[..], &last);
+        assert_eq!(last.lock().unwrap().as_deref(), Some("only \u{fffd}"));
+    }
+
     #[test]
     fn test_a_window_opens_on_the_gateways_own_screen_first() {
         assert_eq!(screen_for(true, ""), Some(Screen::Own));

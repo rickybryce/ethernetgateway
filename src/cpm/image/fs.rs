@@ -2262,6 +2262,46 @@ mod tests {
         assert!(fs.write_record(0, &n, &e, 1, &[8; 128]).is_ok());
     }
 
+    /// **R/O on any extent protects the whole file**, as `delete` and `rename`
+    /// already read it.  A disk from another tool may set t1' on a later extent
+    /// only; asked of the first extent alone, writes and truncation went ahead.
+    /// And truncation refuses R/O at all: an R/O `$$$.SUB` is held whole, not
+    /// eaten a line at a time and then stuck when its erase is refused.
+    #[test]
+    fn test_read_only_on_any_extent_refuses_write_and_truncate() {
+        let fmt = by_token("ibm3740").unwrap();
+        let mut img = blank(fmt);
+        let first: Vec<u8> = (2..18).collect();
+        put_entry(&mut img, fmt, 0, 0, "LONG.DAT", 0, 0x80, &first);
+        put_entry(&mut img, fmt, 1, 0, "LONG.DAT", 1, 1, &[18]);
+        // t1' on the second extent only.
+        let off = fmt.data_record_offset(0).unwrap() as usize + ENTRY_SIZE;
+        img[off + 9] |= 0x80;
+        let mut fs = mount(img, fmt);
+        let (n, e) = name_of("LONG.DAT");
+        assert_eq!(fs.file_records(0, &n, &e), Some(129));
+
+        let w = fs.write_record(0, &n, &e, 0, &[9; 128]).expect_err("written into an R/O file");
+        assert_eq!(w.kind(), std::io::ErrorKind::PermissionDenied);
+        let t = fs.truncate_to_records(0, &n, &e, 1).expect_err("an R/O file was truncated");
+        assert_eq!(t.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(fs.file_records(0, &n, &e), Some(129), "the file is whole");
+
+        // With R/O on the first extent too (set the ordinary way), the same.
+        let (s, se) = name_of("SUB.$$$");
+        fs.create(0, &s, &se).unwrap();
+        for r in 0..3 {
+            fs.write_record(0, &s, &se, r, &[b'x'; 128]).unwrap();
+        }
+        assert!(fs.set_read_only(0, &s, &se, true).unwrap());
+        assert!(fs.truncate_to_records(0, &s, &se, 2).is_err());
+        assert_eq!(fs.file_records(0, &s, &se), Some(3));
+        // ...and cleared, truncation works.
+        assert!(fs.set_read_only(0, &s, &se, false).unwrap());
+        assert_eq!(fs.truncate_to_records(0, &s, &se, 2).unwrap(), Some(2));
+        assert_eq!(fs.file_records(0, &s, &se), Some(2));
+    }
+
     /// A read-only mount must refuse every mutation, not merely most of them.
     #[test]
     fn test_read_only_mount_refuses_every_mutation() {

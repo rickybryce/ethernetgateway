@@ -821,6 +821,50 @@ mod tests {
         reset();
     }
 
+    /// **One image on two drives is caught by which file it is, not by how its
+    /// name is spelled.**  On a case-insensitive host `game.dsk` and `GAME.DSK`
+    /// are one file; a hard link is the same thing on any Unix disk -- two
+    /// names, one file.  Mounted, lent and refused alike.
+    #[cfg(unix)]
+    #[test]
+    fn test_a_second_name_for_a_mounted_image_is_the_same_image() {
+        let _cfg = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _g = registry_lock();
+        reset();
+        let dir = std::env::temp_dir().join(format!("egw_twonames_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("game.dsk");
+        let second = dir.join("GAME2.DSK");
+        std::fs::write(&first, b"disk").unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        let at = |path: &Path, name: &str| {
+            let mut m = test_mount(name);
+            m.path = path.to_path_buf();
+            m
+        };
+
+        mount_exclusive(1, at(&first, "game.dsk"), false).expect("the first mount");
+        assert_eq!(drive_holding(&second), Some(1), "the other name is the mounted file");
+        let err = mount_exclusive(2, at(&second, "GAME2.DSK"), false).expect_err("one file on two drives");
+        assert!(err.contains("already mounted on drive B:"), "{err}");
+        assert!(get(2).is_none());
+
+        // Lent to a boot, the drive still holds it: only its name is kept.
+        let lent = lend_for_boot(1).expect("lent");
+        assert_eq!(drive_holding(&second), Some(1), "a lent drive, matched by identity");
+        assert!(mount_exclusive(2, at(&second, "GAME2.DSK"), false).is_err(), "nor while lent");
+        drop(lent);
+        let _ = end_boot_loan(1);
+
+        // A different file under a similar name is free.
+        let other = dir.join("GAME.DSK.BAK");
+        std::fs::write(&other, b"disk").unwrap();
+        assert_eq!(drive_holding(&other), None);
+        reset();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn test_loan_edges() {
         let _g = registry_lock();

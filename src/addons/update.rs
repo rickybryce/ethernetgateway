@@ -626,4 +626,57 @@ mod tests {
         assert!(offers(&entries, &root, &[1, 1, 0]).is_empty(), "up to date now");
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// **Someone who starts the add-on while it downloads stops the swap.**
+    /// The in-use check before the downloads is seconds old by the swap; asked
+    /// again at the step that relies on it, the running copy is left alone.
+    #[test]
+    fn test_an_add_on_started_during_its_download_is_not_swapped() {
+        let root = tmp("racer");
+        let dir = root.join("racer");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("addon.conf"), "version = 1.0\n").unwrap();
+        super::super::fetch::mark(&dir).unwrap();
+        let conf = b"version = 1.1\ncommand = r.sh\n".to_vec();
+        let prog = b"#!/bin/sh\necho new\n".to_vec();
+        let list = format!(
+            "egw-addons 1\naddon\tracer\t1.1\t-\t-\n{}{}",
+            file_line("racer/addon.conf", &conf, false),
+            file_line("racer/r.sh", &prog, true)
+        );
+        let entries = parse(&list).unwrap();
+        let o = offers(&entries, &root, &[1, 1, 0]);
+        assert_eq!(o.len(), 1);
+        // The first download is where somebody starts it.
+        let started: std::sync::Mutex<Option<super::super::InUse>> = std::sync::Mutex::new(None);
+        let r = install_with(&root, &o, |f: &File| {
+            started.lock().unwrap().get_or_insert_with(|| super::super::InUse::enter("racer"));
+            Ok(if f.path.ends_with("addon.conf") { conf.clone() } else { prog.clone() })
+        });
+        assert!(r.failed.first().is_some_and(|(_, why)| why.contains("using it")), "{r:?}");
+        assert_eq!(std::fs::read_to_string(dir.join("addon.conf")).unwrap(), "version = 1.0\n", "swapped while running");
+        assert!(!dir.join("r.sh").exists());
+        assert!(!root.join(".racer.new").exists() && !root.join(".racer.old").exists(), "staging left behind");
+        drop(started);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// **A link in an add-on's folder is not followed when its own files are
+    /// carried over.**  A link to `.` recursed until the path was too long and
+    /// the update failed; a link to a big folder copied all of it.
+    #[cfg(unix)]
+    #[test]
+    fn test_the_carry_over_does_not_follow_links() {
+        let root = tmp("links");
+        let from = root.join("from");
+        std::fs::create_dir_all(from.join("data")).unwrap();
+        std::fs::write(from.join("data/scores.txt"), "999").unwrap();
+        std::os::unix::fs::symlink(".", from.join("loop")).unwrap();
+        std::os::unix::fs::symlink(&root, from.join("data/up")).unwrap();
+        let to = root.join("to");
+        copy_tree(&from, &to).expect("the carry-over failed");
+        assert_eq!(std::fs::read_to_string(to.join("data/scores.txt")).unwrap(), "999");
+        assert!(std::fs::symlink_metadata(to.join("loop")).is_err(), "a link was carried over");
+        assert!(std::fs::symlink_metadata(to.join("data/up")).is_err(), "a link was carried over");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

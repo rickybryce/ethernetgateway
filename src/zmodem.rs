@@ -5611,6 +5611,79 @@ mod tests {
         );
     }
 
+    /// **The ZEOF offset is the length, not the ZFILE size.**  ZMODEM data is
+    /// byte-exact and ZEOF confirms every byte; a sender whose ZFILE said less
+    /// (text converted, a file still growing) had the file cut back to the
+    /// ZFILE size and success reported.  The whole file is kept.
+    #[tokio::test]
+    async fn test_receiver_keeps_what_zeof_confirms_past_the_zfile_size() {
+        let body: Vec<u8> = (0..20u8).map(|i| b'a' + i).collect();
+        let mut wire = build_hex_header(ZRQINIT, [0, 0, 0, 0]);
+        wire.extend_from_slice(&build_bin16_header(ZFILE, [0, 0, 0, 0]));
+        // The ZFILE says 10 bytes.
+        wire.extend_from_slice(&build_subpacket(b"grown.txt\x0010 0 0 0 0 10\x00", ZCRCW));
+        wire.extend_from_slice(&build_bin16_header(ZDATA, [0, 0, 0, 0]));
+        wire.extend_from_slice(&build_subpacket(&body, ZCRCE));
+        wire.extend_from_slice(&build_hex_header(ZEOF, (body.len() as u32).to_le_bytes()));
+        wire.extend_from_slice(&build_hex_header(ZFIN, [0, 0, 0, 0]));
+        wire.extend_from_slice(b"OO");
+        let got = tokio::time::timeout(std::time::Duration::from_secs(30), replay_capture(&wire))
+            .await
+            .expect("the receiver hung")
+            .expect("the receive failed");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].data, body, "cut back to the ZFILE size");
+    }
+
+    /// **A ZABORT or ZFIN after ZEOF ends the send at once**, as in the data
+    /// phase.  It fell through to "send ZEOF again" and the sender sat out
+    /// every retry's timeout -- about five minutes -- before giving up with
+    /// the wrong reason.  One ZEOF is sent, and the reason is the receiver's.
+    #[tokio::test(start_paused = true)]
+    async fn test_sender_stops_on_zabort_or_zfin_after_zeof() {
+        for (frame, why) in [(ZABORT, "receiver aborted"), (ZFIN, "receiver ended the session")] {
+            let data = vec![b'd'; 100];
+            let (sender_half, mock_half) = tokio::io::duplex(8192);
+            let (mut s_read, mut s_write) = tokio::io::split(sender_half);
+            let (mut m_read, mut m_write) = tokio::io::split(mock_half);
+            m_write.write_all(&build_hex_header(ZRINIT, [0, 0, 0, CANFDX | CANOVIO | CANFC32])).await.unwrap();
+            let mock = tokio::spawn(async move {
+                let mut st = ReadState::default();
+                let mut zeofs = 0u32;
+                loop {
+                    match read_header(&mut m_read, false, &mut st, false).await {
+                        Ok(h) if h.frame == ZFILE => {
+                            m_write.write_all(&build_hex_header(ZRPOS, [0, 0, 0, 0])).await.ok();
+                        }
+                        Ok(h) if h.frame == ZEOF => {
+                            zeofs += 1;
+                            if zeofs == 1 {
+                                m_write.write_all(&build_hex_header(frame, [0, 0, 0, 0])).await.ok();
+                            }
+                        }
+                        Ok(_) => continue,
+                        Err(_) => return zeofs,
+                    }
+                }
+            });
+            let start = tokio::time::Instant::now();
+            let batch: [(&str, &[u8]); 1] = [("stop.bin", &data)];
+            let r = tokio::time::timeout(
+                std::time::Duration::from_secs(3600),
+                zmodem_send(&mut s_read, &mut s_write, &batch, false, false),
+            )
+            .await
+            .expect("the sender never gave up");
+            drop(s_write);
+            drop(s_read);
+            let zeofs = mock.await.unwrap();
+            let e = r.expect_err("a send the receiver stopped reported success");
+            assert!(e.contains(why), "frame {frame}: the receiver's reason, not {e:?}");
+            assert_eq!(zeofs, 1, "frame {frame}: ZEOF was sent again");
+            assert!(start.elapsed() < std::time::Duration::from_secs(5), "frame {frame}: waited {:?}", start.elapsed());
+        }
+    }
+
     #[tokio::test]
     async fn test_sender_zfile_advertises_zcbin() {
         // Z3: the ZFILE header must set ZF0 = ZCBIN (binary, no conversion)
