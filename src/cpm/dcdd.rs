@@ -41,7 +41,8 @@
 //! once. So rotation is modelled first, and tested first.
 //!
 //! The model: each read of the position register flips a "sector true" flag,
-//! and the sector advances on the flip *to false*. That gives every sector two
+//! and the sector advances as `sector_true` rises (the register's active-low
+//! bit falling to 0, "positioned"). That gives every sector two
 //! reads at the head — one where it is positioned and one where it is not —
 //! which matters because some software waits for the flag to go false rather
 //! than true. MBASIC saving a file under CP/M is the known example, and a
@@ -323,7 +324,7 @@ impl Dcdd {
     /// Sector position register, port 09h.
     ///
     /// This is where rotation happens. Reading it flips `sector_true`; the
-    /// sector advances on the flip to false, so every sector is reported once
+    /// sector advances when `sector_true` rises, so every sector is reported once
     /// as positioned and once as not. Software that waits for the flag to fall
     /// — MBASIC saving under CP/M is the known case — would hang otherwise.
     fn read_position(&mut self) -> (u8, Request) {
@@ -404,11 +405,12 @@ impl Dcdd {
 
     /// End any transfer in progress on a drive.
     ///
-    /// The mechanism reports "safe to move the head" only when it is not
-    /// mid-transfer, so a transfer left open pins that bit low and a guest
-    /// waiting to seek spins forever.  Real hardware finishes the sector; the
-    /// bootstrap has to say so explicitly because it stops reading part way
-    /// through, having taken what it needs straight from the buffer.
+    /// Clears the byte pointer, so the guest's next data read fetches the
+    /// sector again from byte 0 instead of carrying on mid-buffer.  Real
+    /// hardware finishes the sector; the bootstrap has to say so explicitly
+    /// because it stops reading part way through, having taken what it needs
+    /// straight from the buffer.  (It is not about "safe to move the head":
+    /// [`Self::read_status`] always reports that, and says why.)
     pub fn end_transfer(&mut self, drive: u8) {
         if let Some(d) = self.drives.get_mut(drive as usize) {
             d.byte = None;

@@ -554,6 +554,21 @@ impl Drop for BootDrivesBusy {
     }
 }
 
+/// Return a drive lent to a boot that never got its disk (the image could not
+/// be read, or no board takes it), as it was: nothing has written the file,
+/// so the same mount is still true.  If the table will not take it back, it
+/// stays in `taken` and comes back fresh at the end like any other.
+fn give_back(drive0: u8, lent: Option<crate::cpm::image::registry::Mount>, taken: &mut Vec<(u8, String)>) {
+    use crate::cpm::image::registry;
+    let Some(m) = lent else { return };
+    // Published first (`restoring` passes the loan on this drive), and the
+    // loan ended after, so the drive is never seen free in between.
+    if registry::mount_exclusive(drive0, m, true).is_ok() {
+        registry::end_boot_loan(drive0);
+        taken.retain(|(d, _)| *d != drive0);
+    }
+}
+
 /// Puts back the mounts a booted session borrowed, however the session ends.
 ///
 /// A mount is taken out of the registry while the guest holds it, and that has
@@ -778,22 +793,6 @@ impl TelnetSession {
                 notes.push(format!("{letter}: {name} is booted elsewhere; held."));
                 continue;
             };
-            let bytes = match std::fs::read(&step.path) {
-                Ok(b) => b,
-                Err(e) => {
-                    notes.push(format!("{letter}: cannot read {name} ({e})."));
-                    continue;
-                }
-            };
-            let len = bytes.len();
-            // Only a disk this controller can actually turn.  A hard-disk or
-            // Tarbell image mounts perfectly well for the emulator and has no
-            // business on an 88-DCDD; refusing it by name beats presenting a
-            // drive the guest cannot read.
-            if let Err(e) = machine.insert(step.unit, bytes, !step.writable) {
-                notes.push(format!("{letter}: {name} - {e}"));
-                continue;
-            }
             // Take the mount out of the registry while the guest has it.
             //
             // This is the difference between handing over a disk and copying
@@ -806,13 +805,37 @@ impl TelnetSession {
             // directory entry over live data.  There is no reload that fixes
             // this after the fact, so the mount goes away for the duration and
             // is opened again, fresh, at the end.
-            let remount = match registry::lend_for_boot(step.unit) {
-                Some(m) => {
-                    remounts.taken.push((step.unit, m.filename.clone()));
-                    Some(step.unit)
+            //
+            // **Lent before the bytes are read**, and any operation already
+            // inside the filesystem waited out: read first, and a `PIP` record
+            // written through the still-published mount between the read and
+            // the loan was lost when the guest's write-back put the old bytes
+            // over it.  A read or insert that fails below gives the drive
+            // straight back ([`give_back`]): no guest has it.
+            let lent = registry::lend_for_boot(step.unit);
+            if let Some(m) = &lent {
+                remounts.taken.push((step.unit, m.filename.clone()));
+                drop(m.fs.lock());
+            }
+            let remount = lent.as_ref().map(|_| step.unit);
+            let bytes = match std::fs::read(&step.path) {
+                Ok(b) => b,
+                Err(e) => {
+                    give_back(step.unit, lent, &mut remounts.taken);
+                    notes.push(format!("{letter}: cannot read {name} ({e})."));
+                    continue;
                 }
-                None => None,
             };
+            let len = bytes.len();
+            // Only a disk this controller can actually turn.  A hard-disk or
+            // Tarbell image mounts perfectly well for the emulator and has no
+            // business on an 88-DCDD; refusing it by name beats presenting a
+            // drive the guest cannot read.
+            if let Err(e) = machine.insert(step.unit, bytes, !step.writable) {
+                give_back(step.unit, lent, &mut remounts.taken);
+                notes.push(format!("{letter}: {name} - {e}"));
+                continue;
+            }
             disks[step.unit as usize] = Some(BootDisk {
                 path: step.path.clone(),
                 writable: step.writable,

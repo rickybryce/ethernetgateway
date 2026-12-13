@@ -114,7 +114,7 @@ pub(super) fn disks_fallback() -> String {
 
 /// What the page says when the images could not be read -- not the "no disk
 /// can boot" an empty list would otherwise suggest.
-pub(super) const DISKS_UNREAD: &str = "The disk images could not be read; the gateway's log says why.";
+pub(super) const DISKS_UNREAD: &str = wizard::DISKS_UNREAD;
 
 /// A plan as the page holds it, with the two things the page draws from it
 /// that are rules rather than values: the machine in force (`auto` resolved by

@@ -236,17 +236,21 @@ impl CpmFs {
     /// Claim `path` for this session, or report who has it.
     ///
     /// Idempotent for the owner: a session writing record after record to the
-    /// same file claims it once and keeps it.
-    fn claim_write(&self, path: &Path) -> Result<(), std::io::Error> {
+    /// same file claims it once and keeps it.  `Ok(true)` when this call took
+    /// the claim, `Ok(false)` when the session already held it -- so a failed
+    /// write gives back only a claim it took itself, not one earlier writes
+    /// are still relying on.
+    fn claim_write(&self, path: &Path) -> Result<bool, std::io::Error> {
         let mut held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
         match held.get(path) {
             Some(owner) if *owner != self.session => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "another CP/M session is writing this file",
             )),
-            _ => {
+            Some(_) => Ok(false),
+            None => {
                 held.insert(path.to_path_buf(), self.session);
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -872,23 +876,43 @@ impl CpmFs {
     ///
     /// Refuses on a software-write-protected drive (BDOS 28), like every other
     /// mutating path here.
+    ///
+    /// Like every other mutating path it takes the write claim (a file another
+    /// session is writing is refused) and refuses an R/O file itself -- root
+    /// would not be stopped by the host.
     pub fn truncate_to_records(&self, fcb: &Fcb, records: u32) -> Option<u32> {
         if self.fcb_drive_is_ro(fcb) {
             return None;
         }
-        if let Some(r) = self.with_image(fcb, |img, user| {
-            img.truncate_to_records(user, &fcb.name, &fcb.ext, records)
-                .unwrap_or(None)
-        }) {
-            return r;
+        if let Some(drive0) = self.mounted_for(fcb).and(self.drive_index_for(fcb.drive)) {
+            let key = self.image_file_key(fcb, drive0);
+            let fresh = match &key {
+                Some(k) => self.claim_write(k).ok()?,
+                None => false,
+            };
+            let r = self.with_image(fcb, |img, user| {
+                img.truncate_to_records(user, &fcb.name, &fcb.ext, records)
+                    .unwrap_or(None)
+            });
+            if let (Some(k), true) = (&key, fresh) {
+                self.release_write(k);
+            }
+            return r.flatten();
         }
         let path = self.existing_path(fcb)?;
+        if Self::host_is_ro(&path) {
+            return None;
+        }
+        let fresh = self.claim_write(&path).ok()?;
         let len = (records as u64) * 128;
-        std::fs::OpenOptions::new()
+        let done = std::fs::OpenOptions::new()
             .write(true)
             .open(&path)
-            .and_then(|f| f.set_len(len))
-            .ok()?;
+            .and_then(|f| f.set_len(len));
+        if fresh {
+            self.release_write(&path);
+        }
+        done.ok()?;
         Some(records)
     }
 
@@ -1218,9 +1242,10 @@ impl CpmFs {
             // claim the folder path takes is taken here, keyed by the image and
             // the name inside it.
             let key = self.image_file_key(fcb, drive0);
-            if let Some(k) = &key {
-                self.claim_write(k)?;
-            }
+            let fresh = match &key {
+                Some(k) => self.claim_write(k)?,
+                None => false,
+            };
             // Mark the drive busy *while* the write is in flight, so a mount
             // change cannot be offered in the window where it would disrupt a
             // running program.
@@ -1242,8 +1267,10 @@ impl CpmFs {
             if r.is_err() {
                 // A claim not followed by a write is given back, matching the
                 // folder path — otherwise a guest writing to names that do not
-                // exist accumulates claims for the life of its session.
-                if let Some(k) = &key {
+                // exist accumulates claims for the life of its session.  Only
+                // a claim this write took: one failed record (disk full) must
+                // not drop the claim the file's earlier records hold.
+                if let (Some(k), true) = (&key, fresh) {
                     self.release_write(k);
                 }
             }
@@ -1275,8 +1302,9 @@ impl CpmFs {
         // Claim the file for this session (see CPM_WRITERS).  Held until the
         // guest closes it or the session leaves, so the records of two
         // simultaneous writers cannot interleave into one file.
-        self.claim_write(&path)?;
-        // A claim that is not followed by a write is released again.  The claim
+        let fresh = self.claim_write(&path)?;
+        // A claim that is not followed by a write is released again -- if
+        // this write took it (see `claim_write`).  The claim
         // has to be taken BEFORE the write (that is the whole point — two
         // sessions must not both get past this line), but keeping one for a
         // write that never happened would let a guest writing to names that do
@@ -1288,7 +1316,7 @@ impl CpmFs {
             f.write_all(data)?;
             Ok(())
         })();
-        if result.is_err() {
+        if result.is_err() && fresh {
             self.release_write(&path);
         }
         result

@@ -74,6 +74,13 @@ pub const FETCH_HELP: &[&str] = &[
     "disks, and disk images of your own",
     "can still be booted.",
 ];
+/// What every face says when reading the disk images failed (one malformed
+/// image panicked the reader) -- not the "no disk can boot" an empty list
+/// would suggest, and no steps to answer from a list that was never read.
+pub const DISKS_UNREAD: &str = "The disk images could not be read; the gateway's log says why.";
+/// [`DISKS_UNREAD`] in [`TEXT_WIDTH`] lines, for the terminal.
+pub const DISKS_UNREAD_LINES: &[&str] = &["The disk images could not be read;", "the gateway's log says why."];
+
 /// The answer that fetches the sample disks.
 pub const FETCH_LABEL: &str = "Download the sample disks";
 /// The answer that goes on without them.

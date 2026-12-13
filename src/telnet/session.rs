@@ -173,6 +173,9 @@ pub(crate) const ANNOUNCED_WAIT: std::time::Duration = std::time::Duration::from
 /// prompt exists to identify.
 pub(crate) const DETECT_REPROMPT: &str = "Space cannot erase. Press BACKSPACE: ";
 
+/// The widest a body line may be: 40 columns less the two-space indent.
+const BODY_WIDTH: usize = 38;
+
 /// The screen a slave shows when it cannot log in to its master.
 ///
 /// **Fitted to the narrowest terminal this gateway serves** — a 40-column
@@ -183,9 +186,6 @@ pub(crate) const DETECT_REPROMPT: &str = "Space cannot erase. Press BACKSPACE: "
 /// A pure function so the text can be tested without a session, and so the
 /// desktop and web surfaces can show the same words rather than three
 /// paraphrases that drift.
-/// The widest a body line may be: 40 columns less the two-space indent.
-const BODY_WIDTH: usize = 38;
-
 pub(crate) fn master_password_screen_lines(host: &str, port: u16) -> Vec<String> {
     let mut lines = vec![
         "This gateway is a SLAVE and cannot".to_string(),
@@ -228,28 +228,6 @@ pub(in crate::telnet) fn detected_line(terminal: TerminalType) -> String {
     format!("\r\nTerminal detected: {name}\r\n")
 }
 
-/// The valid-key hint shown when the main menu gets a key it does not know.
-///
-/// Built from a list rather than written out, because the variants multiply:
-/// `K` is gated on `cpm_emu_enabled` and `M` on the platform, which is four
-/// hand-written strings to keep in step — and the budget they have to fit is
-/// tighter than it looks.
-///
-/// **The budget is 38, not 40.**  `show_error` prints a two-space indent in
-/// front of whatever it is given, so a 40-character hint is 42 columns on a
-/// C64, wraps, and costs a second row of a 22-row screen.  The literals this
-/// replaced were 40 and 36 — the longer of them had been overflowing since it
-/// was written, on the shipped default configuration, which is how a hand-
-/// written string beside a comment reasoning about 40 columns goes wrong.
-///
-/// `R-T` is a range for the same budget, and so is the dropped `or` before
-/// `H`.  Measured, with both optional keys present: the hint as it stands is
-/// 36 characters (38 printed); spelling out `R, S, T` costs four more and puts
-/// it at 40 (42 printed); restoring the `or` as well reaches 43 printed.  Each
-/// change alone overflows, so both economies are load-bearing.  `A-C` was
-/// already written as a range, so the notation is the screen's own.
-///
-/// `test_main_menu_error_hint` holds every variant against the real budget.
 /// Which optional items the main menu is drawing.
 ///
 /// **A named pair rather than two `bool` parameters.**  `main_menu_rows(true,
@@ -260,7 +238,7 @@ pub(in crate::telnet) fn detected_line(terminal: TerminalType) -> String {
 ///
 /// It is also what makes the gating **testable**: both flags come from process
 /// state a test cannot set (`cpm_emu_enabled` from config, the second page
-/// from the kernel's `no_new_privs`), so a builder that reads them itself can
+/// from the kernel's `no_new_privs` and the add-ons setting), so a builder that reads them itself can
 /// only ever be exercised in whichever state the machine running the suite
 /// happens to be in.  A first version of the guard did exactly that and passed
 /// with the gating deleted.
@@ -283,6 +261,28 @@ impl MenuItems {
     }
 }
 
+/// The valid-key hint shown when the main menu gets a key it does not know.
+///
+/// Built from a list rather than written out, because the variants multiply:
+/// `K` is gated on `cpm_emu_enabled` and `2` on the second page having
+/// anything on it, which is four hand-written strings to keep in step — and the budget they have to fit is
+/// tighter than it looks.
+///
+/// **The budget is 38, not 40.**  `show_error` prints a two-space indent in
+/// front of whatever it is given, so a 40-character hint is 42 columns on a
+/// C64, wraps, and costs a second row of a 22-row screen.  The literals this
+/// replaced were 40 and 36 — the longer of them had been overflowing since it
+/// was written, on the shipped default configuration, which is how a hand-
+/// written string beside a comment reasoning about 40 columns goes wrong.
+///
+/// `R-T` is a range for the same budget, and so is the dropped `or` before
+/// `H`.  Measured, with both optional keys present: the hint as it stands is
+/// 36 characters (38 printed); spelling out `R, S, T` costs four more and puts
+/// it at 40 (42 printed); restoring the `or` as well reaches 43 printed.  Each
+/// change alone overflows, so both economies are load-bearing.  `A-C` was
+/// already written as a range, so the notation is the screen's own.
+///
+/// `test_main_menu_error_hint` holds every variant against the real budget.
 pub(in crate::telnet) fn main_menu_key_hint(items: MenuItems) -> String {
     let mut keys: Vec<&str> = vec!["A-C", "F", "G"];
     if items.cpm {
@@ -994,9 +994,15 @@ impl TelnetSession {
                 return Ok(true);
             }
 
+            // What this address has left, counted the way the lockout counts:
+            // per IP, across telnet, SSH and the web page.  This session's own
+            // guesses alone said "2 remaining" after a failed SSH login, and
+            // the next wrong guess locked the address out.
+            let mut left_for_ip = u32::MAX;
             if let Some(ip) = self.peer_addr {
                 let count = record_auth_failure(&self.lockouts, ip);
                 drop(turn);
+                left_for_ip = MAX_AUTH_ATTEMPTS.saturating_sub(count);
                 if count >= MAX_AUTH_ATTEMPTS {
                     glog!("Telnet: {} locked out after {} failures", ip, count);
                     self.send_line(&format!(
@@ -1009,7 +1015,7 @@ impl TelnetSession {
                 }
             }
 
-            let remaining = MAX_AUTH_ATTEMPTS - attempt;
+            let remaining = (MAX_AUTH_ATTEMPTS - attempt).min(left_for_ip);
             if remaining > 0 {
                 self.send_line(&format!(
                     "  {} ({} {} remaining)",
@@ -1077,6 +1083,13 @@ impl TelnetSession {
 
     async fn door(&mut self, security_enabled: bool) -> Result<bool, std::io::Error> {
         self.detect_terminal_type().await?;
+        // A peer that closed during detection (a port scan, a health check,
+        // `nc -z`) has not come through: detection returns `Ok` on EOF, and
+        // with security off this went on into the menu -- and the welcome
+        // page's one-week window opened for a page nobody saw.
+        if self.peer_eof {
+            return Ok(false);
+        }
 
         // Auto-set the IAC-escaping default based on
         // whether the client actually speaks the telnet protocol
@@ -1379,9 +1392,9 @@ impl TelnetSession {
         // the master's).  The slave still serves its own menu, but its
         // serial ports relay to the master, so point the operator there.
         // Costs 3 rows in slave mode only.  See `test_main_menu_row_count`
-        // for the arithmetic -- with the CP/M item and the Unix-only `M`,
-        // a slave lands at exactly 22 of 22 once the prompt row is counted,
-        // which is why the next entry has to go on the MORE page.
+        // for the arithmetic -- with the CP/M item and the `2` (second page)
+        // row, a slave lands at exactly 22 of 22 once the prompt row is
+        // counted, which is why the next entry has to go on the second page.
         if let Some(host) = slave_master {
             rows.push(format!(
                 "  {}",
@@ -1554,7 +1567,7 @@ impl TelnetSession {
     /// opens with `clear_screen`, which on PETSCII is `0x93` and on ANSI
     /// `ESC[2J ESC[H` -- so anything printed just before it is wiped a few
     /// milliseconds after it appears, and only an ASCII terminal, whose clear
-    /// is three blank lines, shows it at all.  The MORE page's "Restarting
+    /// is three blank lines, shows it at all.  The second page's "Restarting
     /// now." was printed that way first, with a comment above it saying the
     /// operator would be told.  They were not.
     ///

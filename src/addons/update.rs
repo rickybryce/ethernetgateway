@@ -1,11 +1,10 @@
 //! Checking for new and updated add-ons, and installing them.
 //!
-//! **A signed list, not a pinned one.**  The setup wizard's download
-//! ([`super::fetch`]) carries its catalogue inside the build, so a gateway
-//! only ever gets what was released with it.  An update has to learn about
-//! add-ons newer than the build, so the list comes from the add-ons
-//! repository -- and since these are programs the gateway will run, it is
-//! signed: `catalogue.txt` with an ed25519 signature in `catalogue.sig`,
+//! **A signed list, not a pinned one.**  Every way in -- the setup wizard's
+//! download, Check, the web page and the desktop -- reads this one list, so
+//! a gateway learns about add-ons published after its build.  The list comes
+//! from the add-ons repository -- and since these are programs the gateway
+//! will run, it is signed: `catalogue.txt` with an ed25519 signature in `catalogue.sig`,
 //! made with a private key kept off every repository, checked here against
 //! [`PUBLIC_KEY_HEX`].  A list that does not verify is refused whole; there
 //! is no unsigned fallback.  Every file it names is then checked against
@@ -148,7 +147,8 @@ pub(crate) fn parse(text: &str) -> Result<Vec<Entry>, String> {
 }
 
 /// Whether version `a` is newer than `b`: compared part by part on the dots,
-/// numerically where both parts are numbers (so 1.10 is after 1.9).  An
+/// numerically where both parts are numbers (so 1.10 is after 1.9), as text
+/// otherwise (so 2.0 is *not* after 2.0-beta: "0" sorts before "0-beta").  An
 /// installed add-on with no version is older than any.
 pub(crate) fn newer(a: &str, b: &str) -> bool {
     if b.is_empty() {
@@ -245,7 +245,8 @@ pub(crate) fn install(root: &Path, offers: &[Offer]) -> super::fetch::Report {
         busy.failed.push(("add-ons".into(), "another download is already running".into()));
         return busy;
     };
-    install_with(root, offers, |f| crate::cpm::fetch::get(&url(&f.path), AGENT, 1 << 20, f.bytes))
+    // The signed size is the cap: exact, and trusted.
+    install_with(root, offers, |f| crate::cpm::fetch::get(&url(&f.path), AGENT, f.bytes, f.bytes))
 }
 
 /// [`install`] with the network as a parameter, for the tests.
@@ -270,9 +271,16 @@ pub(crate) fn install_with(
     report
 }
 
-/// Copy `from` into `to`, folders and all.
+/// Copy `from` into `to`, folders and all.  A symlink is not followed (a
+/// link to `.` would recurse until the path is too long, a link to a big
+/// folder would copy all of it): it is left out, and logged.
 fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
-    if from.is_dir() {
+    let meta = std::fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() {
+        crate::logger::log(format!("Add-on update: link {} not carried over", from.display()));
+        return Ok(());
+    }
+    if meta.is_dir() {
         std::fs::create_dir_all(to)?;
         for e in std::fs::read_dir(from)? {
             let e = e?;
@@ -328,6 +336,12 @@ fn install_one(root: &Path, e: &Entry, get: &impl Fn(&File) -> Result<Vec<u8>, S
         return Err(err);
     }
     let had_old = target.exists();
+    // Again, at the step that relies on it: the downloads take seconds, and
+    // someone may have started it meanwhile.
+    if super::in_use(&e.id) || super::gui::is_open(&e.id) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err("someone is using it; try again when nobody is".into());
+    }
     if had_old {
         if let Err(err) = std::fs::rename(&target, &old) {
             let _ = std::fs::remove_dir_all(&staging);
@@ -491,8 +505,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// **An update replaces the listed files, keeps the add-on's own, and a
-    /// bad file changes nothing at all.**
     /// **A new add-on arrives whole, marked as ours, and loads.**  What the
     /// setup wizard does on a fresh gateway: nothing in `AddOns/` yet, every
     /// add-on the list offers installed.  Its program is made executable,
@@ -547,6 +559,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// **An update replaces the listed files, keeps the add-on's own, and a
+    /// bad file changes nothing at all.**
     #[test]
     fn test_an_update_is_whole_or_not_at_all() {
         let root = tmp("install");

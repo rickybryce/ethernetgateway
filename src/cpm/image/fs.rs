@@ -594,11 +594,13 @@ impl ImageFs {
     /// Write a 32-byte directory entry back to the disk, then read it back and
     /// confirm it landed.
     ///
-    /// The read-back is cheap — one 128-byte record — and it is the only way to
-    /// notice a medium that accepted a write and did not keep it (a full disk,
-    /// a dying card, an image on a filesystem that lied about the flush).  A
-    /// directory that does not say what we think it says is precisely the state
-    /// in which the *next* write destroys a file, so it is worth the read.
+    /// The read-back is cheap — one 128-byte record.  Know what it can catch:
+    /// it reads through the same open file, so for a `.dsk` on the host it is
+    /// served from the page cache and returns the bytes just written whatever
+    /// the card underneath did (and a short write is already an error from
+    /// `write_all`).  It does catch a medium that reads back differently from
+    /// what it was given -- a sector-addressed device, a framing bug.  It is a
+    /// consistency check, not proof the bytes are on the medium.
     fn write_dir_entry(&mut self, index: u16, raw: &RawEntry) -> std::io::Result<()> {
         let max = (self.params.dir_records * ENTRIES_PER_RECORD as u32) as u16;
         if index >= max {
@@ -721,7 +723,15 @@ impl ImageFs {
             ));
         };
         let raw = Self::new_raw_entry(user, name, ext, 0);
-        self.write_dir_entry(index, &raw)?;
+        // A failure may still have left the entry on the medium (the write
+        // took, the flush or the read-back failed): re-read, as
+        // `write_dir_entries` does, so memory agrees with whatever is there.
+        // Otherwise the next write found no entry in memory, a taken slot on
+        // disk, and made a second entry for the same extent.
+        if let Err(e) = self.write_dir_entry(index, &raw) {
+            let _ = self.reload();
+            return Err(e);
+        }
         self.apply_entry(index, &raw);
         Ok(())
     }
@@ -742,7 +752,7 @@ impl ImageFs {
                 "no such file",
             ));
         }
-        if self.find_entry(user, name, ext).is_some_and(|e| e.read_only) {
+        if self.file_is_read_only(user, name, ext) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "file is R/O",
@@ -854,7 +864,12 @@ impl ImageFs {
             raw[14] = (extent / 32) as u8;
             raw[15] = (used_now - last_logical * RECORDS_PER_EXTENT) as u8;
         }
-        self.write_dir_entry(index, &raw)?;
+        // Re-read on failure, as in `create` (and the block `alloc_block`
+        // marked used goes back to the disk's own say).
+        if let Err(e) = self.write_dir_entry(index, &raw) {
+            let _ = self.reload();
+            return Err(e);
+        }
         self.apply_entry(index, &raw);
         Ok(())
     }
@@ -983,10 +998,10 @@ impl ImageFs {
     /// minutes rather than seconds to write a file.
     ///
     /// This is not a weaker guarantee than reloading.  The bytes folded in here
-    /// are the bytes [`ImageFs::write_dir_entry`] just wrote *and read back and
-    /// compared*, so the in-memory picture still cannot drift from the disk —
-    /// which is the property that stops the next allocation overwriting a live
-    /// file.  The paths that touch several entries at once (erase, rename)
+    /// are the bytes [`ImageFs::write_dir_entry`] just wrote and read back, so
+    /// the in-memory picture matches the image as the host reports it, and a
+    /// failed write re-reads the directory instead -- which is the property
+    /// that stops the next allocation overwriting a live file.  The paths that touch several entries at once (erase, rename)
     /// still reload, because they are rare and the simpler code is worth more
     /// there than the microseconds.
     fn apply_entry(&mut self, index: u16, raw: &RawEntry) {
@@ -1037,9 +1052,11 @@ impl ImageFs {
         Ok(())
     }
 
-    /// The first extent of a file, if it exists.
-    fn find_entry(&self, user: u8, name: &[u8; 8], ext: &[u8; 3]) -> Option<&DirSlot> {
-        self.extents_of(user, name, ext).into_iter().next()
+    /// Whether any extent of a file carries R/O (t1').  Any, as `delete` and
+    /// `rename` ask: a disk from another tool may set it on a later extent
+    /// only.  Walked in place, since `write_record` asks once per record.
+    fn file_is_read_only(&self, user: u8, name: &[u8; 8], ext: &[u8; 3]) -> bool {
+        self.dir.iter().any(|e| e.user == user && &e.name == name && &e.ext == ext && e.read_only)
     }
 
     // ---- what the BDOS layer needs on top of single-file access ----------
@@ -1065,7 +1082,7 @@ impl ImageFs {
         out
     }
 
-    /// True if any file for `user` is R/O and matches the FCB.
+    /// How many files for `user` match the FCB and are R/O.
     pub fn matching_read_only(&self, user: u8, fcb: &Fcb) -> usize {
         let ro: Vec<([u8; 8], [u8; 3])> = self
             .dir
@@ -1085,9 +1102,9 @@ impl ImageFs {
     /// These are the disk's **real** entries, not synthesized ones — an image
     /// has a genuine CP/M directory, so a program that inspects the allocation
     /// map or the extent numbering sees the truth rather than a plausible
-    /// fiction.  Only the user byte is normalized to 0, because a search
-    /// returns entries for the calling user and CP/M programs expect to see
-    /// their own user number there.
+    /// fiction.  Only the user byte is normalized to 0, as the folder drives
+    /// write it.  (Real CP/M returns the entry's own user byte, which is the
+    /// caller's: the two agree in user 0 only.)
     pub fn dir_entries_matching(&self, user: u8, fcb: &Fcb) -> Vec<RawEntry> {
         // Matched under the disk's own EXM, which is the one its entries were
         // written with and the one BDOS 31 reports for this drive.
@@ -1160,6 +1177,15 @@ impl ImageFs {
         if self.file_records(user, name, ext).is_none() {
             return Ok(None);
         }
+        // R/O refused here too, as `delete`, `rename` and `write_record` refuse
+        // it: an R/O `$$$.SUB` is held whole, not eaten to its last line and
+        // then stuck when the erase is refused.
+        if self.file_is_read_only(user, name, ext) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "file is R/O",
+            ));
+        }
         let targets: Vec<(u16, RawEntry, u32, u32)> = self
             .extents_of(user, name, ext)
             .iter()
@@ -1204,7 +1230,7 @@ impl ImageFs {
     /// Not a sum of allocation slots: a cross-linked disk (the same block
     /// claimed twice) would otherwise report more space in use than the disk
     /// has.  Used by the consistency tests.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn used_blocks(&self) -> u32 {
         // `max_block + 1` slots, because block numbers run `0..=max_block` —
         // the same sizing `rebuild_bitmap` uses. This had an extra slot that
@@ -1302,16 +1328,10 @@ impl ImageFs {
 
 }
 
-/// The read-only surface the mount UIs use to describe a mounted disk.
-///
-/// Separated out and scoped rather than left to trip the dead-code lint one
-/// method at a time: these are consumed by the mount screens in the next step,
-/// and a blanket allow over the whole module would go on hiding real dead code
-/// long after that.
+/// The directory as it stands, for the image-inspection tests.
+#[cfg(test)]
 impl ImageFs {
-    /// Every live directory entry.  Read by the mount screens and the
-    /// image-inspection tests.
-    #[allow(dead_code)]
+    /// Every live directory entry.
     pub fn entries(&self) -> &[DirSlot] {
         &self.dir
     }

@@ -3,8 +3,9 @@
 //! Provides encrypted access to the same menus and features available over
 //! telnet.  Uses russh's server implementation with an Ed25519 host key
 //! that is generated on first run and persisted to `ethernet_ssh_host_key`.
-//! Authentication is password-based with credentials configured independently
-//! of the telnet credentials in `egateway.conf`.
+//! Authentication uses the gateway's one username and password, the same as
+//! telnet and the web page; a slave relay can also log in with a public key
+//! the master has enrolled (`key_auth`).
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -131,7 +132,7 @@ pub fn start_ssh_server(
         // then reported as one — the old form surfaced "Address in use" as a
         // generic post-hoc "SSH server error" *after* logging "listening on
         // port", which read as if the port had come up — and it lets this
-        // listener report its outcome like the other three (see bindwatch).
+        // listener report its outcome like the other listeners (see bindwatch).
         let addr = format!("0.0.0.0:{}", port);
         let socket = match tokio::net::TcpListener::bind(&addr).await {
             Ok(s) => s,
@@ -543,19 +544,21 @@ pub(crate) fn load_or_generate_client_key() -> Result<russh::keys::PrivateKey, S
                 // key for this session and leave the file untouched for the
                 // operator to restore or remove.  (This mirrors the host-key
                 // path's refuse-to-overwrite intent, minus the hard failure.)
-                glog!(
-                    "SSH gateway: {} exists but could not be read: {}. Using an \
-                     ephemeral client key this session and leaving the file in \
-                     place; pubkey auth will fail until it is fixed or removed.",
-                    GATEWAY_CLIENT_KEY_FILE, e
-                );
-                return russh::keys::PrivateKey::random(
-                    &mut rand::rng(),
-                    russh::keys::Algorithm::Ed25519,
-                )
-                .map_err(|e| format!("client key generation failed: {}", e));
+                return ephemeral_client_key(|| {
+                    glog!(
+                        "SSH gateway: {} exists but could not be read: {}. Using an \
+                         ephemeral client key this session and leaving the file in \
+                         place; pubkey auth will fail until it is fixed or removed.",
+                        GATEWAY_CLIENT_KEY_FILE, e
+                    );
+                });
             }
         }
+    }
+    // A key made earlier that could not be saved: the same one again, or a
+    // slave would enrol a new key on the master at every reconnect.
+    if let Some(key) = EPHEMERAL_CLIENT_KEY.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(key);
     }
 
     let key = russh::keys::PrivateKey::random(
@@ -572,6 +575,7 @@ pub(crate) fn load_or_generate_client_key() -> Result<russh::keys::PrivateKey, S
             "SSH gateway: warning: could not save client key to {}: {}",
             GATEWAY_CLIENT_KEY_FILE, e,
         );
+        *EPHEMERAL_CLIENT_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
     } else {
         glog!(
             "SSH gateway: generated new client key, saved to {}",
@@ -579,6 +583,27 @@ pub(crate) fn load_or_generate_client_key() -> Result<russh::keys::PrivateKey, S
         );
     }
 
+    Ok(key)
+}
+
+/// The client key used when the file cannot be read or written: made once
+/// and kept for the life of the process, so "this session" is true.  Every
+/// caller -- the startup log, the GUI and web displays, the relay's key auth
+/// and its enrolment -- used to get a different random key, and a slave
+/// enrolled a new one on the master at each reconnect until the master's
+/// key list was full.
+static EPHEMERAL_CLIENT_KEY: std::sync::Mutex<Option<russh::keys::PrivateKey>> = std::sync::Mutex::new(None);
+
+/// [`EPHEMERAL_CLIENT_KEY`], made (and `announce`d) on the first call only.
+fn ephemeral_client_key(announce: impl FnOnce()) -> Result<russh::keys::PrivateKey, String> {
+    let mut slot = EPHEMERAL_CLIENT_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = slot.as_ref() {
+        return Ok(key.clone());
+    }
+    announce();
+    let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+        .map_err(|e| format!("client key generation failed: {}", e))?;
+    *slot = Some(key.clone());
     Ok(key)
 }
 
@@ -955,8 +980,8 @@ impl SshServer {
         // TCP connection, before any authentication, so counting at connect
         // time let an unauthenticated peer that opens many transport
         // handshakes and stalls exhaust `max_sessions` and lock out real
-        // users.  The slot is claimed in auth_password on a successful login
-        // (atomic fetch_add + rollback, the same pattern the telnet accept
+        // users.  The slot is claimed on a successful login, by password
+        // (`auth_password`) or by key (`key_auth`) (atomic fetch_add + rollback, the same pattern the telnet accept
         // loop uses).
         if let (Some(addr), false) = (peer_addr, rate_limited) {
             glog!("SSH: connection from {}", addr);
@@ -1545,10 +1570,10 @@ impl russh::server::Handler for SshHandler {
         // `security_enabled = false` they accept connections with no
         // credentials at all, so the insecure-IP check stops an
         // accidentally-public gateway from being wide open.  SSH has no
-        // unauthenticated mode — `auth_password` is the only auth method we
-        // implement (russh defaults the rest to reject), the sole
-        // `Auth::Accept` below requires correct constant-time-compared
-        // credentials, and the transport is encrypted.  So the IP guard
+        // unauthenticated mode — password auth accepts only correct
+        // constant-time-compared credentials, key auth (`key_auth`) only a
+        // key the master enrolled for a relay, russh rejects every other
+        // method, and the transport is encrypted.  So the IP guard
         // would be redundant here, not missing.
         //
         // Capacity is enforced below — atomically, and only once auth
@@ -2058,7 +2083,7 @@ impl russh::server::Handler for SshHandler {
         // Those two targets get their hello from `answer_and_bridge` once the
         // far end is actually up, so its absence means what the slave needs it
         // to mean: no call, answer NO CARRIER. The slave waits longer for it
-        // when it asked for a dial (`relay::hello_wait`).
+        // when it asked for a dial (`relay::Answerer::hello_wait`).
         let master_is_the_far_end = dial_target.is_none() && peer_target.is_none();
         if master_is_the_far_end {
             if let Err(e) = session.data(

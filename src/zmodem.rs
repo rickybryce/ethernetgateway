@@ -1144,7 +1144,7 @@ where
     loop {
         // Only the pre-first-file window sees the 45 s negotiation deadline —
         // once the sender has sent at least one ZFILE it is clearly live, and
-        // the per-frame 10 s read timeout below is the relevant bound.  Keyed
+        // the per-frame `zmodem_frame_timeout` read below is the relevant bound.  Keyed
         // on `zfile_seen` (ZFILEs the sender has sent) rather than `files`
         // (files we *accepted*): a long batch the receiver skips
         // (ZSKIP → not pushed to `files`) would otherwise keep `files` empty,
@@ -1660,7 +1660,15 @@ where
             }
         }
     };
-    let info = parse_zfile_info(&sub.data)?;
+    // A malformed info block ends the receive like every other abort here:
+    // with a cancel, so the sender stops resending ZFILE at the user's screen.
+    let info = match parse_zfile_info(&sub.data) {
+        Ok(i) => i,
+        Err(e) => {
+            send_cancel(writer, is_tcp).await.ok();
+            return Err(e);
+        }
+    };
     let filename = info.filename;
     let expected_size = info.length;
     let modtime = info.modtime;
@@ -1938,13 +1946,19 @@ where
         }
     }
 
-    // Truncate to the ZFILE-announced length if the sender provided one.
-    // ZMODEM subpackets are byte-exact (not padded to a block boundary), so
-    // for a conformant sender this is a no-op; it defends only against a
-    // sender that transmits trailing bytes past the announced EOF.
+    // **The ZEOF offset is the length, not the ZFILE one.**  ZMODEM data is
+    // byte-exact (not padded as YMODEM's is), and ZEOF has just confirmed
+    // every byte; a ZFILE size that differs is a sender that converted text
+    // or sent a file still growing.  Cutting back to it saved a short file
+    // and reported success.  Logged, kept whole.
     if let Some(sz) = expected_size {
-        if (file_data.len() as u64) > sz {
-            file_data.truncate(sz as usize);
+        if file_data.len() as u64 != sz && verbose {
+            glog!(
+                "ZMODEM recv: ZFILE said {} bytes, ZEOF confirmed {}; keeping {}",
+                sz,
+                file_data.len(),
+                file_data.len()
+            );
         }
     }
 
@@ -2016,9 +2030,11 @@ fn parse_zfile_info(data: &[u8]) -> Result<ZfileInfo, String> {
 /// file in a batch before the closing ZFIN/OO):
 ///   → ZRQINIT
 ///   ← ZRINIT (with capability bits)
-///   → ZFILE + subpacket(filename \0 size \0, ZCRCW)
+///   → ZFILE + subpacket(filename \0 size modtime mode \0, ZCRCW)
 ///   ← ZRPOS(0)
-///   → ZDATA(0) + subpackets of 1024 bytes each (ZCRCQ mid-frame + ACK-gated, ZCRCE on the last) until EOF
+///   → ZDATA(0) + subpackets of 1024 bytes each (ZCRCQ mid-frame + ACK-gated, ZCRCE on the last) until EOF,
+///     or, when ZRINIT names a receive buffer, segments that fit it, each ending
+///     ZCRCW and followed by a fresh ZDATA header (`RxWindow`)
 ///   → ZEOF(length)
 ///   ← ZRINIT                 ← ready for next file or ZFIN
 ///   → ZFIN
@@ -2445,6 +2461,14 @@ pub(crate) async fn zmodem_send_with(
                         glog!("ZMODEM send: receiver cancelled after ZEOF");
                     }
                     return Err(PEER_CANCEL_ERR.into());
+                }
+                // As in the data phase: a bare ZABORT or ZFIN ends it now,
+                // not after every ZEOF retry has timed out (~5 minutes).
+                Ok(Ok(h)) if h.frame == ZABORT => {
+                    return Err("ZMODEM: receiver aborted".into());
+                }
+                Ok(Ok(h)) if h.frame == ZFIN => {
+                    return Err("ZMODEM: receiver ended the session".into());
                 }
                 _ => continue,
             }
@@ -5371,9 +5395,11 @@ mod tests {
         mock.abort();
         match result {
             Ok(Ok(_)) => panic!("receiver must not succeed on a permanently-corrupt stream"),
+            // The data-phase bound (`nak_or_abort`) is what stops it -- not
+            // just any error.
             Ok(Err(e)) => assert!(
-                e.to_lowercase().contains("too many") || e.to_lowercase().contains("error"),
-                "expected a bounded-error abort, got: {e}",
+                e.contains("too many errors during receive"),
+                "expected nak_or_abort's bounded-error abort, got: {e}",
             ),
             Err(_) => panic!("receiver looped on persistent corruption (retry bound missing)"),
         }
@@ -5632,7 +5658,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_zmodem_round_trip_large_file() {
         // Exercise the large-file path: many subpackets, u32 position
-        // cast, truncate-by-announced-size branch.  64 KB = 64
+        // cast.  64 KB = 64
         // subpackets — enough to shake out per-subpacket scaling
         // bugs (subpacket counter, sustained ZCRCQ/ZACK turnaround,
         // ZDLE-escape consistency across many round-trips) while

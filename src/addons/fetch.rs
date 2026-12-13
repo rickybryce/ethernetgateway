@@ -129,8 +129,6 @@ pub(crate) fn one_at_a_time() -> Option<Running> {
 #[derive(Debug, Default)]
 pub(crate) struct Report {
     pub fetched: Vec<String>,
-    /// Already there, so left alone.
-    pub skipped: Vec<String>,
     pub failed: Vec<(String, String)>,
 }
 
@@ -140,9 +138,6 @@ impl Report {
         let mut parts = Vec::new();
         if !self.fetched.is_empty() {
             parts.push(format!("downloaded {}", self.fetched.join(", ")));
-        }
-        if !self.skipped.is_empty() {
-            parts.push(format!("already there: {}", self.skipped.join(", ")));
         }
         for (name, why) in &self.failed {
             parts.push(format!("{name} failed: {why}"));

@@ -3453,10 +3453,10 @@ fn test_all_menu_items_fit_petscii() {
 /// **real** rows.
 ///
 /// header(3) + blank + 10 items + blank + help = 16 rows; the optional CP/M
-/// `K` item makes it 17 and the Unix-only `M` (More) 18; slave mode adds three
+/// `K` item makes it 17 and the `2` (second page) row 18; slave mode adds three
 /// (notice, master line, blank); and `run_menu_loop` writes `ethernet> ` under
 /// it with `send`, not `send_line`, so the prompt is a row too.  Worst case:
-/// **exactly 22 of 22.**  `M` took the last one, which is why it opens a
+/// **exactly 22 of 22.**  `2` took the last one, which is why it opens a
 /// second page instead of being two entries here.
 ///
 /// **This used to be arithmetic over literals** — `16 + cfg!(unix) + 1 + 1 + 3`

@@ -342,15 +342,6 @@ pub fn has_board(id: u64) -> Option<bool> {
     list.iter().find(|(sid, _)| *sid == id).map(|(_, l)| l.board.load(Ordering::Relaxed))
 }
 
-/// Hold or release directions at one screen's guest.
-///
-/// Takes the **whole** set every time rather than a change, which is what makes
-/// a dropped request harmless: the next one restates the truth. Bits outside
-/// [`crate::cpm::d7a::bit::ALL`] are discarded rather than trusted.
-///
-/// Returns false when the screen has gone, like [`push_keys`], so a page left
-/// open across the end of a session is told.
-///
 /// One page's report -- [`set_joystick_from`] with page `0`.  For the tests;
 /// the route names its page.
 #[cfg(test)]
@@ -361,6 +352,13 @@ pub fn set_joystick(id: u64, mask: u16) -> bool {
 /// What page `viewer` is holding on screen `id`.  Each page's mask stands for
 /// itself: the guest sees every live page's together, so two browsers are two
 /// players (see `Live::viewers`).
+///
+/// Takes the **whole** set every time rather than a change, which is what makes
+/// a dropped request harmless: the next one restates the truth. Bits outside
+/// [`crate::cpm::d7a::bit::ALL`] are discarded rather than trusted.
+///
+/// Returns false when the screen has gone, like [`push_keys`], so a page left
+/// open across the end of a session is told.
 pub fn set_joystick_from(id: u64, viewer: u64, mask: u16) -> bool {
     set_joystick_from_at(id, viewer, mask, crate::cpm::speed::now_ms())
 }

@@ -183,14 +183,11 @@ pub fn mount_exclusive(drive0: u8, mount: Mount, restoring: bool) -> Result<(), 
     let mut t = table().write().unwrap_or_else(|e| e.into_inner());
     let mut unrestored = lock!(unrestored_table());
     let booted = lock!(booted_images());
-    let elsewhere = t
-        .iter()
-        .enumerate()
-        .filter_map(|(d, m)| m.as_ref().map(|m| (d as u8, &m.filename)))
-        .chain(lent.iter().map(|(d, n)| (*d, n)))
-        .chain(unrestored.iter().map(|(d, n)| (*d, n)))
-        .find(|(d, n)| *d != drive0 && **n == mount.filename)
-        .map(|(d, _)| d);
+    // By which file it is, not by how its name is spelled: see
+    // [`holds_same_file`].
+    let elsewhere = holds_same_file(&t, &lent, &unrestored, &mount.path)
+        .into_iter()
+        .find(|d| *d != drive0);
     if let Some(other) = elsewhere {
         return Err(format!(
             "{} is already mounted on drive {}: - unmount it there first",
@@ -515,17 +512,47 @@ pub fn lend_for_boot(drive0: u8) -> Option<Mount> {
 /// image on a second drive wrote one image on two drives into the config, made
 /// the first drive's "Save to retry" fail for ever, and at the next start the
 /// first drive won and the operator's working mount moved to its letter.
-pub fn drive_holding(filename: &str) -> Option<u8> {
+///
+/// `path` is the image's full path; it is matched by identity
+/// ([`holds_same_file`]), so on a case-insensitive disk `GAME.DSK` finds a
+/// drive holding `game.dsk`.
+pub fn drive_holding(path: &Path) -> Option<u8> {
+    let lent = lock!(borrowed());
     let t = table().read().unwrap_or_else(|e| e.into_inner());
-    if let Some(i) = t.iter().position(|m| m.as_ref().is_some_and(|m| m.filename == filename)) {
-        return Some(i as u8);
+    let unrestored = lock!(unrestored_table());
+    holds_same_file(&t, &lent, &unrestored, path).into_iter().next()
+}
+
+/// The drives -- mounted, lent or unrestored -- whose image is the file at
+/// `path`, in that order.
+///
+/// **By identity, not by the name as typed.**  `cpm_mounts` and the web text
+/// box carry any case, so on a case-insensitive host (macOS, Windows, a FAT
+/// stick) `B:=game.dsk` and `C:=GAME.DSK` compared as two names and both
+/// mounted: two `ImageFs` over one file, the hazard this rule exists for.  A
+/// mounted drive has its path; a lent or unrestored one only its name, which
+/// lives in the same images folder as `path`.
+fn holds_same_file(
+    t: &[Option<Mount>],
+    lent: &std::collections::HashMap<u8, String>,
+    unrestored: &std::collections::HashMap<u8, String>,
+    path: &Path,
+) -> Vec<u8> {
+    use crate::cpm::fs::same_host_file;
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let mut found: Vec<u8> = t
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.as_ref().is_some_and(|m| same_host_file(&m.path, path)))
+        .map(|(d, _)| d as u8)
+        .collect();
+    for names in [lent, unrestored] {
+        let mut more: Vec<u8> =
+            names.iter().filter(|(_, n)| same_host_file(&dir.join(n), path)).map(|(d, _)| *d).collect();
+        more.sort_unstable();
+        found.extend(more);
     }
-    drop(t);
-    boot_loans()
-        .into_iter()
-        .chain(unrestored())
-        .find(|(_, n)| n == filename)
-        .map(|(d, _)| d)
+    found
 }
 
 /// The booted images that are **not** already on a mount list.

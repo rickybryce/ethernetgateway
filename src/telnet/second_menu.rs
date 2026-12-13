@@ -40,7 +40,7 @@ pub(in crate::telnet) fn second_page_has_items() -> bool {
 /// it fits and names every key reads the string the operator is shown.
 ///
 /// **Both flags are parameters**, for the reason `more_menu_rows` takes them:
-/// power comes from the kernel and add-ons from the disk, so a version
+/// power comes from the kernel and add-ons from the settings, so a version
 /// reading them itself could only ever be exercised in whichever state the
 /// machine running the suite happens to be in.
 ///
@@ -64,8 +64,8 @@ impl TelnetSession {
     /// there is nothing left to return to.
     pub(in crate::telnet) async fn more_menu(&mut self) -> Result<bool, std::io::Error> {
         loop {
-            // Asked on every draw: an add-on copied in (or the last one
-            // removed) shows here at the next look, as it does on the list.
+            // Asked on every draw: add-ons switched on or off from the web
+            // page or the desktop shows here at the next look.
             let powered = power_available();
             let addons = crate::addons::page_offered();
             self.clear_screen().await?;

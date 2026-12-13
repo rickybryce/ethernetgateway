@@ -919,9 +919,13 @@ impl TelnetSession {
             let id = m.id.clone();
             tokio::spawn(async move {
                 use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(err).lines();
+                // Split on bytes, not `lines()`: a line that is not UTF-8
+                // would end that loop, drop the pipe, and the add-on's next
+                // write to stderr would kill it with SIGPIPE.
+                let mut lines = tokio::io::BufReader::new(err).split(b'\n');
                 let mut n = 0u32;
-                while let Ok(Some(line)) = lines.next_line().await {
+                while let Ok(Some(line)) = lines.next_segment().await {
+                    let line = String::from_utf8_lossy(&line).into_owned();
                     n += 1;
                     if n <= 200 {
                         let line: String = line.chars().take(200).collect();

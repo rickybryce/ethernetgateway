@@ -214,9 +214,39 @@ impl AnsiToPetscii {
                 b']' | b'P' | b'X' | b'^' | b'_' => self.state = 3,
                 // Another ESC: the first stood alone and means nothing here.
                 0x1B => self.state = 1,
-                // Every other two-character sequence (charset selection, RIS,
-                // save/restore cursor).  None has a PETSCII equivalent.
+                // An intermediate byte: `ESC ( B` (charset selection, the
+                // start of xterm's `sgr0`), `ESC # 8`, `ESC % G`.  The
+                // sequence runs on to its final byte (ECMA-35), which used to
+                // land on screen as a stray glyph.
+                0x20..=0x2F => {
+                    self.swallowed = 1;
+                    self.state = 5;
+                }
+                // Every other two-character sequence (RIS, save/restore
+                // cursor).  None has a PETSCII equivalent.
                 _ => self.state = 0,
+            },
+            5 => match byte {
+                // As in a CSI: a control byte cuts it short and is acted on,
+                // and an ESC starts a new sequence.
+                0x00..=0x1A | 0x1C..=0x1F => {
+                    self.state = 0;
+                    self.swallowed = 0;
+                    text(byte, out);
+                }
+                0x1B => {
+                    self.state = 1;
+                    self.swallowed = 0;
+                }
+                // More intermediates, bounded as the CSI path is.
+                0x20..=0x2F if self.swallowed < CSI_PARAM_CAP => {
+                    self.swallowed += 1;
+                }
+                // The final byte (or anything else) ends it, dropped.
+                _ => {
+                    self.state = 0;
+                    self.swallowed = 0;
+                }
             },
             2 => {
                 if (0x40..=0x7E).contains(&byte) {
@@ -731,7 +761,8 @@ impl PetsciiText {
     /// next multiple of eight, as a VT100's default stops are, and like a
     /// VT100 never past the last column: a tab there stays put rather than
     /// wrapping into the row below.  The CP/M emulator's BDOS does the same
-    /// for its guests (`cpm_term::bdos_conout`).
+    /// for its guests (`cpm_term::Adm3a::bdos_conout`), to stops of eight but
+    /// uncapped, as CP/M does.
     ///
     /// Everything `out` gained from `start` is walked to keep [`Self::col`]:
     /// only text bytes can be a TAB (`AnsiToPetscii` never emits one, and the
@@ -1074,6 +1105,12 @@ mod tests {
         // this module replaced, which had this case and little else.)
         assert_eq!(xlate(b"A\x1b7B"), b"AB".to_vec());
         assert_eq!(xlate(b"A\x1b=B"), b"AB".to_vec());
+        // With an intermediate byte the sequence runs to its final byte:
+        // `ESC ( B` (xterm's sgr0 starts with it) left a stray "b".
+        assert_eq!(xlate(b"A\x1b(BB"), b"AB".to_vec());
+        assert_eq!(xlate(b"A\x1b#8B"), b"AB".to_vec());
+        // Cut short by a control, which still acts.
+        assert_eq!(xlate(b"\x1b(\rX"), b"\rX".to_vec());
     }
 
     #[test]

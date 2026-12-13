@@ -377,7 +377,7 @@ pub fn mount_image(cpm_base: &Path, drive0: u8, filename: &str) -> Result<String
     // operator picks the disk that drive already shows — and answering that
     // with "unmount it from B: first" while they are mounting onto B: is
     // nonsense.  Only a second, different drive is the two-views hazard.
-    if let Some(other) = registry::drive_holding(filename).filter(|d| *d != drive0) {
+    if let Some(other) = registry::drive_holding(&images_dir(cpm_base).join(filename)).filter(|d| *d != drive0) {
         return Err(format!(
             "{filename} is already mounted on drive {}: - unmount it there first",
             (b'A' + other) as char

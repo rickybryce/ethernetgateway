@@ -444,7 +444,16 @@ mod tests {
             assert_eq!(c.sha256.len(), 64, "{}: not a SHA-256", c.file);
             assert!(c.url.starts_with("https://"), "{}: {}", c.file, c.url);
             assert!(c.span.0 < c.span.1, "{}: empty window", c.file);
-            assert!(!c.url.contains("/master/"), "{}: pin a commit, not a branch", c.file);
+            for branch in ["/master/", "/main/", "/HEAD/"] {
+                assert!(!c.url.contains(branch), "{}: pin a commit, not a branch", c.file);
+            }
+            // As the disk catalogue requires: a full commit id in the path.
+            assert!(
+                c.url.split('/').any(|p| p.len() == 40 && p.chars().all(|ch| ch.is_ascii_hexdigit())),
+                "{}: {} names no full commit id",
+                c.file,
+                c.url
+            );
         }
     }
 

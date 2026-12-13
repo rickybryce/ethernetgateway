@@ -295,8 +295,12 @@ fn take_if(id: &str, generation: u64) -> Option<Running> {
 fn log_stderr(id: &str, err: impl std::io::Read, last: &Mutex<Option<String>>) {
     use std::io::BufRead;
     let mut n = 0u32;
-    for line in std::io::BufReader::new(err).lines() {
+    // Split on bytes, not `lines()`: a line that is not UTF-8 would end that
+    // loop, drop the pipe, and the window's next write to stderr would kill it
+    // with SIGPIPE.
+    for line in std::io::BufReader::new(err).split(b'\n') {
         let Ok(line) = line else { break };
+        let line = String::from_utf8_lossy(&line).into_owned();
         if !line.trim().is_empty() {
             *last.lock().unwrap_or_else(|e| e.into_inner()) = Some(line.trim().chars().take(200).collect());
         }

@@ -2351,7 +2351,7 @@ fn test_a_refused_password_puts_the_ask_back() {
     );
 
     // The master answers and says no.
-    super::note_password_refused("192.168.1.178", 2222);
+    super::note_password_refused("192.168.1.178", 2222, "wrong-guess");
 
     assert_eq!(
         super::master_credential_needed(),
@@ -2365,6 +2365,30 @@ fn test_a_refused_password_puts_the_ask_back() {
         super::MasterPasswordState::Missing,
         "the refused password was kept and would be offered again"
     );
+
+    super::clear_master_credential_needed();
+    super::clear_pending_master_password();
+}
+
+/// **A refusal clears the password it refused, not one typed since.**  The
+/// connect path reads the password before waiting its turn and before the
+/// master's rejection delay, so the operator can type a new one in between;
+/// the old one's refusal used to wipe it and put the prompt back.
+#[test]
+fn test_a_refusal_keeps_a_password_typed_since() {
+    let _lock = super::key_auth_test_lock();
+    super::clear_master_credential_needed();
+    super::clear_pending_master_password();
+
+    super::set_pending_master_password("typed-later");
+    super::note_password_refused("192.168.1.178", 2222, "tried-first");
+
+    assert_eq!(
+        super::master_password_state(""),
+        super::MasterPasswordState::Entered,
+        "the refusal of an older password threw away the one typed since"
+    );
+    assert!(super::master_credential_needed().is_none(), "the prompt came back for a password just given");
 
     super::clear_master_credential_needed();
     super::clear_pending_master_password();

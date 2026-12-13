@@ -93,10 +93,14 @@ impl TelnetSession {
         self.send_line("  Looking at the disk images...").await?;
         self.flush().await?;
         let read_base = base.clone();
-        let (mut disks, offer) =
+        // A reader that panicked (one malformed image) is said, as on the
+        // web page, rather than ending the whole session as an error.
+        let Ok((mut disks, offer)) =
             tokio::task::spawn_blocking(move || (wizard::all_disks(&read_base), wizard::sample_offer(&read_base)))
                 .await
-                .map_err(std::io::Error::other)?;
+        else {
+            return self.wiz_disks_unread().await;
+        };
 
         let mut plan = Plan::opening(&disks);
         let mut step = Step::first(offer.as_ref());
@@ -113,9 +117,10 @@ impl TelnetSession {
                 Step::Fetch => {
                     self.cpmmount_download().await?;
                     let read_base = base.clone();
-                    disks = tokio::task::spawn_blocking(move || wizard::all_disks(&read_base))
-                        .await
-                        .map_err(std::io::Error::other)?;
+                    let Ok(read) = tokio::task::spawn_blocking(move || wizard::all_disks(&read_base)).await else {
+                        return self.wiz_disks_unread().await;
+                    };
+                    disks = read;
                     plan = Plan::opening(&disks);
                     Move::On
                 }
@@ -239,6 +244,17 @@ impl TelnetSession {
                 _ => {}
             }
         }
+    }
+
+    /// The disk images could not be read: said, and back to the menu.
+    async fn wiz_disks_unread(&mut self) -> Result<(), std::io::Error> {
+        self.wiz_heading("READING DISKS").await?;
+        self.wiz_text(wizard::DISKS_UNREAD_LINES).await?;
+        self.send_line("").await?;
+        self.send("  Press any key to go back.").await?;
+        self.flush().await?;
+        self.wait_for_key().await?;
+        Ok(())
     }
 
     /// Boot was chosen and no disk here boots: where the operator's own go.

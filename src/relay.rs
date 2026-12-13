@@ -727,8 +727,20 @@ pub fn clear_master_credential_needed() {
 /// Its own function because the rule is easy to state and was easy to miss --
 /// [`note_master_credential_needed`] is reachable from exactly one other place,
 /// the "no password at all" branch, which a pending password stops us reaching.
-pub fn note_password_refused(host: &str, port: u16) {
-    clear_pending_master_password();
+///
+/// **Only the password that was refused.**  It was read before the wait for
+/// the password turn and the master's rejection delay; one typed meanwhile is
+/// a different answer, and clearing "whatever is pending" threw it away and
+/// put the prompt back for a password the operator had just given.  That
+/// newer one gets its own try (setting it asked for one).
+pub fn note_password_refused(host: &str, port: u16, refused: &str) {
+    {
+        let mut g = PENDING_MASTER_PASSWORD.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_deref().is_some_and(|p| p != refused) {
+            return;
+        }
+        *g = None;
+    }
     note_master_credential_needed(host, port);
 }
 
@@ -1896,7 +1908,7 @@ pub(crate) async fn connect_master_session(
                 // transport blip (that is the `Err` arm below).  Retrying a
                 // credential the master has already rejected only walks the
                 // slave's IP toward the per-IP lockout it shares with telnet.
-                note_password_refused(host, port);
+                note_password_refused(host, port, password);
                 return Err(RelayConnectError::Auth(
                     "authentication rejected by master".to_string(),
                 ));
@@ -1919,10 +1931,10 @@ pub(crate) async fn connect_master_session(
         forget_master_password();
     } else {
         // Authenticated by password: offer the key, so the next connection can
-        // use it and this one's credential can go.  Best-effort and fire-and-
-        // forget -- whether it worked is answered by the next connect, not by a
-        // reply, and a master too old to know the command simply refuses the
-        // channel.
+        // use it and this one's credential can go.  Best-effort: it waits
+        // briefly (`ENROL_REPLY_WAIT`, out of the connect budget) for the
+        // master's answer, but only the next key login is acted on, and a
+        // master too old to know the command simply refuses the channel.
         offer_key_for_enrolment_once(&session).await;
     }
 
@@ -2079,7 +2091,8 @@ async fn await_exec_reply(
 /// Read and validate the master's [`RELAY_HELLO`] from a freshly-accepted
 /// relay channel.  Maps every failure mode to a [`RelayConnectError`] the
 /// slave's reconnect loop (§9 #14) can classify:
-/// - no hello (EOF or [`RELAY_HELLO_TIMEOUT`]) ⇒ `Refused` (the master is
+/// - no hello (EOF, or nothing within `wait` -- [`Answerer::hello_wait`], up
+///   to 40 s for a dial) ⇒ `Refused` (the master is
 ///   declining relays / standalone / an older build with no relay handler);
 /// - wrong magic ⇒ `Refused` (not our relay protocol on this channel);
 /// - version mismatch ⇒ `Refused`, with an explicit upgrade message.
@@ -2130,12 +2143,12 @@ where
     Ok(())
 }
 
-// ─── Master-side remote-port registry (console-mode, §9 #12) ──────
+// ─── Master-side remote-port registry (console, modem, CP/M; §9 #12) ──────
 
-/// Master→slave control byte sent on a registration channel when a master
-/// user picks that remote console port: "a user attached — start bridging
-/// your UART".  The slave reads exactly one byte before entering its
-/// transparent console bridge; the value is ignored (positional), so no
+/// Master→slave control byte sent on a registration channel when the port is
+/// claimed -- a master user picking it, or a peer dialling it: "start
+/// bridging".  The slave reads exactly one byte before entering its bridge (a
+/// console port bridges its UART, a modem port rings its device first); the value is ignored (positional), so no
 /// in-band escaping of the subsequent raw byte stream is needed.
 pub const RELAY_ACTIVATE_BYTE: u8 = 0x01;
 
@@ -2310,7 +2323,7 @@ static REMOTE_PORTS: StdMutex<Option<HashMap<(IpAddr, String), RegisteredPort>>>
 /// Monotonic source for the per-registration generation stamp.
 static REMOTE_PORT_GEN: AtomicU64 = AtomicU64::new(0);
 
-/// Register (or replace) a console-mode remote port as available.  Returns
+/// Register (or replace) a remote port (any mode) as available.  Returns
 /// the generation stamp the caller must keep so its later teardown can
 /// remove the entry *only if it is still the same registration* (see
 /// [`remove_remote_port_gen`]).  Marked `#[must_use]`: dropping the
@@ -2483,7 +2496,7 @@ pub fn connected_slave_count() -> usize {
     ips.len()
 }
 
-/// List the currently-registered remote console ports, sorted stably so
+/// List the currently-registered remote ports, sorted stably so
 /// the picker order doesn't jump around between redraws.
 pub fn list_remote_ports() -> Vec<RemotePort> {
     let g = REMOTE_PORTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2556,7 +2569,7 @@ impl RemotePort {
 
 // ─── Slave-side link status (observability, §9 #10) ──────────
 
-/// Live state of a slave console port's registration link to its master,
+/// Live state of a slave port's registration link to its master,
 /// surfaced read-only by the telnet Master/Slave status screen so an
 /// operator can see whether a slave is actually reaching its master without
 /// grepping logs.  Per port (A/B).
@@ -2593,8 +2606,9 @@ impl SlaveLinkState {
     }
 }
 
-/// Per-port (index A=0, B=1) slave link state.  Written by the slave
-/// console register loop (`serial::console_slave_register_tick`), read by
+/// Per-port (index A=0, B=1) slave link state.  Written by each mode's slave
+/// register loop (`serial::console_slave_register_tick`,
+/// `kermit_slave_relay_tick`, `modem_slave_announce_tick`), read by
 /// the telnet status screen.  `Relaxed` is fine — it is a single-value
 /// status indicator with no ordering dependency on other state.
 static SLAVE_LINK: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];

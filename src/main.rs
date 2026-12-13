@@ -449,8 +449,20 @@ fn main() {
                 glog!("Info: SSH server is disabled. Enable it in {} if needed.", config::CONFIG_FILE);
             }
         }
-        if cfg.security_enabled && cfg.password == config::DEFAULT_PASSWORD {
-            glog!("WARNING: Security is enabled with the default password. Change it in {}.", config::CONFIG_FILE);
+        // The stored password is hashed from the second start on, so a string
+        // compare never matched: it takes a verify -- a KDF, so on a thread of
+        // its own rather than holding up the start.  SSH asks for the password
+        // whether or not `security_enabled` is on, so either one counts.
+        if cfg.security_enabled || cfg.ssh_enabled {
+            let stored = cfg.password.clone();
+            std::thread::spawn(move || {
+                if credential::verify(&stored, config::DEFAULT_PASSWORD) {
+                    glog!(
+                        "WARNING: the password is still the default. Change it in the settings \
+                         (telnet, web or desktop)."
+                    );
+                }
+            });
         }
         if cfg.disable_ip_safety && !cfg.security_enabled {
             glog!("WARNING: disable_ip_safety=true with security_enabled=false — an");
@@ -766,12 +778,13 @@ fn main() {
         });
 
         if gui_cfg.enable_console {
-            // GUI blocks the main thread until the window is closed.  The
-            // return value says whether a window ran, which only the handover
-            // ask above needs: here a failed GUI is not fatal -- the server is
-            // already up, and the launch falls through to the headless wait.
-            let _ = gui::run(gui_cfg, shutdown.clone(), restart.clone(), gui_ctx.clone(), None);
-            if gui::window_closed_was_a_detach(
+            // GUI blocks the main thread until the window is closed.  A
+            // failed GUI is not fatal -- the server is already up, and the
+            // launch falls through to the headless wait.
+            // A window that never opened has not been closed: no "window
+            // closed" note after "GUI could not start" on a headless box.
+            let ran = gui::run(gui_cfg, shutdown.clone(), restart.clone(), gui_ctx.clone(), None);
+            if ran && gui::window_closed_was_a_detach(
                 restart.load(Ordering::SeqCst),
                 shutdown.load(Ordering::SeqCst),
             ) {

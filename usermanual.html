@@ -3630,8 +3630,10 @@ beside <strong>Mount CP/M drives</strong>.
 </ol>
 
 <p>
-Whenever a disk is chosen, the wizard shows what is on it: the line
-<code>CPM/images/repodisks.txt</code> gives for it, and its directory. Disks with
+Whenever a disk is chosen, the wizard shows what is on it: a one-line
+summary, in the words of the disk catalogue
+(<code>CPM/images/repodisks.txt</code>), worked out from the disk itself, and
+its directory. Disks with
 no CP/M filesystem (Altair BASIC, Altair DOS) say so instead &mdash; their own
 system keeps its files its own way. In the web UI and on the desktop the
 listing sits beside the choices. Over telnet the disk screen shows as much of it
@@ -7204,7 +7206,7 @@ command_windows = hello.cmd</code></pre>
 <tr><th><code>addon.conf</code> key</th><th>Meaning</th><th>Default</th></tr>
 <tr><td><code>name</code></td><td>Shown in the list (cut to fit the screen)</td><td>the folder's name</td></tr>
 <tr><td><code>description</code></td><td>One line about it, shown under "Starting &hellip;" when it begins</td><td>empty</td></tr>
-<tr><td><code>version</code></td><td>The add-on's own version.  <em>Check for add-ons</em> offers an update when the repository's is newer (compared number by number, so 1.10 is after 1.9)</td><td>empty</td></tr>
+<tr><td><code>version</code></td><td>The add-on's own version.  <em>Check for add-ons</em> offers an update when the repository's is newer (compared number by number, so 1.10 is after 1.9; a part with letters in it compares as text, so 2.0 is not after 2.0-beta)</td><td>empty</td></tr>
 <tr><td><code>author</code></td><td>For your own records</td><td>empty</td></tr>
 <tr><td><code>min_gateway</code>, <code>max_gateway</code></td><td>The Ethernet Gateway versions it runs on, such as <code>1.1.0</code>.  Each compares only the parts it gives, so <code>max_gateway = 1.4</code> covers every 1.4.x.  Outside the range the add-on is left out of the list and the log says why.  Set <code>max_gateway</code> only once a later gateway is known to break it</td><td>any version</td></tr>
 <tr><td><code>command</code></td><td>The program, relative to the folder</td><td>required (except for <code>mode = gui</code>)</td></tr>
@@ -7328,9 +7330,9 @@ No console window is shown on the gateway's screen for a terminal add-on.
 To have an add-on included in the downloadable set, offer it to
 <a href="https://github.com/rickybryce/ethernetgateway-addons">the add-ons
 repository</a>.  Once it is there and the repository's signed list has been
-regenerated, every gateway's <em>Check for add-ons</em> offers it (within its
-<code>min_gateway</code>/<code>max_gateway</code>); the setup wizard's download
-includes it from the next gateway release.  Raise <code>version</code> when you
+regenerated, every gateway's <em>Check for add-ons</em> and the setup
+wizard's download offer it (within its
+<code>min_gateway</code>/<code>max_gateway</code>).  Raise <code>version</code> when you
 change an add-on: that is how a gateway knows its copy is older.
 </p>
 

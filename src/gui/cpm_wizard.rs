@@ -199,9 +199,18 @@ impl CpmWizard {
                     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
                     return Outcome::Continue;
                 }
+                // The reader panicked (one malformed image).  Said, as the
+                // web page says it, and nothing to answer: an empty folder
+                // here offered steps whose Save then failed for no reason
+                // given.
                 Err(TryRecvError::Disconnected) => {
                     self.disks = Some(Vec::new());
                     self.loading = None;
+                    self.after_fetch = false;
+                    self.trail.clear();
+                    self.result = None;
+                    self.done = true;
+                    self.msg = wizard::DISKS_UNREAD.to_string();
                 }
             }
         }
