@@ -492,15 +492,36 @@ fn parse_windows_route_print_v4(text: &str) -> Vec<Ipv4Addr> {
 /// Windows `route print -6`.  Rows are `If Metric Destination Gateway`; the
 /// default route's destination is `::/0`.  The gateway is the token after it,
 /// which is an address or the literal `On-link`.
+///
+/// **Active routes only.**  A "Persistent Routes" section follows them, and
+/// a persistent default that is not active is not this machine's router (as
+/// for IPv4).  Its heading is translated, so the section is found by shape:
+/// the active rows end at the first `====` line after a route row.  Measured
+/// on Windows 10 (`WIN10_ROUTE_V6` in the tests); an IPv6 table is never
+/// empty -- `::1/128` and `ff00::/8` are always there -- so a route row
+/// always comes first.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn parse_windows_route_print_v6(text: &str) -> Vec<Ipv6Addr> {
     let mut out = Vec::new();
+    let mut seen_route = false;
     for line in text.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        let Some(pos) = cols.iter().position(|c| *c == "::/0") else {
+        let t = line.trim();
+        if !t.is_empty() && t.bytes().all(|b| b == b'=') {
+            if seen_route {
+                break;
+            }
             continue;
-        };
-        let Some(gw) = cols.get(pos + 1) else { continue };
+        }
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        // A route row: interface index and metric, then the destination.
+        if cols.len() < 3 || cols[0].parse::<u32>().is_err() || cols[1].parse::<u32>().is_err() {
+            continue;
+        }
+        seen_route = true;
+        if cols[2] != "::/0" {
+            continue;
+        }
+        let Some(gw) = cols.get(3) else { continue };
         let gw = gw.split('%').next().unwrap_or(gw);
         if let Ok(ip) = gw.parse::<Ipv6Addr>() {
             out.push(ip);
@@ -746,6 +767,61 @@ Active Routes:
             vec!["fe80::1".parse::<Ipv6Addr>().unwrap()]
         );
         assert!(parse_windows_route_print_v6("  1  331 ::1/128  On-link\n").is_empty());
+    }
+
+    // Captured from Windows 10 (`route print -6`, 2026-12-13), MAC addresses
+    // and the link-local addresses of this host replaced.  Long destinations
+    // wrap the gateway onto the next line; `::/0` does not.
+    const WIN10_ROUTE_V6: &str = "\
+===========================================================================
+Interface List
+ 12...00 11 22 33 44 55 ......Intel(R) 82579LM Gigabit Network Connection
+ 24...0a 00 27 00 00 18 ......VirtualBox Host-Only Ethernet Adapter
+  1...........................Software Loopback Interface 1
+===========================================================================
+
+IPv6 Route Table
+===========================================================================
+Active Routes:
+ If Metric Network Destination      Gateway
+ 12   4121 ::/0                     fe80::daec:5eff:fe30:e12e
+  1    331 ::1/128                  On-link
+ 24    281 fe80::/64                On-link
+ 12    281 fe80::/64                On-link
+ 24    281 fe80::1111:2222:3333:4444/128
+                                    On-link
+  1    331 ff00::/8                 On-link
+ 12    281 ff00::/8                 On-link
+===========================================================================
+Persistent Routes:
+  None
+";
+
+    #[test]
+    fn test_parse_windows_route_print_v6_real_output() {
+        assert_eq!(
+            parse_windows_route_print_v6(WIN10_ROUTE_V6),
+            vec!["fe80::daec:5eff:fe30:e12e".parse::<Ipv6Addr>().unwrap()]
+        );
+    }
+
+    /// A persistent default that is not active is not a router.  The rows
+    /// under a persistent heading are written in the active rows' shape here:
+    /// the section is cut off by the `====` line before it, whatever its rows
+    /// look like.
+    #[test]
+    fn test_parse_windows_route_print_v6_ignores_persistent_routes() {
+        let text = WIN10_ROUTE_V6.replace(
+            "Persistent Routes:\n  None\n",
+            "Persistent Routes:\n If Metric Network Destination      Gateway\n  0 4294967295 ::/0                     fe80::99\n===========================================================================\n",
+        );
+        assert_eq!(
+            parse_windows_route_print_v6(&text),
+            vec!["fe80::daec:5eff:fe30:e12e".parse::<Ipv6Addr>().unwrap()]
+        );
+        // Translated headings change nothing.
+        let german = text.replace("Active Routes:", "Aktive Routen:").replace("Persistent Routes:", "St\u{e4}ndige Routen:");
+        assert_eq!(parse_windows_route_print_v6(&german).len(), 1);
     }
 
     #[test]
