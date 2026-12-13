@@ -5580,6 +5580,15 @@ Only the SSH transport is implemented (<code>relay_transport = ssh</code>).
         one for its channel.  Size <code>max_sessions</code> to at least twice
         your slaves' registered ports, plus your interactive users; a master at
         capacity refuses further relays.</li>
+    <li><strong>Two gateways behind one address share a port name.</strong>
+        A master knows a slave by its address, so two slaves at one IP (a
+        site behind NAT, or two instances on one computer) that offer the
+        same port &mdash; most often <code>CPM</code> &mdash; cannot both be
+        registered.  The first one keeps it; the master refuses the other, and
+        both logs say another gateway at that address already has the port.
+        The refused one tries again each minute and takes the port when the
+        first one lets it go.  Gateways older than 1.1.3 do not say which
+        gateway they are, and two of them still replace each other.</li>
     <li><strong>Master and slave must run a compatible relay protocol
         version.</strong>  A skewed pair refuses to relay (the log says
         "upgrade the older gateway"); keep both gateways on the same release.</li>

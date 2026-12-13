@@ -1236,6 +1236,18 @@ pub const RELAY_PROTOCOL_VERSION: u8 = 2;
 /// byte.  These bytes are still the same four.)
 pub const RELAY_HELLO: [u8; 4] = [b'E', b'G', b'R', RELAY_PROTOCOL_VERSION];
 
+/// What a master sends **in place of** [`RELAY_HELLO`] on a `serial-register`
+/// it will not take because another gateway at the slave's address already
+/// has that port ([`held_by_another_gateway`]).  Then it closes the channel.
+///
+/// Its own four bytes rather than a `channel_failure`, which carries no
+/// reason: the slave would log "not accepting relays -- is it a master?",
+/// sending the operator to check a setting that is fine.  Only a slave that
+/// sent an instance token can be refused this way, and every such slave reads
+/// this; an older slave never sees it.  No version moved: nothing an older
+/// peer reads changed.
+pub const RELAY_TAKEN: [u8; 4] = [b'E', b'G', b'T', RELAY_PROTOCOL_VERSION];
+
 /// How long the slave waits for the master's [`RELAY_HELLO`] when the master
 /// answers at accept — [`RelayTarget::Menu`], [`RelayTarget::Kermit`] and a
 /// `serial-register`.  Short: a real master writes the hello immediately, and
@@ -1434,6 +1446,11 @@ pub enum RelayConnectError {
     /// `standalone`, `master_accept_relays` is off, or it is an older build
     /// with no relay handler.  Back off hard; surface as a config issue.
     Refused(String),
+    /// The master is fine and taking relays, but another gateway at this
+    /// slave's address already has this port registered ([`RELAY_TAKEN`]).
+    /// Backs off like `Refused`, and says so in its own words: "is it a
+    /// master?" is the wrong question to send an operator to.
+    Taken(String),
 }
 
 /// Classify a relay `exec` request that could not be sent.
@@ -1455,7 +1472,8 @@ impl RelayConnectError {
         match self {
             RelayConnectError::Network(m)
             | RelayConnectError::Auth(m)
-            | RelayConnectError::Refused(m) => m,
+            | RelayConnectError::Refused(m)
+            | RelayConnectError::Taken(m) => m,
         }
     }
 }
@@ -1526,7 +1544,13 @@ pub async fn connect_master_register(
         // old to expect it simply ignores the extra token (it splits on
         // whitespace and takes what it knows), so a new slave against an old
         // master degrades to exactly today's behaviour rather than breaking.
-        &format!("serial-register {} {} {}", port_label, mode, erase),
+        // **The instance is a FOURTH token, the same way again** -- see
+        // [`this_gateway_instance`].  Left off when there is none, which a
+        // master reads exactly as it reads a slave too old to send it.
+        &match this_gateway_instance() {
+            Some(id) => format!("serial-register {} {} {} {}", port_label, mode, erase, id),
+            None => format!("serial-register {} {} {}", port_label, mode, erase),
+        },
         Answerer::Master,
     )
     .await
@@ -1570,6 +1594,34 @@ pub fn parse_register_args(rest: &str) -> (String, RemotePortFacts) {
             erase: toks.next().and_then(wire_token),
         },
     )
+}
+
+/// The fourth `serial-register` token: which gateway is registering, when it
+/// said.  Beside [`parse_register_args`] so builder and parser stay together;
+/// a function of its own because it is identity, not a fact any screen draws.
+/// Held to [`wire_token`] like the rest; an unusable one is `None`, "not told".
+pub fn parse_register_instance(rest: &str) -> Option<String> {
+    rest.split_whitespace().nth(3).and_then(wire_token)
+}
+
+/// This gateway's instance token for `serial-register`: the first 8 bytes of
+/// its outbound client key's SHA-256 fingerprint, in hex.
+///
+/// **Why it exists.**  A master keys registrations by `(peer IP, label)`, so
+/// two gateways behind one address -- a site behind NAT, or two instances on
+/// one host -- both offering `CPM` replaced each other's registration for
+/// ever, each eviction a reconnect, until the master's per-address connection
+/// limit locked the address out.  The master cannot tell that from one slave
+/// re-registering after a dropped link without being told who is asking.
+///
+/// **The client key, not a new file.**  Each gateway already has one in its
+/// own data folder, it is stable across restarts, and a second instance in
+/// another folder has its own.  A key that cannot be loaded gives `None`, and
+/// the registration goes out as it always did.
+pub(crate) fn this_gateway_instance() -> Option<String> {
+    let key = crate::ssh::load_or_generate_client_key().ok()?;
+    let fp = key.public_key().fingerprint(russh::keys::HashAlg::Sha256);
+    Some(fp.as_bytes().iter().take(8).map(|b| format!("{b:02x}")).collect())
 }
 
 /// The longest token a master stores from a slave's `serial-register`, and
@@ -2059,7 +2111,7 @@ async fn await_exec_reply(
                 russh::ChannelMsg::Failure => {
                     return Some(Err(RelayConnectError::Refused(
                         "the master refused the relay request -- it is not a master, \
-                         master_accept_relays is off, it is at capacity, or the \
+                         master_accept_relays is off, it is at capacity, the \
                          target is not allowed (allow_peer_dial / allow_relay_kermit)"
                             .to_string(),
                     )));
@@ -2124,6 +2176,13 @@ where
                 wait.as_secs()
             )));
         }
+    }
+    if hello[..3] == RELAY_TAKEN[..3] {
+        return Err(RelayConnectError::Taken(
+            "another gateway at this address already has this port registered \
+             with the master"
+                .to_string(),
+        ));
     }
     if hello[..3] != RELAY_HELLO[..3] {
         return Err(RelayConnectError::Refused(format!(
@@ -2273,7 +2332,10 @@ pub const RELAY_ANSWER_WAIT: std::time::Duration =
 ///
 /// Each fact is `None` for a slave too old to send it -- see
 /// [`RemotePortFacts`].
-type RegisteredPort = (tokio::io::DuplexStream, u64, RemotePortFacts);
+/// The channel, its generation, what the wire said about the port, and which
+/// gateway registered it ([`this_gateway_instance`]; `None` from an older
+/// slave or a test).
+type RegisteredPort = (tokio::io::DuplexStream, u64, RemotePortFacts, Option<String>);
 
 /// What the wire told us about a registered port, beyond where it is.
 ///
@@ -2328,6 +2390,7 @@ static REMOTE_PORT_GEN: AtomicU64 = AtomicU64::new(0);
 /// remove the entry *only if it is still the same registration* (see
 /// [`remove_remote_port_gen`]).  Marked `#[must_use]`: dropping the
 /// generation silently reintroduces the re-register eviction race.
+#[cfg(test)]
 #[must_use]
 pub fn register_remote_port(
     slave_ip: IpAddr,
@@ -2335,11 +2398,25 @@ pub fn register_remote_port(
     facts: RemotePortFacts,
     stream: tokio::io::DuplexStream,
 ) -> u64 {
+    register_remote_port_as(slave_ip, label, facts, None, stream)
+}
+
+/// [`register_remote_port`], recording which gateway registered it, so the
+/// next registration of the same `(IP, label)` can be told apart
+/// ([`held_by_another_gateway`]).
+#[must_use]
+pub fn register_remote_port_as(
+    slave_ip: IpAddr,
+    label: String,
+    facts: RemotePortFacts,
+    instance: Option<String>,
+    stream: tokio::io::DuplexStream,
+) -> u64 {
     let generation = REMOTE_PORT_GEN.fetch_add(1, Ordering::Relaxed);
     let mut g = REMOTE_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     let evicted = g
         .get_or_insert_with(HashMap::new)
-        .insert((slave_ip, label.clone()), (stream, generation, facts));
+        .insert((slave_ip, label.clone()), (stream, generation, facts, instance));
     // **Say when a registration displaced a live one, without naming a cause.**
     // The key is `(peer IP, label)`, so an entry is replaced by either of two
     // things and this function cannot tell them apart.  The ordinary one is the
@@ -2359,8 +2436,9 @@ pub fn register_remote_port(
     // trading the key.
     //
     // Logged, not refused: a re-register has to be allowed to win, so this
-    // cannot arbitrate.  Only a stable per-slave instance id on the wire could,
-    // and that is a grammar change.
+    // cannot arbitrate.  The instance token on the wire does, before this is
+    // reached ([`held_by_another_gateway`]); what still lands here is a slave
+    // too old to send one, or the same gateway reconnecting.
     if evicted.is_some() {
         glog!(
             "Relay: {} registered port {} over a registration still held for \
@@ -2380,7 +2458,28 @@ pub fn remove_remote_port(slave_ip: IpAddr, label: &str) -> Option<tokio::io::Du
     let mut g = REMOTE_PORTS.lock().unwrap_or_else(|e| e.into_inner());
     g.as_mut()
         .and_then(|m| m.remove(&(slave_ip, label.to_string())))
-        .map(|(stream, _gen, _mode)| stream)
+        .map(|(stream, _gen, _mode, _who)| stream)
+}
+
+/// Whether `(slave_ip, label)` is registered by a **different** gateway than
+/// `instance` -- in which case the newcomer is refused rather than evicting it.
+///
+/// Only when both sides said who they are and the answers differ.  The same
+/// gateway re-registering (a dropped link the master has not reaped yet) must
+/// win, as before; and a registration from a slave too old to send the token
+/// says nothing either way, so it keeps today's replace-on-register.
+///
+/// A check, then a separate insert after the channel is accepted: two
+/// registrations in the same instant can both pass.  The loser's channel is
+/// then dropped by the eviction, it re-registers, and is refused -- once, not
+/// for ever, which is what this exists to stop.
+pub fn held_by_another_gateway(slave_ip: IpAddr, label: &str, instance: Option<&str>) -> bool {
+    let Some(mine) = instance else { return false };
+    let g = REMOTE_PORTS.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref()
+        .and_then(|m| m.get(&(slave_ip, label.to_string())))
+        .and_then(|(_, _, _, who)| who.as_deref())
+        .is_some_and(|theirs| theirs != mine)
 }
 
 /// Drop a *specific* registration on channel teardown: removes the entry
@@ -2397,8 +2496,8 @@ pub fn remove_remote_port_gen(
     let map = g.as_mut()?;
     let key = (slave_ip, label.to_string());
     match map.get(&key) {
-        Some((_, stored, _)) if *stored == generation => {
-            map.remove(&key).map(|(stream, _, _)| stream)
+        Some((_, stored, _, _)) if *stored == generation => {
+            map.remove(&key).map(|(stream, _, _, _)| stream)
         }
         _ => None,
     }
@@ -2504,7 +2603,7 @@ pub fn list_remote_ports() -> Vec<RemotePort> {
         .as_ref()
         .map(|m| {
             m.iter()
-                .map(|((ip, label), (_, _, facts))| RemotePort {
+                .map(|((ip, label), (_, _, facts, _))| RemotePort {
                     ip: *ip,
                     label: label.clone(),
                     mode: facts.mode.clone(),

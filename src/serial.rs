@@ -1965,7 +1965,7 @@ fn relay_reconnect_delay(
             *net_backoff = RECONNECT_BACKOFF_MIN;
             RECONNECT_BACKOFF_AUTH
         }
-        E::Refused(_) => {
+        E::Refused(_) | E::Taken(_) => {
             *net_backoff = RECONNECT_BACKOFF_MIN;
             RECONNECT_BACKOFF_REFUSED
         }
@@ -2044,6 +2044,13 @@ fn relay_outage_message(
             m,
             render_backoff(delay)
         ),
+        E::Taken(m) => format!(
+            "master {}:{}: {} — retrying every {} until it is free",
+            host,
+            mport,
+            m,
+            render_backoff(delay)
+        ),
     }
 }
 
@@ -2069,6 +2076,7 @@ fn relay_outage_key(err: &crate::relay::RelayConnectError) -> String {
         E::Network(m) => format!("network:{m}"),
         E::Auth(m) => format!("auth:{m}"),
         E::Refused(m) => format!("refused:{m}"),
+        E::Taken(m) => format!("taken:{m}"),
     }
 }
 
@@ -7550,8 +7558,8 @@ fn master_failure_reason(
         None => Some("MASTER NOT CONFIGURED"),
         Some(E::Network(_)) => Some("NOT CONNECTED TO MASTER"),
         Some(E::Auth(_)) => Some("MASTER REFUSED LOGIN"),
-        Some(E::Refused(_)) if to_menu => Some("MASTER REFUSED CALL"),
-        Some(E::Refused(_)) => None,
+        Some(E::Refused(_) | E::Taken(_)) if to_menu => Some("MASTER REFUSED CALL"),
+        Some(E::Refused(_) | E::Taken(_)) => None,
     }
 }
 
@@ -10379,6 +10387,17 @@ mod tests {
         let d = relay_reconnect_delay(&E::Refused("standalone".into()), &mut net);
         assert_eq!(d, RECONNECT_BACKOFF_REFUSED);
         assert_eq!(net, RECONNECT_BACKOFF_MIN);
+
+        // Taken (another gateway at this address has the port): the same
+        // minute, never the brisk network ladder that traded the port before.
+        let mut net = Duration::from_secs(8);
+        let taken = E::Taken("another gateway at this address".into());
+        assert_eq!(relay_reconnect_delay(&taken, &mut net), RECONNECT_BACKOFF_REFUSED);
+        assert_eq!(net, RECONNECT_BACKOFF_MIN);
+        // ...and said as what it is, not as a master that is not taking relays.
+        let said = relay_outage_message(&taken, "m", 2222, RECONNECT_BACKOFF_REFUSED);
+        assert!(said.contains("another gateway") && !said.contains("gateway_role"), "{said}");
+        assert_ne!(relay_outage_key(&taken), relay_outage_key(&E::Refused("another gateway at this address".into())));
     }
 
     #[test]

@@ -1375,6 +1375,7 @@ impl SshHandler {
         channel: russh::ChannelId,
         label: &str,
         facts: crate::relay::RemotePortFacts,
+        instance: Option<String>,
         session: &mut russh::server::Session,
     ) -> Result<(), russh::Error> {
         let cfg = config::get_config();
@@ -1405,6 +1406,27 @@ impl SshHandler {
                 );
             }
             session.channel_failure(channel)?;
+            return Ok(());
+        }
+
+        // **Another gateway at this address already offers this port**: refused,
+        // not swapped in.  Swapping is what two gateways behind one address
+        // did to each other for ever, each eviction a reconnect, until the
+        // per-address connection limit locked the address out.  Refused, the
+        // newcomer backs off a minute (`Refused`) and finds the port again
+        // when the first one lets it go.
+        // Answered with `RELAY_TAKEN` and closed, not `channel_failure`, so
+        // the slave can say why; no session slot is taken for it.
+        if crate::relay::held_by_another_gateway(slave_ip, label, instance.as_deref()) {
+            glog!(
+                "SSH: serial-register {} from {} refused: another gateway at that \
+                 address already has it registered",
+                label,
+                slave_ip
+            );
+            session.channel_success(channel)?;
+            session.data(channel, bytes::Bytes::copy_from_slice(&crate::relay::RELAY_TAKEN))?;
+            session.close(channel)?;
             return Ok(());
         }
 
@@ -1453,13 +1475,13 @@ impl SshHandler {
         spawn_channel_reader(session.handle(), channel, handler_read);
 
         let label = label.to_string();
-        let generation =
-            crate::relay::register_remote_port(
-                slave_ip,
-                label.clone(),
-                facts.clone(),
-                gateway_stream,
-            );
+        let generation = crate::relay::register_remote_port_as(
+            slave_ip,
+            label.clone(),
+            facts.clone(),
+            instance,
+            gateway_stream,
+        );
         self.registered_ports.insert(channel, (label, generation));
         Ok(())
     }
@@ -1879,7 +1901,8 @@ impl russh::server::Handler for SshHandler {
             // the mode was added as a second token, and a master that took the
             // remainder whole would register `"B console"` as the label.
             let (label, facts) = crate::relay::parse_register_args(rest);
-            return self.register_console_port(channel, &label, facts, session).await;
+            let instance = crate::relay::parse_register_instance(rest);
+            return self.register_console_port(channel, &label, facts, instance, session).await;
         }
 
         // Grammar (§3 Model B): `serial-relay <port> menu`

@@ -9,6 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Relay, two gateways behind one address:** when two slaves at one IP (a
+  site behind NAT, or two instances on one host) both offered the same port
+  -- most often `CPM` -- each registration replaced the other's, for ever,
+  until the master's per-address connection limit locked the address out.
+  A slave now says which gateway it is (from its client key), and the
+  master refuses a second gateway's registration of a port another gateway
+  at that address holds; the second retries each minute and takes the port
+  when the first lets it go. Both ends stay compatible with older versions,
+  which keep the old behaviour.
+- **Router detection on Windows:** a persistent IPv6 default route that is
+  not active is no longer taken for this network's router (measured on
+  Windows 10).
 - **YMODEM send** to a checksum receiver: block 0 and the end-of-batch null
   block use the trailer the receiver asked for (CRC-16 after `C`, checksum
   after NAK), and a NAK after block 0 runs the data phase in checksum mode.

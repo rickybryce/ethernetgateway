@@ -576,7 +576,7 @@ fn describe(e: crate::relay::RelayConnectError) -> String {
             glog!("FTP (slave): master refused this slave: {}", m);
             "the master gateway refused this slave's login".into()
         }
-        crate::relay::RelayConnectError::Refused(m) => {
+        crate::relay::RelayConnectError::Refused(m) | crate::relay::RelayConnectError::Taken(m) => {
             glog!("FTP (slave): master declined the FTP channel: {}", m);
             "the master refused: relays off, at capacity, or too old for FTP".into()
         }

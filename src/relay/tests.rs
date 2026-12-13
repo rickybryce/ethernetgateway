@@ -2941,3 +2941,83 @@ async fn test_a_refused_relay_request_is_known_at_once() {
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(hello, super::RELAY_HELLO.to_vec(), "the hello was consumed by the reply wait");
 }
+
+/// **The instance is a fourth `serial-register` token**, ignored by a master
+/// too old to know it and absent from a slave too old to send it.  Held to
+/// [`super::wire_token`] like the rest: an unusable one is "not told".
+#[test]
+fn test_the_register_grammar_carries_the_instance() {
+    let rest = "CPM emulator passthrough 0123456789abcdef";
+    let (label, facts) = super::parse_register_args(rest);
+    assert_eq!(label, "CPM");
+    assert_eq!(facts.erase.as_deref(), Some("passthrough"), "the first three are unchanged");
+    assert_eq!(super::parse_register_instance(rest).as_deref(), Some("0123456789abcdef"));
+    assert_eq!(super::parse_register_instance("CPM emulator passthrough"), None, "an older slave");
+    assert_eq!(super::parse_register_instance("A"), None);
+    assert_eq!(super::parse_register_instance("A console rubout ab\x1bcd"), None, "refused whole");
+    // A token after it is still ignored, as the grammar has always done.
+    assert_eq!(super::parse_register_instance("A console rubout abcd future").as_deref(), Some("abcd"));
+}
+
+/// This gateway's instance is a usable wire token, and the same on every call
+/// -- a token that changed would make the gateway a stranger to its own
+/// registration.
+#[test]
+fn test_this_gateway_instance_is_a_stable_token() {
+    let Some(a) = super::this_gateway_instance() else { panic!("no client key") };
+    assert_eq!(a.len(), 16, "{a}");
+    assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+    assert_eq!(super::wire_token(&a).as_deref(), Some(a.as_str()));
+    assert_eq!(super::this_gateway_instance(), Some(a));
+}
+
+/// **A second gateway at the same address is refused, not swapped in.**
+/// Two gateways behind one address both offering `CPM` evicted each other for
+/// ever, each eviction a reconnect, until the master's per-address limit
+/// locked the address out.  The same gateway re-registering still wins, and a
+/// slave that does not say who it is keeps the old replace-on-register.
+#[test]
+fn test_a_second_gateway_at_one_address_is_refused() {
+    use std::net::IpAddr;
+    // TEST-NET-3, unique to this test.
+    let ip: IpAddr = "203.0.113.77".parse().unwrap();
+    let other_ip: IpAddr = "203.0.113.78".parse().unwrap();
+    struct Cleanup(IpAddr);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = super::remove_remote_port(self.0, "CPM");
+        }
+    }
+    let _cleanup = Cleanup(ip);
+    let facts = || RemotePortFacts { mode: Some("emulator".into()), erase: None };
+
+    assert!(!super::held_by_another_gateway(ip, "CPM", Some("aaaa")), "nothing registered yet");
+    let (_a, master_a) = tokio::io::duplex(64);
+    let _g = super::register_remote_port_as(ip, "CPM".into(), facts(), Some("aaaa".into()), master_a);
+    assert!(super::held_by_another_gateway(ip, "CPM", Some("bbbb")), "a second gateway took it");
+    assert!(!super::held_by_another_gateway(ip, "CPM", Some("aaaa")), "the same gateway reconnecting");
+    assert!(!super::held_by_another_gateway(ip, "CPM", None), "a slave that did not say");
+    assert!(!super::held_by_another_gateway(ip, "A", Some("bbbb")), "another label is free");
+    assert!(!super::held_by_another_gateway(other_ip, "CPM", Some("bbbb")), "another address is free");
+
+    // Registered by a slave too old to say who it is: nobody can be told
+    // apart from it, so nobody is refused.
+    let (_b, master_b) = tokio::io::duplex(64);
+    let _g = super::register_remote_port(ip, "CPM".into(), facts(), master_b);
+    assert!(!super::held_by_another_gateway(ip, "CPM", Some("bbbb")));
+}
+
+/// **The master's "taken" reply reads as `Taken`, not as a refusal or a bad
+/// hello**, so the slave can say what happened instead of asking whether the
+/// master is a master.
+#[tokio::test]
+async fn test_a_taken_reply_reads_as_taken() {
+    let mut wire: &[u8] = &super::RELAY_TAKEN;
+    match super::read_relay_hello(&mut wire, Duration::from_secs(1)).await {
+        Err(super::RelayConnectError::Taken(m)) => assert!(m.contains("another gateway"), "{m}"),
+        other => panic!("not read as taken: {other:?}"),
+    }
+    // The hello itself is still a hello.
+    let mut wire: &[u8] = &super::RELAY_HELLO;
+    assert!(super::read_relay_hello(&mut wire, Duration::from_secs(1)).await.is_ok());
+}
