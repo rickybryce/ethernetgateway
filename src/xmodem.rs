@@ -356,9 +356,15 @@ async fn receive_batch_into(
                 mode = TransferMode::Checksum;
             }
             let request = if crc { CRC_REQUEST } else { NAK };
-            // An interval longer than what is left of the CRC time must not
-            // step over the fallback.
-            next_request = if crc { (now + interval).min(crc_until) } else { now + interval };
+            // The fallback is not stepped over, and not sent close behind a
+            // 'C' either: a slow sender that started on that 'C' would take
+            // the NAK as "send it again".
+            // Both hold when something else has moved the clock (an early EOT,
+            // a bad first block); the gap is bounded, or a long interval put
+            // the fallback after the end of the wait.
+            let next = now + interval;
+            let gap = interval.min(std::time::Duration::from_secs(10));
+            next_request = if crc && next + interval > crc_until { crc_until.max(now + gap) } else { next };
             if verbose { glog!("XMODEM recv: attempt {} sending 0x{:02X} ({})",
                 attempt, request, if crc { "CRC req" } else { "NAK" }); }
             attempt = attempt.saturating_add(1);
@@ -750,6 +756,13 @@ async fn receive_batch_into(
                         if file_data.len() + data.len() > MAX_FILE_SIZE {
                             raw_write_bytes(writer, &[CAN, CAN, CAN], is_tcp).await?;
                             return Err("File exceeds 8 MB size limit".into());
+                        }
+                        if crate::tnio::batch_is_full(
+                            files.iter().map(|f| f.data.len()),
+                            file_data.len() + data.len(),
+                        ) {
+                            raw_write_bytes(writer, &[CAN, CAN, CAN], is_tcp).await?;
+                            return Err(crate::tnio::BATCH_TOO_BIG.into());
                         }
                         file_data.extend_from_slice(&data);
                         raw_write_byte(writer, ACK, is_tcp).await?;
@@ -7545,6 +7558,73 @@ mod tests {
         assert!(got.error.is_some());
         assert_eq!(heard, vec![CRC_REQUEST, NAK]);
         assert_eq!(start.elapsed().as_secs(), 45);
+    }
+
+    /// With the default times no request follows another sooner than the
+    /// interval: 'C' at 0, 7, 14 and 21 s, then NAK from 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_checksum_fallback_is_not_close_behind_a_c() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+        let saved = crate::config::swap_config_for_test(Some(crate::config::Config::default()));
+        let (_to_rx, mut rx_in) = tokio::io::duplex(64);
+        let (mut rx_out, mut from_rx) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        let heard = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            while let Ok(b) = from_rx.read_u8().await {
+                heard.push((start.elapsed().as_secs(), b));
+            }
+            heard
+        });
+        let got = xmodem_receive_batch_keeping(&mut rx_in, &mut rx_out, false, false, false).await;
+        drop(rx_out);
+        crate::config::swap_config_for_test(saved);
+        assert!(got.error.is_some());
+        let c = CRC_REQUEST;
+        assert_eq!(heard.await.unwrap(), [(0, c), (7, c), (14, c), (21, c), (30, NAK), (37, NAK), (44, NAK)]);
+
+        // Noise that reads as an early EOT moves the clock: still no NAK close
+        // behind the 'C' that follows it.
+        let saved = crate::config::swap_config_for_test(Some(crate::config::Config::default()));
+        let (mut to_rx, mut rx_in) = tokio::io::duplex(64);
+        let (mut rx_out, mut from_rx) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(21_500)).await;
+            to_rx.write_all(&[EOT]).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        });
+        let heard = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            while let Ok(b) = from_rx.read_u8().await {
+                heard.push((start.elapsed().as_secs(), b));
+            }
+            heard
+        });
+        let _ = xmodem_receive_batch_keeping(&mut rx_in, &mut rx_out, false, false, false).await;
+        drop(rx_out);
+        crate::config::swap_config_for_test(saved);
+        assert_eq!(heard.await.unwrap()[4..], [(21, NAK), (28, c), (35, NAK), (42, NAK)]);
+    }
+
+    /// A batch over the total limit ends, and keeps the files before it.
+    #[tokio::test]
+    async fn test_ymodem_batch_total_size_is_limited() {
+        let data = vec![b'x'; 300];
+        let wire = build_ymodem_batch_wire(&[("a.txt", &data), ("b.txt", &data), ("c.txt", &data)]);
+        for (limit, kept) in [(900, 3), (700, 2)] {
+            crate::tnio::TEST_BATCH_BYTES.set(limit + 128); // the last block's padding
+            let mut reader = &wire[..];
+            let mut out = Vec::new();
+            let got = xmodem_receive_batch_keeping(&mut reader, &mut out, false, false, false).await;
+            crate::tnio::TEST_BATCH_BYTES.set(crate::tnio::MAX_BATCH_BYTES);
+            assert_eq!(got.files.len(), kept, "{:?}", got.error);
+            assert_eq!(got.error.is_some(), kept < 3);
+            if kept < 3 {
+                assert_eq!(got.error.as_deref(), Some(crate::tnio::BATCH_TOO_BIG));
+                assert!(out.ends_with(&[CAN, CAN, CAN]));
+            }
+        }
     }
 
     /// `into_parts` is an `Err` only when a failed batch saved nothing, so

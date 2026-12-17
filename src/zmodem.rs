@@ -194,7 +194,7 @@ const MAX_EMPTY_SUBPACKETS: u32 = 64;
 /// Hard cap on the number of files accepted in one ZMODEM batch, so a peer that
 /// streams endless files can't grow the in-memory batch without bound.  Mirrors
 /// the YMODEM and Kermit `MAX_BATCH_FILES` caps; each file is separately bounded
-/// by `MAX_FILE_SIZE`, so aggregate memory is bounded by the product.
+/// by `MAX_FILE_SIZE`, and all of them together by `tnio::MAX_BATCH_BYTES`.
 const MAX_BATCH_FILES: usize = 1000;
 /// Free-space figure (bytes) reported in answer to a ZFREECNT query.
 /// Uploads are buffered in memory and not quota-checked here, so we
@@ -1296,6 +1296,7 @@ where
                     is_tcp,
                     verbose,
                     file_index,
+                    files.iter().map(|f| f.data.len()).sum(),
                     &mut decide,
                 )
                 .await?;
@@ -1560,6 +1561,7 @@ async fn receive_one_file<F>(
     is_tcp: bool,
     verbose: bool,
     file_index: usize,
+    held: usize,
     decide: &mut F,
 ) -> Result<Option<ZmodemReceive>, String>
 where
@@ -1714,6 +1716,12 @@ where
         }
     }
 
+    // Over the batch's total: ended here, before its data is sent.
+    if crate::tnio::batch_is_full(std::iter::once(held), expected_size.unwrap_or(0) as usize) {
+        send_cancel(writer, is_tcp).await.ok();
+        return Err(crate::tnio::BATCH_TOO_BIG.into());
+    }
+
     let mut file_data: Vec<u8> = Vec::new();
     let mut expected_pos: u32 = 0;
     // Single error counter (Forsberg receiver model): bumped on any
@@ -1845,6 +1853,10 @@ where
                     if file_data.len() as u64 > MAX_FILE_SIZE {
                         send_cancel(writer, is_tcp).await.ok();
                         return Err("ZMODEM: file exceeds size limit".into());
+                    }
+                    if crate::tnio::batch_is_full(std::iter::once(held), file_data.len()) {
+                        send_cancel(writer, is_tcp).await.ok();
+                        return Err(crate::tnio::BATCH_TOO_BIG.into());
                     }
                     match sub.end_marker {
                         ZCRCG => continue,
@@ -4151,6 +4163,32 @@ mod tests {
         assert_eq!(got.files.len(), 1, "file 1 kept, file 2 (unconfirmed) not");
         assert_eq!(got.files[0].filename, "a.txt");
         assert_eq!(got.files[0].data, data_a);
+    }
+
+    /// The batch's total: refused at the ZFILE that would pass it.
+    #[tokio::test]
+    async fn test_zmodem_batch_total_size_is_limited() {
+        let batch: Vec<(String, Vec<u8>)> =
+            ["a", "b", "c"].iter().map(|n| (n.to_string(), vec![b'x'; 300])).collect();
+        crate::tnio::TEST_BATCH_BYTES.set(900);
+        let (all, sent) = zmodem_batch_round_trip(batch, |_, _, _| true).await;
+        assert_eq!(all.len(), 3);
+        sent.unwrap();
+
+        let mut wire = Vec::new();
+        for name in ["a", "b"] {
+            wire.extend(build_bin16_header(ZFILE, [0, 0, 0, 0]));
+            wire.extend(build_subpacket(format!("{name}\x00300").as_bytes(), ZCRCW));
+            wire.extend(build_bin16_header(ZDATA, [0, 0, 0, 0]));
+            wire.extend(build_subpacket(&[b'x'; 300], ZCRCE));
+            wire.extend(build_hex_header(ZEOF, 300u32.to_le_bytes()));
+        }
+        crate::tnio::TEST_BATCH_BYTES.set(599);
+        let mut out = Vec::new();
+        let got = zmodem_receive_keeping(&mut &wire[..], &mut out, false, false, None, |_, _, _| true).await;
+        crate::tnio::TEST_BATCH_BYTES.set(crate::tnio::MAX_BATCH_BYTES);
+        assert_eq!(got.error.as_deref(), Some(crate::tnio::BATCH_TOO_BIG));
+        assert_eq!(got.files.len(), 1, "the confirmed file is lost");
     }
 
     /// **A batch the sender ended with ZFIN is complete even if the reply

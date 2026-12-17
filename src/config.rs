@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::logger::glog;
@@ -150,6 +149,28 @@ fn config_file_path() -> String {
                 .into_owned()
         })
         .clone()
+}
+
+/// While this lives the config file cannot be written: a folder is in its
+/// place.  For a test holding [`CONFIG_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) struct BlockedConfigFile;
+
+#[cfg(test)]
+impl BlockedConfigFile {
+    pub(crate) fn new() -> Self {
+        let path = config_file_path();
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(Path::new(&path).join("x")).unwrap();
+        BlockedConfigFile
+    }
+}
+
+#[cfg(test)]
+impl Drop for BlockedConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(config_file_path());
+    }
 }
 
 /// Test-only lock serialising every test that depends on the process-wide
@@ -1956,7 +1977,8 @@ pub fn load_or_create_config() -> Config {
     let path = config_file_path();
     let cfg = if Path::new(&path).exists() {
         match read_config_file_checked(&path) {
-            Ok(mut cfg) => {
+            Ok(from_file) => {
+                let mut cfg = keep_unsaved_changes(&from_file);
                 // **Migrate a cleartext password to a PBKDF2 hash.**  Every
                 // release up to 1.0.0-RC1 stored it in the clear, so waiting
                 // for the operator to change their password would leave it on
@@ -1988,10 +2010,16 @@ pub fn load_or_create_config() -> Config {
                         );
                     }
                 }
-                // Rewrite to ensure all keys are present.
-                if let Err(e) = write_config_file(&path, &cfg) {
+                // Rewrite to ensure all keys are present.  If that fails, the
+                // file is behind only if it was before: otherwise the settings
+                // came out of it.
+                let written = write_config_file(&path, &cfg);
+                if let Err(e) = &written {
                     glog!("Warning: {}", e);
                 }
+                let mut behind = unsaved_base();
+                *behind = behind.take().filter(|_| written.is_err()).map(|_| from_file);
+                drop(behind);
                 cfg
             }
             Err(e) => {
@@ -2020,9 +2048,16 @@ pub fn load_or_create_config() -> Config {
             }
         }
     } else {
-        let cfg = Config::default();
+        // No file, but settings that never reached it: those, not the defaults.
+        let running = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let unsaved = running.filter(|_| file_is_behind());
+        let what = if unsaved.is_some() { "Wrote the unsaved settings to" } else { "Created default configuration:" };
+        let cfg = unsaved.unwrap_or_default();
         match write_config_file(&path, &cfg) {
-            Ok(()) => glog!("Created default configuration: {}", CONFIG_FILE),
+            Ok(()) => {
+                *unsaved_base() = None;
+                glog!("{} {}", what, CONFIG_FILE);
+            }
             Err(e) => glog!("Warning: {}", e),
         }
         cfg
@@ -3324,7 +3359,7 @@ pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
     }
     let was_cpm_enabled = guard.as_ref().map(|c| c.cpm_emu_enabled).unwrap_or(false);
     let result = write_config_file(&config_file_path(), cfg).map_err(SaveError::Write);
-    FILE_IS_BEHIND.store(result.is_err(), Ordering::SeqCst);
+    note_write(result.is_ok(), guard.as_ref());
     if let Err(ref e) = result {
         glog!("Warning: {}", e);
     }
@@ -3344,10 +3379,51 @@ pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
 }
 
 /// Set while the running config holds a change the file does not, because the
-/// last write failed.  The next save then builds on the running config: the
-/// file's older copy would undo, in memory too, what the operator was told had
-/// changed -- a login just switched on, for one.
-static FILE_IS_BEHIND: AtomicBool = AtomicBool::new(false);
+/// last write failed: the settings the file held at that moment.  The next save
+/// then builds on the running config: the file's older copy would undo, in
+/// memory too, what the operator was told had changed -- a login just switched
+/// on, for one.  A restart or reload reads the file again, and needs the old
+/// settings to tell a hand edit from a value that is merely out of date.
+static UNSAVED_BASE: Mutex<Option<Config>> = Mutex::new(None);
+
+/// [`UNSAVED_BASE`].  Never take the `CONFIG` lock while holding this one.
+fn unsaved_base() -> std::sync::MutexGuard<'static, Option<Config>> {
+    UNSAVED_BASE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn file_is_behind() -> bool {
+    unsaved_base().is_some()
+}
+
+/// Record how a save's write went.  `before` is the running config it replaces,
+/// standing in for a file that cannot be read either.  A second failure keeps
+/// the first one's settings: the file has not been written since.
+fn note_write(written: bool, before: Option<&Config>) {
+    let mut base = unsaved_base();
+    if written {
+        *base = None;
+    } else if base.is_none() {
+        let held = read_config_file_checked(&config_file_path()).ok();
+        *base = Some(held.or_else(|| before.cloned()).unwrap_or_default());
+    }
+}
+
+/// The settings a restart or reload should run on, given what the file says.
+///
+/// Normally the file's.  After a save that could not be written, the running
+/// ones, with whatever has been edited in the file since on top -- so neither
+/// the unsaved change nor the hand edit is lost, and the hand edit wins where
+/// both set the same key.
+fn keep_unsaved_changes(from_file: &Config) -> Config {
+    let running = CONFIG.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match (running, unsaved_base().as_ref()) {
+        (Some(running), Some(base)) => {
+            glog!("Keeping the settings that could not be saved to {} earlier.", CONFIG_FILE);
+            merge_edits(from_file, base, &running)
+        }
+        _ => from_file.clone(),
+    }
+}
 
 /// Put back the images `cpm_mounts` names when the emulator is switched on.
 ///
@@ -3377,6 +3453,18 @@ pub fn merge_edits(edited: &Config, base: &Config, live: &Config) -> Config {
         }
     }
     out
+}
+
+/// The `pairs` that would change `base`: what a form drawn from `base` was
+/// edited to say.  The rest only repeat what it was drawn with.
+pub fn pairs_changing(base: &Config, pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut edited = base.clone();
+    for (key, value) in &pairs {
+        apply_config_key(&mut edited, key, value);
+    }
+    let was: HashMap<String, String> = written_pairs(base).into_iter().collect();
+    let now: HashMap<String, String> = written_pairs(&edited).into_iter().collect();
+    pairs.into_iter().filter(|(k, _)| was.get(k).is_none_or(|w| now.get(k) != Some(w))).collect()
 }
 
 /// Every `key = value` the config file would hold for `cfg`, in file order.
@@ -4605,7 +4693,7 @@ pub fn update_config_values(pairs: &[(&str, &str)]) -> Option<PortClash> {
 pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortClash>, Option<String>) {
     let mut guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_file_path();
-    let mut cfg = if let (true, Some(running)) = (FILE_IS_BEHIND.load(Ordering::SeqCst), guard.as_ref()) {
+    let mut cfg = if let (true, Some(running)) = (file_is_behind(), guard.as_ref()) {
         running.clone()
     } else if Path::new(&path).exists() {
         match read_config_file_checked(&path) {
@@ -4680,7 +4768,7 @@ pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortCla
     // High-frequency runtime persistence (setting toggles, AT&W, etc.):
     // best-effort with a logged warning, and returned for the web page's Save.
     let unwritten = write_config_file(&path, &cfg).err();
-    FILE_IS_BEHIND.store(unwritten.is_some(), Ordering::SeqCst);
+    note_write(unwritten.is_none(), guard.as_ref());
     if let Some(e) = &unwritten {
         glog!("Warning: {}", e);
     }
@@ -6244,13 +6332,58 @@ mod tests {
         assert!(now.security_enabled && now.max_sessions == 7, "reset to the defaults");
         assert_eq!(now.weather_location, "Paris");
 
-        // As a failed write leaves it: memory ahead of the file.
-        swap_config_for_test(Some(Config { max_sessions: 11, ..now }));
-        FILE_IS_BEHIND.store(true, Ordering::SeqCst);
+        // A failed write leaves memory ahead of the file: here the older file
+        // is back by the next save.
+        let older = std::fs::read(config_file_path()).unwrap();
+        {
+            let _blocked = BlockedConfigFile::new();
+            assert!(update_config_values_reporting(&[("max_sessions", "11")]).1.is_some());
+        }
+        std::fs::write(config_file_path(), older).unwrap();
         update_config_value("weather_location", "Rome");
         assert_eq!(get_config().max_sessions, 11, "the unwritten change was undone");
-        assert!(!FILE_IS_BEHIND.load(Ordering::SeqCst), "written now");
+        assert!(!file_is_behind(), "written now");
         assert_eq!(read_config_file(&config_file_path()).max_sessions, 11);
+
+        // A restart reads the file again: the unwritten change survives it, and
+        // so does a hand edit made since.
+        let block_and_save = |pairs: &[(&str, &str)]| {
+            let older = std::fs::read_to_string(config_file_path()).unwrap();
+            {
+                let _blocked = BlockedConfigFile::new();
+                assert!(update_config_values_reporting(pairs).1.is_some());
+            }
+            older
+        };
+        let older = block_and_save(&[("max_sessions", "12"), ("idle_timeout_secs", "77")]);
+        let edited = older.replace("weather_location = Rome", "weather_location = Oslo")
+            .replace("max_sessions = 11", "max_sessions = 13");
+        assert_ne!(edited, older);
+        std::fs::write(config_file_path(), edited).unwrap();
+        for cfg in [load_or_create_config(), get_config(), read_config_file(&config_file_path())] {
+            assert_eq!(cfg.idle_timeout_secs, 77, "the restart dropped the unwritten change");
+            assert_eq!(cfg.weather_location, "Oslo", "the hand edit was lost");
+            assert_eq!(cfg.max_sessions, 13, "the later hand edit wins");
+            assert!(cfg.security_enabled);
+        }
+        assert!(!file_is_behind(), "the next save would undo a hand edit");
+
+        // Still unwritable at the restart: kept, and still known to be unsaved.
+        block_and_save(&[("max_sessions", "14")]);
+        {
+            let _blocked = BlockedConfigFile::new();
+            assert_eq!(load_or_create_config().max_sessions, 14);
+            assert!(file_is_behind(), "forgot that the file is out of date");
+        }
+        // And with no file at all, the running settings rather than the defaults.
+        let cfg = load_or_create_config();
+        assert!(cfg.max_sessions == 14 && cfg.security_enabled, "reset to the defaults");
+        assert!(!file_is_behind());
+
+        // Nothing unsaved: the file is simply what counts.
+        let text = std::fs::read_to_string(config_file_path()).unwrap();
+        std::fs::write(config_file_path(), text.replace("max_sessions = 14", "max_sessions = 15")).unwrap();
+        assert_eq!(load_or_create_config().max_sessions, 15);
 
         let dir = get_config().transfer_dir;
         update_config_value("transfer_dir", " ");
@@ -6280,14 +6413,14 @@ mod tests {
         // ...and restarts nothing.
         before(
             body(&gui, "fn save_and_restart_all("),
-            "Err(e @ config::SaveError::PortClash(_)) => {",
+            "if let Err(e) = self.persist_config() {",
             "self.restart.store(true",
         );
-        assert!(body(&gui, "fn save_and_restart_all(").contains("return false;\n            }\n            Err(e) =>"));
+        assert!(body(&gui, "fn save_and_restart_all(").contains("return false;"));
         // The pre-check reads the text boxes, as the save does.
         before(body(&gui, "fn refuse_port_clash("), "self.sync_numeric_fields();", "config::new_port_clash(");
         assert!(gui.contains("match config::update_config_value(\"kermit_server_enabled\", \"true\") {"));
-        assert!(gui.contains(".then(|| config::update_config_value(\"web_enabled\", \"true\"))"));
+        assert!(gui.contains("self.cfg.open_screen_after_restart = true;\n            if self.refuse_port_clash() || !self.save_and_restart_all() {"));
 
         let web = include_str!("webserver.rs").replace('\r', "");
         let web = &web[web.find("fn apply_form_post(").unwrap()..];

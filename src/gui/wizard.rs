@@ -188,6 +188,13 @@ fn sample_disk_offer() -> String {
     )
 }
 
+/// What the editor's own "Enable Kermit server?" question says, shown while
+/// the box is ticked.
+const KERMIT_NO_LOGIN_WARNING: &str =
+    "The Kermit server asks for no username or password, even when Require login is on, and \
+     does not check the address. Anyone who can reach its port can read and write the files \
+     in the transfer folder. Enable it only on a network you trust.";
+
 impl Wizard {
     /// Whether the operator asked for the sample disks on the CP/M screen.
     /// Read by the editor on Finish, once `apply_to` has settled the transfer
@@ -1045,6 +1052,10 @@ impl Wizard {
                  as plain text. Fine on a trusted LAN, which is what this gateway is built \
                  for; don't expose them to the internet. Use SSH for anything else.",
             );
+        }
+        if self.kermit_enabled {
+            ui.add_space(4.0);
+            warn(ui, KERMIT_NO_LOGIN_WARNING);
         }
         if self.no_network_config() {
             ui.add_space(4.0);
