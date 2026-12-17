@@ -356,9 +356,11 @@ async fn receive_batch_into(
                 mode = TransferMode::Checksum;
             }
             let request = if crc { CRC_REQUEST } else { NAK };
-            // An interval longer than what is left of the CRC time must not
-            // step over the fallback.
-            next_request = if crc { (now + interval).min(crc_until) } else { now + interval };
+            // The fallback is not stepped over, and not sent close behind a
+            // 'C' either: a slow sender that started on that 'C' would take
+            // the NAK as "send it again".
+            let next = now + interval;
+            next_request = if crc && next + interval > crc_until { crc_until } else { next };
             if verbose { glog!("XMODEM recv: attempt {} sending 0x{:02X} ({})",
                 attempt, request, if crc { "CRC req" } else { "NAK" }); }
             attempt = attempt.saturating_add(1);
@@ -7545,6 +7547,30 @@ mod tests {
         assert!(got.error.is_some());
         assert_eq!(heard, vec![CRC_REQUEST, NAK]);
         assert_eq!(start.elapsed().as_secs(), 45);
+    }
+
+    /// With the default times no request follows another sooner than the
+    /// interval: 'C' at 0, 7, 14 and 21 s, then NAK from 30 s.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_checksum_fallback_is_not_close_behind_a_c() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+        let saved = crate::config::swap_config_for_test(Some(crate::config::Config::default()));
+        let (_to_rx, mut rx_in) = tokio::io::duplex(64);
+        let (mut rx_out, mut from_rx) = tokio::io::duplex(64);
+        let start = tokio::time::Instant::now();
+        let heard = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            while let Ok(b) = from_rx.read_u8().await {
+                heard.push((start.elapsed().as_secs(), b));
+            }
+            heard
+        });
+        let got = xmodem_receive_batch_keeping(&mut rx_in, &mut rx_out, false, false, false).await;
+        drop(rx_out);
+        crate::config::swap_config_for_test(saved);
+        assert!(got.error.is_some());
+        let c = CRC_REQUEST;
+        assert_eq!(heard.await.unwrap(), [(0, c), (7, c), (14, c), (21, c), (30, NAK), (37, NAK), (44, NAK)]);
     }
 
     /// `into_parts` is an `Err` only when a failed batch saved nothing, so

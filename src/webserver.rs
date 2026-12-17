@@ -1326,13 +1326,19 @@ fn take_master_password_entry(fields: &HashMap<String, String>) -> Option<String
     )
 }
 
-/// `{"a":true,"b":false}` -- [`crate::serial::port_session_live`] per port.
+/// `{"a":true,"b":false,"behind_a":false,"behind_b":false}` --
+/// [`crate::serial::port_session_live`] per port, and whether a serial Save
+/// would restart it for a change stored earlier.
 fn serial_live_json() -> String {
     use crate::config::SerialPortId;
+    let cfg = crate::config::get_config();
+    let behind = crate::serial::ports_to_restart(&cfg, &cfg);
     format!(
-        "{{\"a\":{},\"b\":{}}}",
+        "{{\"a\":{},\"b\":{},\"behind_a\":{},\"behind_b\":{}}}",
         crate::serial::port_session_live(SerialPortId::A),
         crate::serial::port_session_live(SerialPortId::B),
+        behind.contains(&SerialPortId::A),
+        behind.contains(&SerialPortId::B),
     )
 }
 
@@ -1577,6 +1583,7 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     // because it decides under the config lock -- the same answer telnet and
     // the desktop editor report.
     let (clash, unwritten) = config::update_config_values_reporting(&pairs);
+    let mut refused = String::new();
     if let Some(clash) = clash {
         // Nothing about the web listener changed, so its "reconnect at the
         // new port" must not stand: acted on, it loses the page.  Always the
@@ -1591,15 +1598,16 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
              web, Kermit and FTP server settings were left as they were."
         );
         notice = format!("{notice} {msg}");
+        refused = format!(" {msg}");
     }
 
     if let Some(why) = unwritten {
-        // In use now, but gone at the next start.  And not restarted into: the
+        // Held in memory, but gone at the next start.  And not restarted into: the
         // restart is the one thing sure to lose it.
         logger::log(format!("Web: configuration NOT saved: {why}"));
         let msg = format!(
-            "NOT saved to the configuration file: {why}. The settings are in use until the \
-             gateway stops; nothing was restarted."
+            "NOT saved to the configuration file: {why}. The changes are kept in memory until \
+             the gateway stops; nothing was restarted.{refused}"
         );
         return (msg, SaveAction::Save);
     }
@@ -5879,8 +5887,9 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
 // the gateway which ports are in use (/serial-live) and, when a changed one
 // is, shows warn-serial-restart: Continue submits, Cancel saves nothing.  A
 // port's state is every serial_<port>_ field the form would submit, compared
-// with the same at page load -- the server restarts by the same rule (the
-// port's own settings changed), so the two agree on which port is meant.
+// with the same at page load, and for a Kermit port whether it is the
+// master's to serve.  The server also restarts a port that is behind a change
+// stored earlier, and says which those are.
 (function() {
   var form = document.getElementById('cfg-form');
   if (!form) return;
@@ -5889,6 +5898,10 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
     new FormData(form).forEach(function(v, k) {
       if (k.indexOf('serial_' + p + '_') === 0) parts.push(k + '=' + v);
     });
+    if (parts.indexOf('serial_' + p + '_mode=kermit') >= 0) {
+      var role = form.elements['gateway_role'], host = form.elements['slave_master_host'];
+      parts.push('relayed=' + !!(role && role.value === 'slave' && host && host.value.trim()));
+    }
     return parts.sort().join('&');
   }
   var initial = { a: portState('a'), b: portState('b') };
@@ -5897,7 +5910,6 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
     var btn = e.submitter;
     if (confirmed || !btn || btn.value !== 'save_and_restart_serial') return;
     var changed = ['a', 'b'].filter(function(p) { return portState(p) !== initial[p]; });
-    if (!changed.length) return;
     e.preventDefault();
     function go() {
       confirmed = true;
@@ -5911,11 +5923,13 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
     fetch('/serial-live', { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(live) {
-        var busy = changed.filter(function(p) { return live[p]; });
+        var busy = ['a', 'b'].filter(function(p) {
+          return live[p] && (changed.indexOf(p) >= 0 || live['behind_' + p]);
+        });
         if (busy.length) ask(busy); else go();
       })
       // Could not tell: warn rather than risk dropping someone unasked.
-      .catch(function() { ask(changed); });
+      .catch(function() { ask(changed.length ? changed : ['a', 'b']); });
   });
 })();
 // Save and Restart restarts the whole server and so drops every connection.
@@ -6600,7 +6614,9 @@ mod tests {
             "fetch('/serial-live', { cache: 'no-store' })",
             "if (busy.length) ask(busy); else go();",
             "showWarn('warn-serial-restart', null, go);",
-            ".catch(function() { ask(changed); });",
+            ".catch(function() { ask(changed.length ? changed : ['a', 'b']); });",
+            // A port behind an earlier plain Save restarts too.
+            "return live[p] && (changed.indexOf(p) >= 0 || live['behind_' + p]);",
             // Continue runs the modal's own callback, or Continue would only close it.
             "var cb = warnContinueCb[b.dataset.warn];",
         ] {
@@ -6612,6 +6628,7 @@ mod tests {
             let v = &json[at + rest.len()..];
             assert!(v.starts_with("true") || v.starts_with("false"), "{json}");
         }
+        assert!(json.contains("\"behind_a\":") && json.contains("\"behind_b\":"), "{json}");
 
         let src = include_str!("webserver.rs").replace("\r\n", "\n");
         let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
@@ -7187,6 +7204,17 @@ mod tests {
         let live = config::get_config();
         assert_eq!(live.web_port, base.web_port, "the clashing port was saved");
         assert_eq!(live.max_sessions, 7, "the rest of the page was thrown away");
+
+        // A write that fails says so, keeps the clash, and restarts nothing.
+        {
+            let _blocked = config::BlockedConfigFile::new();
+            let body = format!("{}&action=save_and_restart", form(base.telnet_port, "8"));
+            let (notice, action) = apply_form_post(body.as_bytes());
+            assert!(notice.starts_with("NOT saved to the configuration file: "), "{notice}");
+            assert!(notice.contains("kept in memory") && notice.contains("Not saved: port"), "{notice}");
+            assert!(action == SaveAction::Save, "restarted into the old file");
+            assert_eq!(config::get_config().max_sessions, 8);
+        }
 
         // Positive control: a free port is saved and the line is kept.
         let (notice, _) = apply_form_post(format!("{}&action=save_and_restart", form(8099, "7")).as_bytes());

@@ -4394,6 +4394,109 @@ pub(crate) mod tests {
         );
     }
 
+    /// Two ways a transfer ends badly, on a real CP/M 2.2: a disk changed
+    /// during a download, and a port that stops during an upload.  EGT8080
+    /// says so and stays in the program.  The delete of the partial file used
+    /// to end in "Bdos Err ... R/O" and `A>`, because closing it first is what
+    /// finds the change and marks the drive read-only.
+    ///
+    /// Ignored: set `CPM_BOOT_IMAGE` to an Altair CP/M image carrying PCGET.COM.
+    #[test]
+    #[ignore]
+    fn test_egt80_stays_in_the_program_when_a_transfer_fails() {
+        const EGT8080_COM: &[u8] = include_bytes!("../../EGT8080/EGT8080.COM");
+        let Ok(path) = std::env::var("CPM_BOOT_IMAGE") else {
+            eprintln!("set CPM_BOOT_IMAGE to an Altair CP/M image carrying PCGET.COM");
+            return;
+        };
+        let plain = std::fs::read(&path).unwrap();
+        let disk = image_with_terminal(&path, "EGT8080.COM", EGT8080_COM);
+        let start = || {
+            let mut m = BootMachine::new();
+            m.insert(0, disk.clone(), false).unwrap();
+            m.insert(1, plain.clone(), false).unwrap();
+            m.attach_modem(crate::cpm::resolve_access("altair_2sio2"));
+            m.modem().set_carrier(true);
+            let mut cpu = BootMachine::new_cpu();
+            m.boot(&mut cpu, 0).expect("boots");
+            run_until_quiet(&mut m, &mut cpu, 60_000_000);
+            type_at(&mut m, &mut cpu, b"EGT8080\r", 400_000_000);
+            let picked = type_at(&mut m, &mut cpu, b"SP32 ", 200_000_000);
+            assert!(picked.contains("6850 ACIA at 12"), "{picked:?}");
+            type_at(&mut m, &mut cpu, b"Q", 100_000_000);
+            (m, cpu)
+        };
+        // Step until `want` is on the screen, or the budget is spent.
+        let wait_for = |m: &mut BootMachine, cpu: &mut Cpu, want: &str| {
+            let mut seen = Vec::new();
+            for _ in 0..4_000_000_000u64 {
+                m.step(cpu);
+                let out = m.take_output();
+                if !out.is_empty() {
+                    seen.extend(out);
+                    if printable(&seen).contains(want) {
+                        break;
+                    }
+                }
+            }
+            seen.extend(run_until_quiet(m, cpu, 20_000_000));
+            printable(&seen)
+        };
+
+        // The download: one block to B:, the disk changed, then cancelled.
+        let (mut m, mut cpu) = start();
+        type_at(&mut m, &mut cpu, b"D", 200_000_000);
+        type_at(&mut m, &mut cpu, b"B:XFER.DAT\r", 200_000_000);
+        let mut block = vec![0x01, 1, 0xFE];
+        block.extend([b'x'; 128]);
+        block.extend(crate::zmodem::crc16(&block[3..]).to_be_bytes());
+        let mut sent = false;
+        for _ in 0..1_000_000_000u64 {
+            m.step(&mut cpu);
+            let tx = m.modem().drain_tx();
+            if !sent && tx.contains(&b'C') {
+                m.modem().queue_rx(&block);
+                sent = true;
+            } else if sent && tx.contains(&0x06) {
+                break;
+            }
+        }
+        assert!(sent, "EGT8080 never asked for the file");
+        m.insert(1, disk.clone(), false).unwrap();
+        m.modem().queue_rx(&[0x18, 0x18]);
+        let seen = wait_for(&mut m, &mut cpu, "Press any key");
+        println!("--- disk changed ---\n{seen}");
+        assert!(!seen.contains("Bdos Err"), "left the program: {seen:?}");
+        assert!(seen.contains("incomplete file was not deleted"), "{seen:?}");
+        let menu = type_at(&mut m, &mut cpu, b" ", 200_000_000);
+        assert!(menu.contains("Choice:"), "not at its menu: {menu:?}");
+
+        // The upload: one block taken, then a transmitter that never frees.
+        let (mut m, mut cpu) = start();
+        type_at(&mut m, &mut cpu, b"U", 200_000_000);
+        type_at(&mut m, &mut cpu, b"PCGET.COM\r", 400_000_000);
+        m.modem().queue_rx(b"C");
+        let mut got = 0;
+        for _ in 0..1_000_000_000u64 {
+            m.step(&mut cpu);
+            got += m.modem().drain_tx().len();
+            if got >= 133 {
+                break;
+            }
+        }
+        assert!(got >= 133, "no first block: {got}");
+        while m.modem().tx_free() > 0 {
+            m.modem().tx_push(0);
+        }
+        m.modem().queue_rx(&[0x06]);
+        let seen = wait_for(&mut m, &mut cpu, "Press any key");
+        println!("--- port stopped ---\n{seen}");
+        assert!(seen.contains("the port is not taking"), "{seen:?}");
+        assert!(!seen.contains("Nothing was sent"), "{seen:?}");
+        let menu = type_at(&mut m, &mut cpu, b" ", 200_000_000);
+        assert!(menu.contains("Choice:"), "not at its menu: {menu:?}");
+    }
+
     /// The Altair hard disk boots its own CP/M, off a 4.9 MB image, through a
     /// controller built from the published manual.
     ///

@@ -152,6 +152,28 @@ fn config_file_path() -> String {
         .clone()
 }
 
+/// While this lives the config file cannot be written: a folder is in its
+/// place.  For a test holding [`CONFIG_TEST_LOCK`].
+#[cfg(test)]
+pub(crate) struct BlockedConfigFile;
+
+#[cfg(test)]
+impl BlockedConfigFile {
+    pub(crate) fn new() -> Self {
+        let path = config_file_path();
+        let _ = std::fs::remove_file(&path);
+        std::fs::create_dir_all(Path::new(&path).join("x")).unwrap();
+        BlockedConfigFile
+    }
+}
+
+#[cfg(test)]
+impl Drop for BlockedConfigFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(config_file_path());
+    }
+}
+
 /// Test-only lock serialising every test that depends on the process-wide
 /// `Config`, whichever module the test lives in.
 ///
@@ -1988,10 +2010,12 @@ pub fn load_or_create_config() -> Config {
                         );
                     }
                 }
-                // Rewrite to ensure all keys are present.
+                // Rewrite to ensure all keys are present.  Either way the two
+                // agree from here: the settings came out of the file.
                 if let Err(e) = write_config_file(&path, &cfg) {
                     glog!("Warning: {}", e);
                 }
+                FILE_IS_BEHIND.store(false, Ordering::SeqCst);
                 cfg
             }
             Err(e) => {
@@ -6244,13 +6268,23 @@ mod tests {
         assert!(now.security_enabled && now.max_sessions == 7, "reset to the defaults");
         assert_eq!(now.weather_location, "Paris");
 
-        // As a failed write leaves it: memory ahead of the file.
-        swap_config_for_test(Some(Config { max_sessions: 11, ..now }));
-        FILE_IS_BEHIND.store(true, Ordering::SeqCst);
+        // A failed write leaves memory ahead of the file: here the older file
+        // is back by the next save.
+        let older = std::fs::read(config_file_path()).unwrap();
+        {
+            let _blocked = BlockedConfigFile::new();
+            assert!(update_config_values_reporting(&[("max_sessions", "11")]).1.is_some());
+        }
+        std::fs::write(config_file_path(), older).unwrap();
         update_config_value("weather_location", "Rome");
         assert_eq!(get_config().max_sessions, 11, "the unwritten change was undone");
         assert!(!FILE_IS_BEHIND.load(Ordering::SeqCst), "written now");
         assert_eq!(read_config_file(&config_file_path()).max_sessions, 11);
+
+        // A reload takes the file's settings, so a hand edit after it counts.
+        FILE_IS_BEHIND.store(true, Ordering::SeqCst);
+        load_or_create_config();
+        assert!(!FILE_IS_BEHIND.load(Ordering::SeqCst), "the next save would undo a hand edit");
 
         let dir = get_config().transfer_dir;
         update_config_value("transfer_dir", " ");
@@ -6280,10 +6314,10 @@ mod tests {
         // ...and restarts nothing.
         before(
             body(&gui, "fn save_and_restart_all("),
-            "Err(e @ config::SaveError::PortClash(_)) => {",
+            "if let Err(e) = self.persist_config() {",
             "self.restart.store(true",
         );
-        assert!(body(&gui, "fn save_and_restart_all(").contains("return false;\n            }\n            Err(e) =>"));
+        assert!(body(&gui, "fn save_and_restart_all(").contains("return false;"));
         // The pre-check reads the text boxes, as the save does.
         before(body(&gui, "fn refuse_port_clash("), "self.sync_numeric_fields();", "config::new_port_clash(");
         assert!(gui.contains("match config::update_config_value(\"kermit_server_enabled\", \"true\") {"));
@@ -6292,7 +6326,7 @@ mod tests {
         let web = include_str!("webserver.rs").replace('\r', "");
         let web = &web[web.find("fn apply_form_post(").unwrap()..];
         let web = &web[..web.find("\n}\n").unwrap()];
-        assert!(web.contains("let (clash, unwritten) = config::update_config_values_reporting(&pairs);\n    if let Some(clash) = clash {"));
+        assert!(web.contains("let (clash, unwritten) = config::update_config_values_reporting(&pairs);\n    let mut refused = String::new();\n    if let Some(clash) = clash {"));
 
         let tn = include_str!("telnet/config_ui.rs").replace('\r', "");
         assert!(body(&tn, "async fn config_save_listener(").contains("config::update_config_value(&k, &v)"));

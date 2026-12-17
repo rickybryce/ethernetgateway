@@ -25,14 +25,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   kept by the next save. `yes`, `on` and `1` are read as true;
   `security_enabled` with any other word requires the login. A save the disk
   refused says so on the web page, and does not restart.
+- **Desktop Save and Restart:** a save the disk refused no longer restarts the
+  gateway, which came back with the old settings. The web page does the same.
+- **CP/M virtual modem:** commands of other modems such as `AT\Q1` change
+  nothing, as on the serial ports; `\Q1` used to silence the result codes.
 - **Desktop window:** a password pasted with the mouse no longer keeps the
   line ending it was copied with; a number out of range is reported in the log
   and the box goes back; the wizard refuses a baud rate under 300, and says
   that the web page asks for no password when Require login is off.
 - **Serial ports:** a change stored by a plain Save is applied by the next
-  serial Save. A slave port starts relaying as soon as its master is set,
-  without a restart.
-- **Modem emulator:** `AT&FE0` and `ATZE0` leave echo off; `AT&F0` resets;
+  serial Save, and the web page asks first when that would cut somebody off.
+  A slave's console or modem port starts relaying as soon as its master is
+  set, without a restart.
+- **Modem emulator (serial ports):** `AT&FE0` and `ATZE0` leave echo off; `AT&F0` resets;
   commands of other modems such as `AT\Q1` and `AT%E0` are accepted as one
   command and change nothing; the LF of a CR LF that dials is not passed to
   the call (it answered the menu's BACKSPACE question); a caller who hangs up

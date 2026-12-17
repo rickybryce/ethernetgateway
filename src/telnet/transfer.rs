@@ -1086,7 +1086,10 @@ impl TelnetSession {
                 // replaces its own partial, and a name that is taken is
                 // numbered (DOS/CP-M-Kermit style) rather than dropped.
                 if kermit {
-                    let resumed = kermit_resumed.contains(&name);
+                    // By name, so only the first file of that name is the
+                    // resumed one: a second would replace it.
+                    let resumed = kermit_resumed.contains(&name)
+                        && !saved.iter().any(|(n, _)| *n == name);
                     match Self::save_received_file_collision_safe(
                         dir,
                         &name,

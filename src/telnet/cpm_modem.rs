@@ -583,6 +583,16 @@ impl CpmModem {
                         _ => {}
                     }
                 }
+                // Another maker's command (`\Q1`, `%E0`) or an extended one
+                // (`+FCLASS=0`, `#CID=1`), as the serial modem reads them: its
+                // letter is not a command of ours.
+                b'+' | b'#' => break,
+                p if crate::serial::is_foreign_prefix(p)
+                    && b.get(i).is_some_and(u8::is_ascii_alphabetic) =>
+                {
+                    i += 1;
+                    let _ = read_digit(b, &mut i);
+                }
                 _ => {} // unknown: ignore leniently so a chain still succeeds
             }
         }
@@ -1352,6 +1362,21 @@ mod tests {
         let s = String::from_utf8_lossy(&out);
         assert!(!s.contains("ATQ0")); // not echoed
         assert!(s.contains("OK"));
+    }
+
+    /// Another maker's prefixed command changes nothing of ours, and the
+    /// chain goes on after it.
+    #[tokio::test]
+    async fn test_a_foreign_prefix_takes_its_letter_with_it() {
+        for line in ["AT\\Q1", "AT%E0", "AT-V0", "AT*Q1", "AT#E0=1", "AT+FCLASS=0", "AT\\A3"] {
+            let mut m = CpmModem::new(true);
+            let out = m.service(format!("{line}\r").into_bytes(), 65536, false).await;
+            assert!(String::from_utf8_lossy(&out).contains("OK"), "{line}");
+            assert!(m.echo && m.verbose && !m.quiet, "{line} changed a setting of ours");
+        }
+        let mut m = CpmModem::new(true);
+        m.service(b"AT\\Q1E0\r".to_vec(), 65536, false).await;
+        assert!(!m.echo && !m.quiet);
     }
 
     /// Pump the modem with no guest bytes until a dial in progress finishes,

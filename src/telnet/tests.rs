@@ -16666,11 +16666,22 @@ async fn test_a_kermit_batch_numbers_a_repeated_name() {
     ];
     let out = TelnetSession::save_uploads(&dir, &uploads, None, true, &none, Vec::new()).await;
     assert_eq!(out.skipped, vec![], "a file the sender saw arrive was dropped");
-    let sizes: Vec<usize> = out.saved.iter().map(|(_, n)| *n).collect();
-    assert_eq!(sizes, [5, 7]);
-    for (name, len) in &out.saved {
-        assert_eq!(std::fs::metadata(dir.join(name)).unwrap().len(), *len as u64, "{name}");
-    }
+    let check = |out: UploadSaves| {
+        let sizes: Vec<usize> = out.saved.iter().map(|(_, n)| *n).collect();
+        assert_eq!(sizes, [5, 7]);
+        for (name, len) in &out.saved {
+            assert_eq!(std::fs::metadata(dir.join(name)).unwrap().len(), *len as u64, "{name}");
+        }
+    };
+    check(out);
+    // A resumed file replaces its partial; the next of that name does not
+    // replace it in turn.
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a_b.txt"), b"fi").unwrap();
+    let resumed = std::collections::HashSet::from(["a_b.txt".to_string()]);
+    check(TelnetSession::save_uploads(&dir, &uploads, None, true, &resumed, Vec::new()).await);
+    assert_eq!(std::fs::read(dir.join("a_b.txt")).unwrap(), b"first");
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::create_dir_all(&dir).unwrap();
     let out = TelnetSession::save_uploads(&dir, &uploads, None, false, &none, Vec::new()).await;

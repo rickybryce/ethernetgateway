@@ -2787,7 +2787,13 @@ impl App {
             msg.push_str(&errors.join("\n"));
         }
         self.cpm_mount_notice = msg;
-        self.cfg.cpm_mounts = crate::cpm::image::current_mounts_value();
+        // Written by itself, as the live table: merged as an edit, it was
+        // dropped when it matched what this window last read and another
+        // surface had mounted something since.
+        let mounts = crate::cpm::image::current_mounts_value();
+        config::update_config_value("cpm_mounts", &mounts);
+        self.cfg.cpm_mounts = mounts.clone();
+        self.last_synced_cfg.cpm_mounts = mounts;
         self.save_config_now();
         // Re-seed from what actually happened, so a refused row snaps back to
         // the truth instead of showing a choice that did not take.
@@ -4702,22 +4708,15 @@ impl App {
     /// Save and Restart buttons and the setup wizard's finish, through
     /// `request_save_and_restart`.  `false` when refused for a port clash.
     fn save_and_restart_all(&mut self) -> bool {
-        // **No restart for a refused save.**  "NOT saved -- restarting
-        // anyway" is right for a disk error, where the restart was asked for
-        // and the old file is still sound; for a clash it dropped every
-        // session and then rebuilt the window from the file, throwing away
-        // the edits the refusal had kept for the operator to correct.  The
-        // writer's refusal, under the lock, is the check.
-        match self.persist_config() {
-            Ok(()) => logger::log("Configuration saved — restarting server...".into()),
-            Err(e @ config::SaveError::PortClash(_)) => {
-                logger::log(format!("Configuration NOT saved: {e}. Nothing was restarted."));
-                return false;
-            }
-            Err(e) => {
-                logger::log(format!("Configuration NOT saved: {} — restarting anyway...", e))
-            }
+        // **No restart for a save that did not reach the file.**  The restart
+        // reads that file, so it dropped every session and came back without
+        // the change -- a login just switched on was off again.  The edits stay
+        // here (a port clash) or in memory (a write that failed).
+        if let Err(e) = self.persist_config() {
+            logger::log(format!("Configuration NOT saved: {e}. Nothing was restarted."));
+            return false;
         }
+        logger::log("Configuration saved — restarting server...".into());
         // Set restart BEFORE shutdown so the main loop sees the intent to
         // restart when it checks after join().
         self.restart.store(true, Ordering::SeqCst);
@@ -8456,6 +8455,40 @@ mod tests {
         assert_eq!(app.cfg.browser_homepage, "http://elsewhere/");
         assert!(!app.has_unsaved_edits(), "still reads as unsaved");
         config::swap_config_for_test(saved);
+    }
+
+    /// A save that did not reach the file restarts nothing, and a mount change
+    /// is stored even when it matches what this window last read.
+    #[test]
+    fn test_a_failed_save_restarts_nothing_and_mounts_are_stored() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _log = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = config::swap_config_for_test(None);
+        let dir = std::env::temp_dir().join(format!("egw_guimount_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = Config { transfer_dir: dir.to_string_lossy().into_owned(), ..Config::default() };
+        config::save_config(&base).unwrap();
+        let (shutdown, restart) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let mut app = App::new(config::get_config(), shutdown.clone(), restart.clone(), None);
+
+        // Another surface stored a mount since; here nothing is mounted.
+        config::update_config_value("cpm_mounts", "C=other.dsk");
+        app.cfg.weather_location = "Oslo".into();
+        app.cpm_mount_apply();
+        assert_eq!(config::get_config().cpm_mounts, crate::cpm::image::current_mounts_value());
+
+        app.cfg.weather_location = "Paris".into();
+        {
+            let _blocked = config::BlockedConfigFile::new();
+            assert!(!app.save_and_restart_all());
+        }
+        assert!(!restart.load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst), "restarted anyway");
+        assert_eq!(config::get_config().weather_location, "Paris", "kept in memory");
+        // Positive control, and the next save brings the file up to date.
+        assert!(app.save_and_restart_all());
+        assert!(restart.load(Ordering::SeqCst) && shutdown.load(Ordering::SeqCst));
+        config::swap_config_for_test(saved);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ── The password box ─────────────────────────────────────

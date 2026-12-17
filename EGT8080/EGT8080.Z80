@@ -2034,8 +2034,14 @@ XSOK:   LD      DE,XFCB
 ;-----------------------------------------------------------------------
 XBLKSN: LD      A,SOH
         CALL    PSEND
+        LD      A,(PDEAD)
+        OR      A
+        RET     NZ
         LD      A,(XBLK)
         CALL    PSEND
+        LD      A,(PDEAD)
+        OR      A
+        RET     NZ
         LD      A,(XBLK)
         CPL                     ; the header carries the block number twice,
         CALL    PSEND           ; the second time inverted
@@ -2960,6 +2966,10 @@ XSCRAP: LD      A,(XRXACT)
         LD      DE,XFCB         ; close first: BDELET frees only the blocks in
         LD      C,BCLOSE        ; the directory, not the open extent's
         CALL    BDOS
+        LD      A,(XFCB)        ; a disk changed under us is read-only by now,
+        CALL    RODRV           ; and deleting on it would leave the program
+        LD      HL,MXNODL
+        JP      NZ,PSTR
         LD      DE,XFCB
         LD      C,BDELET
         CALL    BDOS
@@ -2979,7 +2989,7 @@ XFAIL:  CALL    XCANC
         LD      HL,MXFAIL
         CALL    PSTR
         JP      XSCRAP
-XFAILP: LD      HL,MDEAD        ; then give the port diagnosis, not a vague
+XFAILP: LD      HL,MXDEAD       ; then give the port diagnosis, not a vague
         CALL    PSTR            ; "the other end stopped answering"
         CALL    SHPORT
         LD      HL,MDEAD2
@@ -3317,10 +3327,6 @@ SAVERR: CALL    RSTDMA
         RET
 
 ;-----------------------------------------------------------------------
-; RSTDMA - put the DMA address back where CP/M left it (0080H).  A
-; program that moves it and does not restore it leaves the next BDOS file
-; call writing into whatever it pointed at.
-;-----------------------------------------------------------------------
 ; RODRV - is a drive read-only?  A = the drive as an FCB holds it, 0 for the
 ; current one.  NZ if CP/M has it marked so.
 RODRV:  OR      A
@@ -3348,6 +3354,11 @@ RODR3:  LD      A,H
         OR      B
         RET
 
+;-----------------------------------------------------------------------
+; RSTDMA - put the DMA address back where CP/M left it (0080H).  A
+; program that moves it and does not restore it leaves the next BDOS file
+; call writing into whatever it pointed at.
+;-----------------------------------------------------------------------
 RSTDMA: LD      DE,0080H
         LD      C,BSETDMA
         JP      BDOS
@@ -5453,6 +5464,10 @@ MXRECVD: DB     'Received.',CR,LF,0
 MXFAIL: DB      'Transfer failed - the other end stopped answering.',CR,LF,0
 MXCAN:  DB      'The other end cancelled the transfer.',CR,LF,0
 MXSCRAP: DB     'The incomplete file has been deleted.',CR,LF,0
+MXNODL: DB      'The disk was changed or is read-only: the',CR,LF
+        DB      'incomplete file was not deleted.',CR,LF,0
+MXDEAD: DB      'Transfer stopped: the port is not taking',CR,LF
+        DB      'characters.  Selected port is ',0
 MXUSER: DB      'Stopped at this end.',CR,LF,0
 MXBACK: DB      'Back in the session - press a key if the far end',CR,LF
         DB      'is waiting for one.',CR,LF,0
