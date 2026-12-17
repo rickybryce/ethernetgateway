@@ -429,6 +429,9 @@ def main():
     ap.add_argument("--size", type=int, default=4096)
     ap.add_argument("--only", default=None)
     args = ap.parse_args()
+    known = ["xmodem", "xmodem-1k", "ymodem", "zmodem", "punter"]
+    if args.only and args.only not in known:
+        ap.error(f"--only: no such protocol {args.only!r} (one of {', '.join(known)})")
 
     blob = bytearray()
     while len(blob) < args.size:
@@ -475,7 +478,8 @@ def main():
             bad(f"upload/punter: {e}")
 
     print(f"\n{PASS} passed, {FAIL} failed.", flush=True)
-    return 1 if FAIL else 0
+    # Nothing passed is not a success: every case may have been skipped.
+    return 1 if FAIL or not PASS else 0
 
 
 if __name__ == "__main__":

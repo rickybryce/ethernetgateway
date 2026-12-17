@@ -44,7 +44,7 @@ ours() { # name -> pids whose cwd is inside this harness
 for name in x64sc ethernetgateway socat tcpser; do
     for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-pkill -f "socat.*ttyGW" 2>/dev/null
+pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
 
 # **Wait for them to be gone; do not sleep a guess.**  Both of the processes
 # here take longer to die than the obvious `sleep 2`, and both failures look
@@ -59,7 +59,7 @@ pkill -f "socat.*ttyGW" 2>/dev/null
 #     later with a serial link that simply does not carry.
 for _ in $(seq 1 200); do
     [ -z "$(ours ethernetgateway)$(ours x64sc)" ] \
-        && ! pgrep -f "socat.*ttyGW" >/dev/null 2>&1 && break
+        && ! pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 && break
     sleep 0.1
 done
 if [ -n "$(ours ethernetgateway)" ]; then

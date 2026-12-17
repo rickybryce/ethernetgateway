@@ -435,8 +435,8 @@ PSSETO: LD      (VPOST+1),HL
     (
         # After the string pass, which has already made this EGT8080.  What
         # is left is the processor it names.
-        """MVER:   DB      'EGT8080 v0.7  CP/M 2.2 / CP/M 3  Z80',CR,LF,0""",
-        """MVER:   DB      'EGT8080 v0.7  CP/M 2.2 / CP/M 3  8080',CR,LF,0""",
+        """MVER:   DB      'EGT8080 v0.8  CP/M 2.2 / CP/M 3  Z80',CR,LF,0""",
+        """MVER:   DB      'EGT8080 v0.8  CP/M 2.2 / CP/M 3  8080',CR,LF,0""",
         "version line",
     ),
     (

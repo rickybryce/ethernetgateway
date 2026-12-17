@@ -54,6 +54,10 @@ cp -f payloads/* run/ethernetgateway-data/transfer/ 2>/dev/null
 
 if [ "$LINK" = serial ]; then
     sed -i 's/^serial_a_enabled = .*/serial_a_enabled = true/' run/ethernetgateway-data/egateway.conf
+    # And the device: the seeded config names none, so on a fresh clone port A
+    # was enabled with nothing to open.
+    sed -i '/^serial_a_port = /d' run/ethernetgateway-data/egateway.conf
+    echo "serial_a_port = $HERE/run/ttyGW" >> run/ethernetgateway-data/egateway.conf
     # **Make the wire.**  `serial_a_port` names run/ttyGW and VICE is handed
     # run/ttyC64; both are symlinks socat creates, and nothing created them --
     # the first serial run made the pair by hand, and it died at the next
@@ -72,9 +76,9 @@ if [ "$LINK" = serial ]; then
     # one exit afterwards has the dying process unlink the symlinks the new one
     # just made.  The pair then vanishes under a run that had already checked
     # for it, and the guard below reports a failure that is really a race.
-    pkill -f "socat.*ttyGW" 2>/dev/null
+    pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
     for _ in $(seq 1 50); do
-        pgrep -f "socat.*ttyGW" >/dev/null 2>&1 || break
+        pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 || break
         sleep 0.1
     done
     rm -f run/ttyGW run/ttyC64
@@ -102,7 +106,9 @@ fi
 # duplicated ACK lines and truncated others, which made three cleanly ACKed
 # XMODEM blocks look like a sender restarting in a loop -- a defect that was
 # never there.
-GATEWAY_BIN=/home/ricky/xmodem/target/debug/ethernetgateway nohup ./start-gateway.sh >/dev/null 2>&1 &
+GATEWAY_BIN="${GATEWAY_BIN:-$HERE/../../target/debug/ethernetgateway}"
+echo "gateway: $GATEWAY_BIN"
+GATEWAY_BIN="$GATEWAY_BIN" nohup ./start-gateway.sh >/dev/null 2>&1 &
 sleep 6
 [ "$LINK" = telnet ] && { nohup ./start-tcpser.sh > tcpser.log 2>&1 & sleep 3; }
 

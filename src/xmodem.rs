@@ -66,6 +66,8 @@ enum InterFileBlock0 {
     Terminator,
     /// A block 0 that failed CRC / header validation — retryable via NAK.
     Invalid,
+    /// The last file's EOT again: our ACK of it did not arrive.
+    EotAgain,
     /// The peer sent something other than a block 0 (or nothing) — end the batch.
     NotBlock0,
 }
@@ -279,7 +281,7 @@ async fn receive_batch_into(
     // block 0).  Completed files go to the caller's `files`: one entry per
     // file of a YMODEM batch, exactly one for plain XMODEM / single YMODEM.
     let mut current_filename: Option<String> = None;
-    let negotiation_deadline =
+    let mut negotiation_deadline =
         tokio::time::Instant::now() + tokio::time::Duration::from_secs(negotiation_timeout);
 
     if verbose { glog!("XMODEM recv: starting negotiation (is_tcp={}, is_petscii={})", is_tcp, is_petscii); }
@@ -317,18 +319,21 @@ async fn receive_batch_into(
     // makes.  Taken on sight, one noise 0x04 on a serial line became an
     // empty "complete" upload, and with Overwrite on it replaced a file.
     let mut early_eot_seen = false;
-    // Set when that EOT's NAK has just gone out: it is this round's request,
-    // and a start byte straight after it would be a second "resend" to a
-    // sender already mid-block, or one more non-ACK to an empty-file sender
-    // that answers every one with another EOT.
-    let mut request_already_sent = false;
-
-    // `.max(1)` on the divisor guards against a divide-by-zero panic if
-    // `negotiation_retry_interval` is ever 0 — today the config layer floors
-    // it at ≥1, but this keeps the invariant local rather than relying on it.
-    let crc_attempts =
-        (negotiation_timeout * 2 / 3 / negotiation_retry_interval.max(1)).max(3) as u32;
-    let max_negotiation_attempts = crc_attempts + max_retries as u32;
+    // Blocks refused so far, block 0 included, and whether the purge after
+    // one ended on a short CAN run -- the main loop's `error_count` and
+    // `short_cancel_seen`, for the block that starts the transfer.
+    let mut first_block_errors: usize = 0;
+    let mut short_cancel = false;
+    // **Requests go out on a clock, not one per byte.**  A byte that starts
+    // nothing is ignored until the next request is due: each used to cost an
+    // attempt and draw another request, so a few typed keys turned CRC off and
+    // fourteen failed the upload at once.  A NAK sent for any other reason is
+    // this round's request, and moves the clock on: a 'C' straight after it
+    // had the sender resend block 0 twice and run one ACK ahead from then on.
+    let interval = std::time::Duration::from_secs(negotiation_retry_interval.max(1));
+    let crc_until = tokio::time::Instant::now()
+        + std::time::Duration::from_secs(negotiation_timeout) * 2 / 3;
+    let mut next_request = tokio::time::Instant::now();
     loop {
         if tokio::time::Instant::now() >= negotiation_deadline {
             return Err(if peer_also_receiving {
@@ -344,35 +349,31 @@ async fn receive_batch_into(
                 "Negotiation timeout: start your XMODEM sender".to_string()
             });
         }
-        if attempt >= max_negotiation_attempts {
-            return Err(if peer_also_receiving {
-                "Both ends were waiting to receive: the peer sent start \
-                 requests too. Start a send on your terminal, or choose \
-                 Download here."
-                    .into()
-            } else {
-                "Negotiation failed: no response from sender".to_string()
-            });
-        }
-
-        let request = if attempt < crc_attempts { CRC_REQUEST } else { NAK };
-        if attempt == crc_attempts {
-            mode = TransferMode::Checksum;
-        }
-        if !std::mem::take(&mut request_already_sent) {
+        let now = tokio::time::Instant::now();
+        if now >= next_request {
+            let crc = now < crc_until;
+            if !crc {
+                mode = TransferMode::Checksum;
+            }
+            let request = if crc { CRC_REQUEST } else { NAK };
+            // An interval longer than what is left of the CRC time must not
+            // step over the fallback.
+            next_request = if crc { (now + interval).min(crc_until) } else { now + interval };
             if verbose { glog!("XMODEM recv: attempt {} sending 0x{:02X} ({})",
-                attempt, request, if request == CRC_REQUEST { "CRC req" } else { "NAK" }); }
+                attempt, request, if crc { "CRC req" } else { "NAK" }); }
+            attempt = attempt.saturating_add(1);
             raw_write_byte(writer, request, is_tcp).await?;
         }
 
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(negotiation_retry_interval),
+        match tokio::time::timeout_at(
+            next_request.min(negotiation_deadline),
             nvt_read_byte(reader, is_tcp, state),
         )
         .await
         {
             Ok(Ok(byte)) => {
                 if verbose { glog!("XMODEM recv: got 0x{:02X} during negotiation", byte); }
+                short_cancel = false;
                 if is_esc_key(byte, is_petscii) {
                     return Err("Transfer cancelled".into());
                 }
@@ -478,29 +479,27 @@ async fn receive_batch_into(
                                 current_filename = filename;
                                 break;
                             }
-                            Ok(Ok((false, _, _, _))) => {
-                                if verbose { glog!("XMODEM recv: YMODEM block 0 CRC error, NAKing for retransmit"); }
+                            // Stay in negotiation: the sender resends block 0
+                            // and the next read picks it up.  In the main loop
+                            // it would not be the block expected.
+                            failed => {
+                                if verbose {
+                                    let why = match failed {
+                                        Ok(Err(e)) => e,
+                                        Ok(Ok(_)) => "CRC error".into(),
+                                        Err(_) => "timeout".into(),
+                                    };
+                                    glog!("XMODEM recv: YMODEM block 0: {}, NAKing for retransmit", why);
+                                }
+                                first_block_errors += 1;
+                                if first_block_errors > max_retries {
+                                    raw_write_bytes(writer, &[CAN, CAN, CAN], is_tcp).await?;
+                                    return Err("Too many block errors".into());
+                                }
                                 raw_write_byte(writer, NAK, is_tcp).await?;
-                                // Stay in negotiation: the sender will
-                                // retransmit block 0; the next loop
-                                // iteration's read picks it up.  Without
-                                // this, the retransmit would fall through
-                                // to the main loop where expected_block=1
-                                // mismatches block_num=0 and the session
-                                // NAK-loops to exhaustion.
-                                attempt = attempt.saturating_add(1);
-                                continue;
-                            }
-                            Ok(Err(e)) => {
-                                if verbose { glog!("XMODEM recv: YMODEM block 0 read error: {}, NAKing for retransmit", e); }
-                                raw_write_byte(writer, NAK, is_tcp).await?;
-                                attempt = attempt.saturating_add(1);
-                                continue;
-                            }
-                            Err(_) => {
-                                if verbose { glog!("XMODEM recv: YMODEM block 0 timeout, NAKing for retransmit"); }
-                                raw_write_byte(writer, NAK, is_tcp).await?;
-                                attempt = attempt.saturating_add(1);
+                                let now = tokio::time::Instant::now();
+                                next_request = now + interval;
+                                negotiation_deadline = now + std::time::Duration::from_secs(negotiation_timeout);
                                 continue;
                             }
                         }
@@ -515,7 +514,7 @@ async fn receive_batch_into(
                     // that ignore 'C' until NAK'd) and against modern
                     // senders that started in CRC mode but our flip to
                     // checksum landed mid-flight.
-                    match tokio::time::timeout(
+                    let failed = match tokio::time::timeout(
                         std::time::Duration::from_secs(BLOCK_BODY_TIMEOUT_SECS),
                         receive_block_body(
                             reader,
@@ -536,23 +535,38 @@ async fn receive_batch_into(
                             if verbose { glog!("XMODEM recv: block #1 OK"); }
                             file_data.extend_from_slice(&data);
                             raw_write_byte(writer, ACK, is_tcp).await?;
+                            break;
                         }
-                        Ok(Err(e)) => {
-                            if verbose { glog!("XMODEM recv: block #1 error: {}", e); }
-                            raw_write_byte(writer, NAK, is_tcp).await?;
-                        }
-                        Err(_) => {
-                            if verbose { glog!("XMODEM recv: block #1 timeout"); }
-                            raw_write_byte(writer, NAK, is_tcp).await?;
-                        }
+                        Ok(Err(e)) => e,
+                        Err(_) => "timeout".into(),
+                    };
+                    // Nothing has been accepted, so stay here: the damaged
+                    // block may have been a YMODEM block 0 (its resend must be
+                    // read as one, or the batch went on as plain XMODEM with
+                    // its name, its size and every later file lost), and the
+                    // check the sender uses is still to be found out.
+                    if verbose { glog!("XMODEM recv: block #1 error: {}", failed); }
+                    first_block_errors += 1;
+                    if failed == "Block number mismatch" && first_block_errors > 1 {
+                        raw_write_bytes(writer, &[CAN, CAN, CAN], is_tcp).await?;
+                        return Err("Block sequence error".into());
                     }
-                    break;
+                    if first_block_errors > max_retries {
+                        raw_write_bytes(writer, &[CAN, CAN, CAN], is_tcp).await?;
+                        return Err("Too many block errors".into());
+                    }
+                    short_cancel = purge_line(reader, is_tcp, state).await?;
+                    raw_write_byte(writer, NAK, is_tcp).await?;
+                    let now = tokio::time::Instant::now();
+                    next_request = now + interval;
+                    negotiation_deadline = now + std::time::Duration::from_secs(negotiation_timeout);
+                    continue;
                 }
                 if byte == EOT && !early_eot_seen {
                     early_eot_seen = true;
                     if verbose { glog!("XMODEM recv: EOT before any block — NAKing to verify"); }
                     raw_write_byte(writer, NAK, is_tcp).await?;
-                    request_already_sent = true;
+                    next_request = tokio::time::Instant::now() + interval;
                     continue;
                 }
                 if byte == EOT {
@@ -600,12 +614,14 @@ async fn receive_batch_into(
                 }
             }
             Ok(Err(e)) => return Err(e),
+            Err(_) if short_cancel => {
+                raw_write_bytes(writer, &[CAN, CAN, CAN], is_tcp).await?;
+                return Err("Transfer cancelled by sender".into());
+            }
             Err(_) => {
                 if verbose { glog!("XMODEM recv: attempt {} timeout, retrying", attempt); }
             }
         }
-
-        attempt = attempt.saturating_add(1);
     }
 
     // Main receive loop
@@ -864,12 +880,21 @@ async fn receive_batch_into(
                     let outcome = tokio::time::timeout(
                         std::time::Duration::from_secs(inter_file_timeout),
                         async {
-                            let b = nvt_read_byte(reader, is_tcp, state).await?;
+                            // A stray byte or two is noise; more is a sender
+                            // that has gone back to its prompt, or a cancel.
+                            const STRAY_BYTES: usize = 4;
+                            let mut stray = 0;
                             // STX too: a 1K-framed block 0, as for file 1.
-                            let b0_size = match b {
-                                SOH => XMODEM_BLOCK_SIZE,
-                                STX => XMODEM_1K_BLOCK_SIZE,
-                                _ => return Ok::<InterFileBlock0, String>(InterFileBlock0::NotBlock0),
+                            let b0_size = loop {
+                                match nvt_read_byte(reader, is_tcp, state).await? {
+                                    SOH => break XMODEM_BLOCK_SIZE,
+                                    STX => break XMODEM_1K_BLOCK_SIZE,
+                                    // The ACK of the last one was lost.
+                                    EOT => return Ok::<InterFileBlock0, String>(InterFileBlock0::EotAgain),
+                                    CAN => return Ok(InterFileBlock0::NotBlock0),
+                                    _ if stray < STRAY_BYTES => stray += 1,
+                                    _ => return Ok(InterFileBlock0::NotBlock0),
+                                }
                             };
                             let bn = nvt_read_byte(reader, is_tcp, state).await?;
                             let bc = nvt_read_byte(reader, is_tcp, state).await?;
@@ -895,13 +920,24 @@ async fn receive_batch_into(
                         // A corrupt-but-present block 0 is the only case we
                         // retry: NAK for a retransmit, bounded like the first
                         // file's block-0 retries, then give up as `NotBlock0`.
-                        Ok(Ok(InterFileBlock0::Invalid)) => {
+                        Ok(Ok(bad @ (InterFileBlock0::Invalid | InterFileBlock0::EotAgain))) => {
                             b0_attempt += 1;
                             if b0_attempt > max_retries {
                                 if verbose { glog!("XMODEM recv: inter-file block 0 corrupt past retries, ending batch"); }
                                 break InterFileBlock0::NotBlock0;
                             }
+                            if matches!(bad, InterFileBlock0::EotAgain) {
+                                if verbose { glog!("XMODEM recv: EOT repeated, ACKing it again"); }
+                                raw_write_byte(writer, ACK, is_tcp).await?;
+                                raw_write_byte(writer, CRC_REQUEST, is_tcp).await?;
+                                continue;
+                            }
                             if verbose { glog!("XMODEM recv: inter-file block 0 CRC/header error, NAKing"); }
+                            // The rest of a block whose header was hit is still
+                            // arriving, and read as the next block 0 it ended
+                            // the batch.  A line that has closed is found by
+                            // the next read, with the finished files kept.
+                            let _ = purge_line(reader, is_tcp, state).await;
                             raw_write_byte(writer, NAK, is_tcp).await?;
                         }
                         // File / Terminator / NotBlock0 pass straight through.
@@ -951,7 +987,9 @@ async fn receive_batch_into(
                     // `Invalid` never reaches here — the loop always converts it
                     // to a NAK-retry or a `NotBlock0` break — but the arm is
                     // required for exhaustiveness.
-                    InterFileBlock0::Invalid | InterFileBlock0::NotBlock0 => {}
+                    InterFileBlock0::Invalid
+                    | InterFileBlock0::EotAgain
+                    | InterFileBlock0::NotBlock0 => {}
                 }
                 break;
             }
@@ -7359,6 +7397,154 @@ mod tests {
         let (files, error) = got.into_parts().expect("there is something to save");
         assert_eq!(files.len(), 1);
         assert!(error.is_some());
+    }
+
+    /// Receive from a sender that waits for a given byte before each send, as
+    /// a real one does.  Returns the result and every byte the receiver sent.
+    async fn receive_from_steps(steps: Vec<(u8, Vec<u8>)>) -> (BatchReceipt<XmodemReceivedFile>, Vec<u8>) {
+        let (mut to_rx, mut rx_in) = tokio::io::duplex(64 * 1024);
+        let (mut rx_out, mut from_rx) = tokio::io::duplex(64 * 1024);
+        let sender = tokio::spawn(async move {
+            let mut heard = Vec::new();
+            for (want, send) in steps {
+                loop {
+                    let Ok(b) = from_rx.read_u8().await else { return heard };
+                    heard.push(b);
+                    if b == want {
+                        break;
+                    }
+                }
+                to_rx.write_all(&send).await.unwrap();
+            }
+            while let Ok(b) = from_rx.read_u8().await {
+                heard.push(b);
+            }
+            heard
+        });
+        let got = xmodem_receive_batch_keeping(&mut rx_in, &mut rx_out, false, false, false).await;
+        drop(rx_out);
+        (got, sender.await.unwrap())
+    }
+
+    fn padded(data: &[u8]) -> [u8; XMODEM_BLOCK_SIZE] {
+        let mut p = [SUB; XMODEM_BLOCK_SIZE];
+        p[..data.len()].copy_from_slice(data);
+        p
+    }
+
+    /// A block 0 whose *header* is hit is recovered like one whose body is:
+    /// for the first file, where the batch went on as plain XMODEM with its
+    /// name and every later file lost, and between files, where the rest of
+    /// the damaged block ended the batch.
+    #[tokio::test(start_paused = true)]
+    async fn test_ymodem_recovers_a_damaged_block_zero_header() {
+        let (a, b) = (b"alpha\x1a\x1a".to_vec(), b"bravo".to_vec());
+        let b0 = |name: &str, len| ymodem_frame(0, &ymodem_block0_payload(name, len));
+        let hit = |mut frame: Vec<u8>| {
+            frame[1] = 0x40;
+            frame
+        };
+        let (got, _) = receive_from_steps(vec![
+            (CRC_REQUEST, hit(b0("a.txt", a.len()))),
+            (NAK, b0("a.txt", a.len())),
+            (CRC_REQUEST, ymodem_frame(1, &padded(&a))),
+            (ACK, vec![EOT]),
+            (CRC_REQUEST, hit(b0("b.txt", b.len()))),
+            (NAK, b0("b.txt", b.len())),
+            (CRC_REQUEST, ymodem_frame(1, &padded(&b))),
+            (ACK, vec![EOT]),
+            (CRC_REQUEST, ymodem_frame(0, &[0u8; XMODEM_BLOCK_SIZE])),
+        ])
+        .await;
+        assert_eq!(got.error, None);
+        let files: Vec<_> = got.files.iter().map(|f| (f.filename.as_deref(), f.data.clone())).collect();
+        assert_eq!(files, vec![(Some("a.txt"), a), (Some("b.txt"), b)]);
+    }
+
+    /// Between files, a stray byte and an EOT sent again are not the end of
+    /// the batch.
+    #[tokio::test(start_paused = true)]
+    async fn test_ymodem_batch_survives_a_stray_byte_and_a_repeated_eot() {
+        let b0 = |name: &str| ymodem_frame(0, &ymodem_block0_payload(name, 3));
+        let mut noisy = vec![b'~'];
+        noisy.extend(b0("b.txt"));
+        let (got, heard) = receive_from_steps(vec![
+            (CRC_REQUEST, b0("a.txt")),
+            (CRC_REQUEST, ymodem_frame(1, &padded(b"aaa"))),
+            (ACK, vec![EOT]),
+            (CRC_REQUEST, vec![EOT]),
+            (CRC_REQUEST, noisy),
+            (CRC_REQUEST, ymodem_frame(1, &padded(b"bbb"))),
+            (ACK, vec![EOT]),
+            (CRC_REQUEST, ymodem_frame(0, &[0u8; XMODEM_BLOCK_SIZE])),
+        ])
+        .await;
+        assert_eq!(got.error, None);
+        assert_eq!(got.files.len(), 2, "the batch ended early; sent {heard:02X?}");
+    }
+
+    /// A damaged block 0 draws one NAK and no `C` behind it: the sender took
+    /// the pair as two requests and ran one ACK ahead from then on.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_bad_block_zero_draws_one_request() {
+        let mut bad = ymodem_frame(0, &ymodem_block0_payload("a.txt", 3));
+        *bad.last_mut().unwrap() ^= 0xFF;
+        let (got, heard) = receive_from_steps(vec![
+            (CRC_REQUEST, bad),
+            (NAK, ymodem_frame(0, &ymodem_block0_payload("a.txt", 3))),
+            (CRC_REQUEST, ymodem_frame(1, &padded(b"aaa"))),
+            (ACK, vec![EOT]),
+            (CRC_REQUEST, ymodem_frame(0, &[0u8; XMODEM_BLOCK_SIZE])),
+        ])
+        .await;
+        assert_eq!(got.error, None);
+        assert_eq!(heard, [CRC_REQUEST, NAK, ACK, CRC_REQUEST, ACK, ACK, CRC_REQUEST, ACK]);
+    }
+
+    /// Bytes that start nothing cost no attempt and draw no request.
+    #[tokio::test(start_paused = true)]
+    async fn test_stray_bytes_do_not_spend_the_negotiation() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+        let (mut to_rx, mut rx_in) = tokio::io::duplex(4096);
+        let (mut rx_out, mut from_rx) = tokio::io::duplex(4096);
+        let sender = tokio::spawn(async move {
+            assert_eq!(from_rx.read_u8().await.unwrap(), CRC_REQUEST);
+            for _ in 0..40 {
+                to_rx.write_u8(b'x').await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            let quiet = tokio::time::timeout(std::time::Duration::from_millis(1), from_rx.read_u8()).await;
+            assert!(quiet.is_err(), "a stray byte drew a request: {quiet:?}");
+            to_rx.write_all(&ymodem_frame(1, &padded(b"data"))).await.unwrap();
+            assert_eq!(from_rx.read_u8().await.unwrap(), ACK);
+            to_rx.write_u8(EOT).await.unwrap();
+            assert_eq!(from_rx.read_u8().await.unwrap(), NAK);
+            to_rx.write_u8(EOT).await.unwrap();
+            assert_eq!(from_rx.read_u8().await.unwrap(), ACK);
+        });
+        let got = xmodem_receive_batch_keeping(&mut rx_in, &mut rx_out, false, false, false).await;
+        assert_eq!(got.error, None);
+        assert_eq!(got.files[0].data, b"data");
+        sender.await.unwrap();
+    }
+
+    /// The checksum fallback comes at two thirds of the wait whatever the
+    /// retry interval, and the wait is the configured one.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_long_retry_interval_keeps_the_checksum_fallback() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+        let saved = crate::config::swap_config_for_test(Some(crate::config::Config {
+            xmodem_negotiation_timeout: 45,
+            xmodem_negotiation_retry_interval: 60,
+            xmodem_max_retries: 1,
+            ..crate::config::Config::default()
+        }));
+        let start = tokio::time::Instant::now();
+        let (got, heard) = receive_from_steps(vec![]).await;
+        crate::config::swap_config_for_test(saved);
+        assert!(got.error.is_some());
+        assert_eq!(heard, vec![CRC_REQUEST, NAK]);
+        assert_eq!(start.elapsed().as_secs(), 45);
     }
 
     /// `into_parts` is an `Err` only when a failed batch saved nothing, so

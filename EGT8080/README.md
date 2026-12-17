@@ -42,7 +42,7 @@ configuration inside its own `.COM`, and an operator who upgraded from before
 placement will not overwrite. `test_each_shipped_terminal_carries_its_own_name`
 holds the FCB names apart in both directions.
 
-**Status: complete (v0.7)** — a working terminal with all six port families,
+**Status: complete (v0.8)** — a working terminal with all six port families,
 settings that survive a restart, and XMODEM file transfer in both directions.
 
 Verified in the gateway's CP/M emulator, each family against the matching
@@ -565,7 +565,7 @@ CP/M 3 machine.)
 
 **A transfer can now be stopped.** Without it, a transfer whose peer has walked
 away could only be waited out through every retry — the one moment a person most
-wants out. `ESC` or the menu key stops it, checked once per block so the cost is
+wants out. `ESC` or the menu key stops it, checked once per block and while waiting, so the cost is
 nothing; any other key is swallowed, because a stray keystroke shouldn't end a
 transfer.
 

@@ -119,15 +119,21 @@ pub fn run(
     // `set_pixels_per_point` in `ui()` still scales the content and covers
     // Wayland, where this X11-only override is ignored.  Leave "auto" to read
     // the display as before, and don't clobber an operator-set value.
-    if let Some(z) = cfg.gui_zoom_factor() {
-        if std::env::var_os("WINIT_X11_SCALE_FACTOR").is_none() {
-            // SAFETY: set once here at GUI startup, before `run_native` below
-            // creates the winit event loop that reads it; no other thread
-            // reads or writes this variable.
-            unsafe {
-                std::env::set_var("WINIT_X11_SCALE_FACTOR", format!("{z}"));
+    // Ours from an earlier window of this process (a restart) is not the
+    // operator's: it is updated, or removed for "auto".
+    static SCALE_IS_OURS: AtomicBool = AtomicBool::new(false);
+    const SCALE_VAR: &str = "WINIT_X11_SCALE_FACTOR";
+    if SCALE_IS_OURS.load(Ordering::SeqCst) || std::env::var_os(SCALE_VAR).is_none() {
+        // SAFETY: changed only here at GUI startup, before `run_native` below
+        // creates the winit event loop that reads it; no other thread reads
+        // or writes this variable.
+        unsafe {
+            match cfg.gui_zoom_factor() {
+                Some(z) => std::env::set_var(SCALE_VAR, format!("{z}")),
+                None => std::env::remove_var(SCALE_VAR),
             }
         }
+        SCALE_IS_OURS.store(cfg.gui_zoom_factor().is_some(), Ordering::SeqCst);
     }
 
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1188,6 +1194,8 @@ struct App {
     /// Ports a serial Save is waiting to restart, held while the operator is
     /// asked: each has someone connected, who the restart will cut off.
     serial_restart_prompt: Option<Vec<crate::config::SerialPortId>>,
+    /// The SSH gateway's public key, once it has been shown.
+    client_pubkey: Option<String>,
     /// A Save and Restart waiting on the operator: someone is connected, and
     /// a whole-server restart disconnects everyone.
     server_restart_prompt: bool,
@@ -1484,6 +1492,7 @@ impl App {
                 .then(|| std::time::Instant::now() + std::time::Duration::from_millis(2500)),
             disable_ip_safety_warn_open: false,
             serial_restart_prompt: None,
+            client_pubkey: None,
             server_restart_prompt: false,
             wizard_fetch_pending: false,
             wizard_addons_pending: false,
@@ -2167,18 +2176,7 @@ impl App {
     /// reflects what is actually mounted — including changes made from the web
     /// or a telnet session while the desktop window sat closed.
     fn cpm_mount_reload_draft(&mut self) {
-        // `drive_image_names`, not the live table alone: a drive a booted
-        // session could not put back is still in `cpm_mounts`, and a row that
-        // showed it empty could neither keep nor remove it on purpose.
-        let names = crate::cpm::image::drive_image_names();
-        self.cpm_mount_draft = (0..crate::cpm::NUM_DRIVES as usize)
-            .map(|i| {
-                names
-                    .get(i)
-                    .and_then(|n| n.clone())
-                    .unwrap_or_default()
-            })
-            .collect();
+        self.cpm_mount_draft = cpm_mounted_names();
         self.cpm_mount_notice.clear();
     }
 
@@ -2235,7 +2233,10 @@ impl App {
                 Ok(msg) => {
                     self.cpm_fetch_note = msg;
                     self.cpm_fetch = None;
-                    self.cpm_mount_reload_draft();
+                    // Not over choices made while it ran and not applied yet.
+                    if self.cpm_mount_draft == cpm_mounted_names() {
+                        self.cpm_mount_reload_draft();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.cpm_fetch_note = "The download ended without saying how.".to_string();
@@ -2671,7 +2672,7 @@ impl App {
             }
             ui.label(
                 egui::RichText::new(
-                    "Running its own operating system — not on a drive of ours, and not                      mountable while it runs.",
+                    "Running its own operating system — not on a drive of ours, and not mountable while it runs.",
                 )
                 .color(AMBER_DIM),
             );
@@ -3255,7 +3256,7 @@ impl App {
              over reads TESTINGGNIT.  CP/M 1.3, 1.4 and the 1975 build are the \
              opposite: the rubout is their editing key and BS prints a literal \
              ^H.  This is the whole answer: set it to match the disk you \
-             this setting.",
+             boot.",
         );
         // Which processor BOTH CP/M machines run.  The same `CPU_CHOICES` list
         // the telnet and web screens render -- and the only CP/M setting of the
@@ -3551,11 +3552,15 @@ impl App {
                 .italics()
                 .small(),
             );
-            let pubkey = match crate::ssh::client_public_key_openssh() {
-                Ok(s) => s,
-                Err(e) => format!("<could not load key: {}>", e),
-            };
-            let mut key_display = pubkey;
+            // Read once: this is drawn every frame, and each read opens and
+            // parses the key file and warns about its permissions.
+            let mut key_display = self
+                .client_pubkey
+                .get_or_insert_with(|| match crate::ssh::client_public_key_openssh() {
+                    Ok(s) => s,
+                    Err(e) => format!("<could not load key: {}>", e),
+                })
+                .clone();
             multiline_with_menu(ui, &mut key_display, 2);
         }
 
@@ -4525,7 +4530,9 @@ impl App {
     /// or a port typed and not yet copied over would never be looked at.
     fn refuse_port_clash(&mut self) -> bool {
         self.sync_numeric_fields();
-        match config::new_port_clash(&config::get_config(), &self.cfg) {
+        let live = config::get_config();
+        let merged = config::merge_edits(&self.cfg, &self.last_synced_cfg, &live);
+        match config::new_port_clash(&live, &merged) {
             Some(clash) => {
                 logger::log(format!(
                     "Configuration NOT saved: {clash}; two listeners can't share a port. \
@@ -4551,9 +4558,7 @@ impl App {
         out.password = password_for_save(&out.password, &config::get_config().password);
         // An invalid passive range is never saved: the loader would drop it
         // and the server would quietly let the system choose ports.  The
-        // stored range is saved in its place and the console says why.  The
-        // box is put back only once the save succeeds (below), so a save
-        // refused for a port clash still changes nothing on screen.
+        // stored range is saved in its place and the console says why.
         if config::parse_passive_ports(&out.ftp_passive_ports).is_none() {
             logger::log(format!(
                 "FTP passive ports {:?} not saved: use low-high, both 1024-65535, or leave it empty.",
@@ -4571,10 +4576,8 @@ impl App {
             out.addon_display = config::get_config().addon_display;
         }
         out.addons_disabled = config::normalize_addon_list(&out.addons_disabled);
-        // A username no surface could log in with keeps the stored one, and
-        // the box goes back to it below, or the editor would read as unsaved.
-        let username_refused = crate::credential::username_problem(&out.username);
-        if let Some(why) = username_refused {
+        // A username no surface could log in with keeps the stored one.
+        if let Some(why) = crate::credential::username_problem(&out.username) {
             logger::log(format!("{why} The username was not changed."));
             out.username = config::get_config().username;
         } else {
@@ -4585,6 +4588,10 @@ impl App {
             &out.slave_master_password,
             &config::get_config().slave_master_password,
         );
+        // Only what was edited here goes over the settings as they stand now:
+        // saving this window's whole copy put back every change made meanwhile
+        // from telnet, the web page or `AT&W`.
+        let out = config::merge_edits(&out, &self.last_synced_cfg, &config::get_config());
         let result = config::save_config(&out);
         // Two listeners on one port: refused by the writer, under the config
         // lock, before anything is written.  Nothing was stored, so nothing
@@ -4593,22 +4600,23 @@ impl App {
         if let Err(e @ config::SaveError::PortClash(_)) = result {
             return Err(e);
         }
-        // Re-read rather than cloning `out`: the password was hashed on its
-        // way in (`password_for_save`), so the global is the only place the
-        // value we actually stored can be read back from.  Syncing to anything
-        // else would leave `refresh_from_global` seeing a difference every frame.
-        self.last_synced_cfg = config::get_config();
-        // A refused passive range goes back to what was stored, now that the
-        // save went through -- left as typed, the editor would read as unsaved
-        // for ever and stop picking up changes made from the other surfaces.
-        self.cfg.ftp_passive_ports = self.last_synced_cfg.ftp_passive_ports.clone();
-        self.cfg.addon_display = self.last_synced_cfg.addon_display.clone();
-        self.cfg.addons_disabled = self.last_synced_cfg.addons_disabled.clone();
-        if username_refused.is_some() {
-            self.cfg.username = self.last_synced_cfg.username.clone();
+        // A number out of range was never copied into `cfg`.  Say so; the box
+        // goes back to the stored value below.
+        for (name, typed, kept) in self.number_boxes(&out) {
+            if typed.trim().parse::<u64>().ok() != kept.parse().ok() {
+                logger::log(format!("{name}: {typed:?} is not allowed; still {kept}."));
+            }
         }
+        // The whole editor is drawn again from what was stored -- re-read,
+        // since the password was hashed on its way in.  A box left showing
+        // anything else (a refused value, a name stored trimmed) read as an
+        // unsaved edit for ever, and the window stopped picking up changes
+        // made from the other surfaces.
+        self.last_synced_cfg = config::get_config();
+        self.cfg = self.last_synced_cfg.clone();
         self.cfg.password = String::new();
         self.cfg.slave_master_password = String::new();
+        self.sync_buffers_from_cfg();
         self.dirty = false;
         result
     }
@@ -4918,8 +4926,13 @@ impl App {
     /// connected through it -- so when a changed port has someone on it, the
     /// save waits for the warning window to be answered.
     fn request_serial_save(&mut self) {
-        self.sync_numeric_fields();
-        let live = serial_ports_to_ask_about(&config::get_config(), &self.cfg);
+        // First, or the operator agrees to drop a caller for a refused save.
+        if self.refuse_port_clash() {
+            return;
+        }
+        let saved = config::get_config();
+        let merged = config::merge_edits(&self.cfg, &self.last_synced_cfg, &saved);
+        let live = serial_ports_to_ask_about(&saved, &merged);
         if live.is_empty() {
             self.save_and_restart_serial();
         } else {
@@ -4934,7 +4947,11 @@ impl App {
     fn save_and_restart_serial(&mut self) {
         let before = config::get_config();
         let saved = self.persist_config();
-        let changed = crate::serial::ports_changed(&before, &config::get_config());
+        let changed = if matches!(saved, Err(config::SaveError::PortClash(_))) {
+            Vec::new()
+        } else {
+            crate::serial::ports_to_restart(&before, &config::get_config())
+        };
         for &id in &changed {
             crate::serial::restart_serial(id);
         }
@@ -5097,25 +5114,6 @@ impl App {
         // half done and offered the rest as a second one.
     }
 
-    /// Refresh the numeric text buffers the wizard can change from `self.cfg`.
-    /// Narrower than `refresh_from_global`'s buffer rebuild on purpose — it is
-    /// driven by our own config, not by an external update.
-    fn sync_buffers_from_cfg(&mut self) {
-        self.telnet_port_buf = self.cfg.telnet_port.to_string();
-        self.ssh_port_buf = self.cfg.ssh_port.to_string();
-        self.web_port_buf = self.cfg.web_port.to_string();
-        self.slave_master_port_buf = self.cfg.slave_master_port.to_string();
-        // Everything else the setup wizard writes: missing here, the save's
-        // `sync_numeric_fields` put the pre-wizard values back over its
-        // answers -- an FTP port moved in the wizard came back as the old one,
-        // and could even make the save refuse a clash nobody had typed.
-        self.kermit_server_port_buf = self.cfg.kermit_server_port.to_string();
-        self.ftp_port_buf = self.cfg.ftp_port.to_string();
-        for id in [crate::config::SerialPortId::A, crate::config::SerialPortId::B] {
-            self.serial_baud_buf[id.index()] = self.cfg.port(id).baud.to_string();
-        }
-    }
-
     /// Render the console panel as a single read-only multiline `TextEdit`.
     /// Doing this (instead of one label per line) gives us native mouse-drag
     /// selection plus our standard right-click menu — including the
@@ -5260,47 +5258,55 @@ impl App {
     /// rule) and every text buffer behind a numeric field.
     fn has_unsaved_edits(&self) -> bool {
         edits_differ(&self.cfg, &self.last_synced_cfg)
-            || self.telnet_port_buf != self.last_synced_cfg.telnet_port.to_string()
-            || self.ssh_port_buf != self.last_synced_cfg.ssh_port.to_string()
-            || self.kermit_server_port_buf != self.last_synced_cfg.kermit_server_port.to_string()
-            || self.web_port_buf != self.last_synced_cfg.web_port.to_string()
-            || self.ftp_port_buf != self.last_synced_cfg.ftp_port.to_string()
-            || self.slave_master_port_buf != self.last_synced_cfg.slave_master_port.to_string()
-            || self.max_sessions_buf != self.last_synced_cfg.max_sessions.to_string()
-            || self.conn_rate_max_buf != self.last_synced_cfg.conn_rate_max.to_string()
-            || self.conn_rate_window_buf != self.last_synced_cfg.conn_rate_window_secs.to_string()
-            || self.idle_timeout_buf != self.last_synced_cfg.idle_timeout_secs.to_string()
-            || self.negotiation_timeout_buf != self.last_synced_cfg.xmodem_negotiation_timeout.to_string()
-            || self.block_timeout_buf != self.last_synced_cfg.xmodem_block_timeout.to_string()
-            || self.max_retries_buf != self.last_synced_cfg.xmodem_max_retries.to_string()
-            || self.negotiation_retry_interval_buf != self.last_synced_cfg.xmodem_negotiation_retry_interval.to_string()
-            || self.zmodem_negotiation_timeout_buf != self.last_synced_cfg.zmodem_negotiation_timeout.to_string()
-            || self.zmodem_frame_timeout_buf != self.last_synced_cfg.zmodem_frame_timeout.to_string()
-            || self.zmodem_max_retries_buf != self.last_synced_cfg.zmodem_max_retries.to_string()
-            || self.zmodem_negotiation_retry_interval_buf != self.last_synced_cfg.zmodem_negotiation_retry_interval.to_string()
-            || self.kermit_negotiation_timeout_buf != self.last_synced_cfg.kermit_negotiation_timeout.to_string()
-            || self.kermit_packet_timeout_buf != self.last_synced_cfg.kermit_packet_timeout.to_string()
-            || self.kermit_idle_timeout_buf != self.last_synced_cfg.kermit_idle_timeout.to_string()
-            || self.kermit_max_retries_buf != self.last_synced_cfg.kermit_max_retries.to_string()
-            || self.kermit_resume_max_age_hours_buf != self.last_synced_cfg.kermit_resume_max_age_hours.to_string()
-            || self.kermit_max_packet_length_buf != self.last_synced_cfg.kermit_max_packet_length.to_string()
-            || self.kermit_window_size_buf != self.last_synced_cfg.kermit_window_size.to_string()
-            || self.kermit_block_check_type_buf != self.last_synced_cfg.kermit_block_check_type.to_string()
-            || self.punter_block_size_buf != self.last_synced_cfg.punter_block_size.to_string()
-            || self.punter_negotiation_timeout_buf != self.last_synced_cfg.punter_negotiation_timeout.to_string()
-            || self.punter_block_timeout_buf != self.last_synced_cfg.punter_block_timeout.to_string()
-            || self.punter_max_retries_buf != self.last_synced_cfg.punter_max_retries.to_string()
-            || self.punter_max_bad_rounds_buf != self.last_synced_cfg.punter_max_bad_rounds.to_string()
-            || self.punter_negotiation_retry_interval_buf != self.last_synced_cfg.punter_negotiation_retry_interval.to_string()
-            || self.cpm_emu_max_minstr_buf != self.last_synced_cfg.cpm_emu_max_minstr.to_string()
-            || self.log_max_size_kb_buf != self.last_synced_cfg.log_max_size_kb.to_string()
-            || self.log_max_files_buf != self.last_synced_cfg.log_max_files.to_string()
-            || self.gateway_term_width_buf != self.last_synced_cfg.gateway_term_width.to_string()
-            || self.gateway_term_height_buf != self.last_synced_cfg.gateway_term_height.to_string()
-            || self.cpm_emu_x_code_buf != self.last_synced_cfg.cpm_emu_modem.x_code.to_string()
-            || self.cpm_emu_dcd_mode_buf != self.last_synced_cfg.cpm_emu_modem.dcd_mode.to_string()
-            || self.serial_baud_buf[0] != self.last_synced_cfg.serial_a.baud.to_string()
-            || self.serial_baud_buf[1] != self.last_synced_cfg.serial_b.baud.to_string()
+            || self.number_boxes(&self.last_synced_cfg).iter().any(|(_, typed, stored)| *typed != stored)
+    }
+
+    /// Every numeric text box: its name for the log, what is typed in it, and
+    /// what `cfg` holds.
+    fn number_boxes(&self, cfg: &Config) -> Vec<(&'static str, &String, String)> {
+        vec![
+            ("telnet port", &self.telnet_port_buf, cfg.telnet_port.to_string()),
+            ("SSH port", &self.ssh_port_buf, cfg.ssh_port.to_string()),
+            ("Kermit server port", &self.kermit_server_port_buf, cfg.kermit_server_port.to_string()),
+            ("web port", &self.web_port_buf, cfg.web_port.to_string()),
+            ("FTP port", &self.ftp_port_buf, cfg.ftp_port.to_string()),
+            ("slave master port", &self.slave_master_port_buf, cfg.slave_master_port.to_string()),
+            ("max sessions", &self.max_sessions_buf, cfg.max_sessions.to_string()),
+            ("conn rate max", &self.conn_rate_max_buf, cfg.conn_rate_max.to_string()),
+            ("conn rate window (s)", &self.conn_rate_window_buf, cfg.conn_rate_window_secs.to_string()),
+            ("idle timeout (s)", &self.idle_timeout_buf, cfg.idle_timeout_secs.to_string()),
+            ("XMODEM negotiation timeout", &self.negotiation_timeout_buf, cfg.xmodem_negotiation_timeout.to_string()),
+            ("XMODEM block timeout", &self.block_timeout_buf, cfg.xmodem_block_timeout.to_string()),
+            ("XMODEM max retries", &self.max_retries_buf, cfg.xmodem_max_retries.to_string()),
+            ("XMODEM negotiation retry interval", &self.negotiation_retry_interval_buf, cfg.xmodem_negotiation_retry_interval.to_string()),
+            ("ZMODEM negotiation timeout", &self.zmodem_negotiation_timeout_buf, cfg.zmodem_negotiation_timeout.to_string()),
+            ("ZMODEM frame timeout", &self.zmodem_frame_timeout_buf, cfg.zmodem_frame_timeout.to_string()),
+            ("ZMODEM max retries", &self.zmodem_max_retries_buf, cfg.zmodem_max_retries.to_string()),
+            ("ZMODEM negotiation retry interval", &self.zmodem_negotiation_retry_interval_buf, cfg.zmodem_negotiation_retry_interval.to_string()),
+            ("Kermit negotiation timeout", &self.kermit_negotiation_timeout_buf, cfg.kermit_negotiation_timeout.to_string()),
+            ("Kermit packet timeout", &self.kermit_packet_timeout_buf, cfg.kermit_packet_timeout.to_string()),
+            ("Kermit idle timeout", &self.kermit_idle_timeout_buf, cfg.kermit_idle_timeout.to_string()),
+            ("Kermit max retries", &self.kermit_max_retries_buf, cfg.kermit_max_retries.to_string()),
+            ("Kermit resume max age hours", &self.kermit_resume_max_age_hours_buf, cfg.kermit_resume_max_age_hours.to_string()),
+            ("Kermit max packet length", &self.kermit_max_packet_length_buf, cfg.kermit_max_packet_length.to_string()),
+            ("Kermit window size", &self.kermit_window_size_buf, cfg.kermit_window_size.to_string()),
+            ("Kermit block check type", &self.kermit_block_check_type_buf, cfg.kermit_block_check_type.to_string()),
+            ("Punter block size", &self.punter_block_size_buf, cfg.punter_block_size.to_string()),
+            ("Punter negotiation timeout", &self.punter_negotiation_timeout_buf, cfg.punter_negotiation_timeout.to_string()),
+            ("Punter block timeout", &self.punter_block_timeout_buf, cfg.punter_block_timeout.to_string()),
+            ("Punter max retries", &self.punter_max_retries_buf, cfg.punter_max_retries.to_string()),
+            ("Punter max bad rounds", &self.punter_max_bad_rounds_buf, cfg.punter_max_bad_rounds.to_string()),
+            ("Punter negotiation retry interval", &self.punter_negotiation_retry_interval_buf, cfg.punter_negotiation_retry_interval.to_string()),
+            ("CP/M max instructions (millions)", &self.cpm_emu_max_minstr_buf, cfg.cpm_emu_max_minstr.to_string()),
+            ("log max size kb", &self.log_max_size_kb_buf, cfg.log_max_size_kb.to_string()),
+            ("log max files", &self.log_max_files_buf, cfg.log_max_files.to_string()),
+            ("gateway term width", &self.gateway_term_width_buf, cfg.gateway_term_width.to_string()),
+            ("gateway term height", &self.gateway_term_height_buf, cfg.gateway_term_height.to_string()),
+            ("CP/M x code", &self.cpm_emu_x_code_buf, cfg.cpm_emu_modem.x_code.to_string()),
+            ("CP/M dcd mode", &self.cpm_emu_dcd_mode_buf, cfg.cpm_emu_modem.dcd_mode.to_string()),
+            ("Port A baud", &self.serial_baud_buf[0], cfg.serial_a.baud.to_string()),
+            ("Port B baud", &self.serial_baud_buf[1], cfg.serial_b.baud.to_string()),
+        ]
     }
 
     fn refresh_from_global(&mut self) {
@@ -5316,7 +5322,11 @@ impl App {
         // Never let a resync put the stored hash into the editable box.
         self.cfg.password = String::new();
         self.cfg.slave_master_password = String::new();
-        // Rebuild the string buffers that back numeric text fields.
+        self.sync_buffers_from_cfg();
+    }
+
+    /// Rebuild every text box behind a number from `self.cfg`.
+    fn sync_buffers_from_cfg(&mut self) {
         self.telnet_port_buf = self.cfg.telnet_port.to_string();
         self.ssh_port_buf = self.cfg.ssh_port.to_string();
         self.kermit_server_port_buf = self.cfg.kermit_server_port.to_string();
@@ -5896,7 +5906,7 @@ fn serial_ports_to_ask_about(
     saved: &Config,
     edited: &Config,
 ) -> Vec<crate::config::SerialPortId> {
-    crate::serial::ports_changed(saved, edited)
+    crate::serial::ports_to_restart(saved, edited)
         .into_iter()
         .filter(|&id| crate::serial::port_session_live(id))
         .collect()
@@ -5991,7 +6001,7 @@ fn singleline_with_hint(
         &mut output.state,
         prev_range,
     );
-    attach_text_edit_menu(ui.ctx(), &output.response.response, output.state, buf, masked);
+    attach_text_edit_menu(ui.ctx(), &output.response.response, output.state, buf, masked, false);
     output.response.response
 }
 
@@ -6017,7 +6027,7 @@ fn multiline_with_menu(
         &mut output.state,
         prev_range,
     );
-    attach_text_edit_menu(ui.ctx(), &output.response.response, output.state, buf, false);
+    attach_text_edit_menu(ui.ctx(), &output.response.response, output.state, buf, false, true);
     output.response.response
 }
 
@@ -6053,6 +6063,24 @@ fn restore_selection_after_right_click(
     }
 }
 
+/// Clipboard text for a single-line field: the line ending it was copied with
+/// dropped, any inside it made a space, as egui's own Ctrl+V does.  Kept, the
+/// newline became part of a password nobody could then type.
+fn one_line(text: &str) -> String {
+    text.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+/// The image on each CP/M drive, empty for none, as the Mount window lists them.
+fn cpm_mounted_names() -> Vec<String> {
+    // `drive_image_names`, not the live table alone: a drive a booted
+    // session could not put back is still in `cpm_mounts`, and a row that
+    // showed it empty could neither keep nor remove it on purpose.
+    let names = crate::cpm::image::drive_image_names();
+    (0..crate::cpm::NUM_DRIVES as usize)
+        .map(|i| names.get(i).and_then(|n| n.clone()).unwrap_or_default())
+        .collect()
+}
+
 /// Attach a right-click context menu (Cut / Copy / Paste / Select All) to a
 /// `TextEdit` that has already been rendered.  The freshly-loaded `state` is
 /// re-stored after any cursor or buffer mutation so the next frame picks up
@@ -6063,6 +6091,7 @@ fn attach_text_edit_menu(
     mut state: TextEditState,
     buf: &mut String,
     masked: bool,
+    multiline: bool,
 ) {
     let cursor_range = state.cursor.char_range();
     let id = response.id;
@@ -6105,6 +6134,7 @@ fn attach_text_edit_menu(
             if let Ok(mut cb) = arboard::Clipboard::new()
                 && let Ok(text) = cb.get_text()
             {
+                let text = if multiline { text } else { one_line(&text) };
                 let (s, e) = match cursor_range {
                     Some(range) => {
                         let [start, end] = range.sorted_cursors();
@@ -6682,9 +6712,9 @@ impl eframe::App for App {
                                             self.cfg.disable_gateway_connections;
                                         logger::log(
                                             if self.cfg.disable_gateway_connections {
-                                                "Connections from *.*.*.1 are now blocked.".into()
+                                                "Connections from this network's router are now blocked.".into()
                                             } else {
-                                                "Connections from *.*.*.1 are now allowed.".into()
+                                                "Connections from this network's router are now allowed.".into()
                                             },
                                         );
                                     }
@@ -7167,7 +7197,10 @@ impl eframe::App for App {
             // popup behind it -- and the wizard's early return in `ui` means
             // the dialog would not be drawn while it is up, then reappear
             // when the wizard finished, asking about a click made minutes ago.
+            // The two restart questions likewise.
             self.close_prompt_open = false;
+            self.server_restart_prompt = false;
+            self.serial_restart_prompt = None;
         }
         self.server_popup_open = server_open;
 
@@ -7930,7 +7963,7 @@ impl eframe::App for App {
                         "Require Login is OFF, so the web interface asks for no \
                          password -- anyone who can reach this machine on the \
                          network gets the configuration page, which shows your \
-                         gateway password and API key. Only the private-address \
+                         API key and can change the password. Only the private-address \
                          check stands in the way. Turn Require Login on first if \
                          this machine shares a network with anyone else.",
                     )
@@ -8034,8 +8067,8 @@ impl eframe::App for App {
             ui.label(
                 "When Require Login is off, the telnet listener accepts \
                  connections only from private/loopback/link-local \
-                 addresses, and rejects gateway-style *.*.*.1 \
-                 addresses. That allowlist is the only thing standing \
+                 addresses -- and, if you blocked it, not from this \
+                 network's router. That allowlist is the only thing standing \
                  between a public IP and an unauthenticated session.",
             );
             ui.add_space(6.0);
@@ -8212,9 +8245,8 @@ impl eframe::App for App {
         // Detect whether the user has unsaved edits.  Compare bound
         // config fields against the last-synced snapshot so that
         // refresh_from_global will not overwrite in-progress changes.
-        if !self.dirty {
-            self.dirty = self.has_unsaved_edits();
-        }
+        // Asked afresh each frame: an edit typed and taken back is not one.
+        self.dirty = self.has_unsaved_edits();
     }
 }
 
@@ -8383,6 +8415,47 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             None,
         )
+    }
+
+    /// A pasted password loses the newline it was copied with.
+    #[test]
+    fn test_a_paste_into_one_line_has_no_line_ending() {
+        assert_eq!(one_line("secret\n"), "secret");
+        assert_eq!(one_line("secret\r\n\r\n"), "secret");
+        assert_eq!(one_line("a\r\nb\nc"), "a b c");
+        let src = include_str!("gui.rs").replace("\r\n", "\n");
+        let body = &src[src.find("fn attach_text_edit_menu(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("if multiline { text } else { one_line(&text) }"));
+    }
+
+    /// A desktop Save writes the edits made here and leaves what another
+    /// surface changed meanwhile, and the window reads as saved after it --
+    /// a refused number and a name with a space included.
+    #[tokio::test]
+    async fn test_a_save_keeps_changes_made_elsewhere() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+        let saved = config::swap_config_for_test(Some(Config::default()));
+        config::save_config(&Config::default()).unwrap();
+        let mut app = App::new(
+            config::get_config(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
+        app.cfg.weather_location = "Paris".into();
+        app.cfg.username = "bob ".into();
+        app.kermit_window_size_buf = "40".into();
+        config::update_config_value("browser_homepage", "http://elsewhere/");
+        assert!(app.has_unsaved_edits());
+        app.persist_config().unwrap();
+        let now = config::get_config();
+        assert_eq!(now.browser_homepage, "http://elsewhere/", "put back by the save");
+        assert_eq!((now.weather_location.as_str(), now.username.as_str()), ("Paris", "bob"));
+        assert_eq!(app.kermit_window_size_buf, now.kermit_window_size.to_string(), "the refused number stayed");
+        assert_eq!(app.cfg.browser_homepage, "http://elsewhere/");
+        assert!(!app.has_unsaved_edits(), "still reads as unsaved");
+        config::swap_config_for_test(saved);
     }
 
     // ── The password box ─────────────────────────────────────
@@ -9271,7 +9344,7 @@ mod tests {
         );
         let save = &code[code.find("fn save_and_restart_serial(").expect("the save")..];
         let save = &save[..save.find("\n    }\n").expect("its end")];
-        assert!(save.contains("crate::serial::ports_changed(&before, &config::get_config());"));
+        assert!(save.contains("crate::serial::ports_to_restart(&before, &config::get_config())"));
         assert!(!save.contains("restart_all"), "a Save restarts both ports again");
         assert!(
             save.contains("for &id in &changed {\n            crate::serial::restart_serial(id);"),
@@ -9280,7 +9353,7 @@ mod tests {
         assert_eq!(save.matches("crate::serial::restart_serial(").count(), 1, "a Save restarts by another route");
         let ask = &code[code.find("fn request_serial_save(").expect("the ask")..];
         let ask = &ask[..ask.find("\n    }\n").expect("its end")];
-        assert!(ask.contains("serial_ports_to_ask_about(&config::get_config(), &self.cfg)"));
+        assert!(ask.contains("serial_ports_to_ask_about(&saved, &merged)"));
         assert!(ask.contains("self.serial_restart_prompt = Some(live);"));
     }
 
@@ -9838,33 +9911,6 @@ mod tests {
         }
         assert!(luminance(AMBER_DIM) < luminance(AMBER));
         assert!(luminance(AMBER) < luminance(AMBER_BRIGHT));
-    }
-
-    // ── Restart / shutdown coordination ────────────────────────
-
-    #[test]
-    fn test_restart_sets_both_flags() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let restart = Arc::new(AtomicBool::new(false));
-        // Simulate what the restart button does
-        restart.store(true, Ordering::SeqCst);
-        shutdown.store(true, Ordering::SeqCst);
-        assert!(restart.load(Ordering::SeqCst));
-        assert!(shutdown.load(Ordering::SeqCst));
-    }
-
-    #[test]
-    fn test_restart_flag_reset_cycle() {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let restart = Arc::new(AtomicBool::new(false));
-        // Trigger restart
-        restart.store(true, Ordering::SeqCst);
-        shutdown.store(true, Ordering::SeqCst);
-        // Simulate main loop reset after restart
-        restart.store(false, Ordering::SeqCst);
-        shutdown.store(false, Ordering::SeqCst);
-        assert!(!restart.load(Ordering::SeqCst));
-        assert!(!shutdown.load(Ordering::SeqCst));
     }
 
     // ── Logo sizing constants ────────────────────────────────

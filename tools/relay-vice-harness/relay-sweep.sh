@@ -27,7 +27,10 @@ export SSH_AUTH_SOCK=/run/user/1000/keyring/ssh
 # them from the environment.
 SLAVE="${SLAVE:-192.168.1.64}"
 MASTER="${MASTER:-192.168.1.126}"
-MDATA="${MDATA:-/home/ricky/ethernetgateway-data}"
+# **No default for this one: the sweep DELETES what is in its transfer folder**
+# before every cell.  It used to fall back to the master's everyday data
+# directory, so a bare run emptied a real gateway's files.
+: "${MDATA:?set MDATA to the data directory on the master for this test -- every file in its transfer folder is deleted before each cell}"
 MT="${MT:-$MDATA/transfer}"
 MSEED="${MSEED:-/home/ricky/relay-payloads}"
 TOOLS="${TOOLS:-/home/ricky/xmodem/tools/punter-vice-harness}"
@@ -44,8 +47,8 @@ seed_master() {
     # Clear the slate; do not pattern-match it.  The gateway saves an upload
     # under the SENDER's own name when the protocol carries one, so a rule that
     # deleted "*up.seq" left files behind that the next run then graded as its
-    # own.  Everything removed here is re-seeded immediately below or placed by
-    # the gateway itself on first launch.
+    # own.  Nothing that was in the folder survives, which is why MDATA has to
+    # be named by whoever runs this.
     ssh $MASTER "find $MT -maxdepth 1 -type f ! -name 'EGT8080.COM' ! -name 'EGT80.COM' -delete; cp -f $MSEED/* $MT/"
 }
 

@@ -1077,7 +1077,8 @@ impl TelnetSession {
                 }
                 // Two sender names that convert to one: say so, rather than
                 // "already exists" about a file this same batch just wrote.
-                if saved.iter().any(|(n, _)| *n == name) {
+                // Kermit numbers the second one instead, below.
+                if !kermit && saved.iter().any(|(n, _)| *n == name) {
                     skipped.push((name, "same name as another file sent"));
                     continue;
                 }
@@ -1348,7 +1349,7 @@ impl TelnetSession {
         // partial included, and they must replace that partial -- which the
         // never-overwrite save would refuse as "already exists".
         let mut kermit_resumed: std::collections::HashSet<String> = std::collections::HashSet::new();
-        // A YMODEM or ZMODEM batch that failed after confirming some files:
+        // A YMODEM, ZMODEM or Kermit batch that failed after confirming some files:
         // those files are saved below, and this is said after them.  The
         // sender counted them delivered, so dropping them on a later file's
         // failure lost work both ends had agreed was done.
@@ -1429,7 +1430,9 @@ impl TelnetSession {
                 &transfer_path,
             )
             .await
-            .map(|rxs| {
+            .into_parts()
+            .map(|(rxs, error)| {
+                batch_error = error;
                 // Capture flavor (per-session, identical across files
                 // in a batch).
                 kermit_flavor = rxs.first().map(|r| r.flavor.display());
@@ -1537,8 +1540,7 @@ impl TelnetSession {
         // The only file failed: the error screen it always had, rather than
         // a one-line "0 saved, 1 skipped" summary.
         if let Some(msg) = lone_failure {
-            self.post_transfer_settle().await;
-            self.show_error(&msg).await?;
+            self.show_transfer_error(&msg).await?;
             return Ok(());
         }
 

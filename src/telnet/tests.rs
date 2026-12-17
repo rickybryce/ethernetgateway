@@ -5420,6 +5420,15 @@ fn test_manual_describes_weather_as_worldwide() {
 /// is shown to every terminal type, so it is held to the PETSCII width.
 #[test]
 fn test_every_help_screen_fits_its_terminal() {
+    // The security questions: framed by three lines, a blank either side of
+    // the text and the question, in 22 rows.
+    for key in ["disable_ip_safety", "kermit_server_enabled", "allow_atdt_kermit"] {
+        let (title, lines) = TelnetSession::security_warning_lines(key);
+        assert!(lines.len() + 6 <= 22, "{key}: {} rows", lines.len() + 6);
+        for l in lines.iter().chain([&title]) {
+            assert!(l.is_ascii() && l.len() + 2 < PETSCII_WIDTH, "{key}: {l:?}");
+        }
+    }
     // (name, lines, width) — the wide screens at 80, the shared ones at 40.
     // No flag: one text for all terminals, so it must fit the narrowest.
     let mut screens: Vec<(&str, &[&str], usize)> = vec![
@@ -16640,6 +16649,32 @@ async fn test_a_failed_first_file_does_not_lose_the_rest_of_the_batch() {
     .await;
     assert_eq!(out.lone_failure.as_deref(), Some("File already exists."));
     assert!(out.saved.is_empty() && out.skipped.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two Kermit files whose names convert to one are both kept, the second
+/// numbered as in server mode; the other protocols say why they skip it.
+#[tokio::test]
+async fn test_a_kermit_batch_numbers_a_repeated_name() {
+    let dir = std::env::temp_dir().join(format!("egw_kdup_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let none = std::collections::HashSet::new();
+    let uploads = vec![
+        (Some("a_b.txt".to_string()), b"first".to_vec(), None),
+        (Some("a_b.txt".to_string()), b"second!".to_vec(), None),
+    ];
+    let out = TelnetSession::save_uploads(&dir, &uploads, None, true, &none, Vec::new()).await;
+    assert_eq!(out.skipped, vec![], "a file the sender saw arrive was dropped");
+    let sizes: Vec<usize> = out.saved.iter().map(|(_, n)| *n).collect();
+    assert_eq!(sizes, [5, 7]);
+    for (name, len) in &out.saved {
+        assert_eq!(std::fs::metadata(dir.join(name)).unwrap().len(), *len as u64, "{name}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = TelnetSession::save_uploads(&dir, &uploads, None, false, &none, Vec::new()).await;
+    assert_eq!(out.skipped, vec![("a_b.txt".to_string(), "same name as another file sent")]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

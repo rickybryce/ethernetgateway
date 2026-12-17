@@ -43,13 +43,13 @@ ours() {
 for name in x64sc ethernetgateway socat tcpser; do
     for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-pkill -f "socat.*ttyGW" 2>/dev/null
+pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
 # Wait for them to be GONE.  The gateway holds the data directory's lock until
 # its graceful shutdown finishes (~5 s) and the replacement then refuses to
 # start, naming a pid that is on its way out.
 for _ in $(seq 1 200); do
     [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)" ] \
-        && ! pgrep -f "socat.*ttyGW" >/dev/null 2>&1 && break
+        && ! pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 && break
     sleep 0.1
 done
 [ -n "$(ours ethernetgateway)" ] && { echo "FATAL: previous gateway will not exit" >&2; exit 1; }

@@ -4,7 +4,7 @@
 //! private/loopback source IPs unless `disable_ip_safety` is set — applied
 //! regardless of whether login is required (M-9), which DIFFERS from the
 //! telnet listener (there, enabling `security_enabled` opens any IP; here it
-//! does not, because this page renders the password + API key).  HTTP Basic
+//! does not, because this page renders the API key and can change the login).  HTTP Basic
 //! auth is gated by the same `security_enabled` flag using the telnet
 //! `username` / `password`.
 //!
@@ -140,6 +140,10 @@ pub fn start_web_server(
                         }
                         Err(e) => {
                             glog!("Web server: accept failed: {}", e);
+                            // As every other listener here: out of descriptors,
+                            // accept fails at once, and retrying at once held a
+                            // core and filled the log.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -171,8 +175,8 @@ async fn write_service_unavailable(stream: &mut tokio::net::TcpStream) -> std::i
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nRetry-After: 5\r\n\r\n",
         body.len(),
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    send_all(stream, head.as_bytes()).await?;
+    send_all(stream, body).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -762,7 +766,10 @@ async fn handle_connection(
             // Live serial-port re-scan for the refresh button.  The
             // JS picks up the result and rewrites the option list of
             // both serial selects without a full page reload.
-            let ports = crate::gui::detect_serial_ports();
+            // Off the worker, as telnet's scan is: it asks the OS.
+            let ports = tokio::task::spawn_blocking(crate::gui::detect_serial_ports)
+                .await
+                .unwrap_or_default();
             let body = serial_ports_json(&ports);
             write_response(
                 &mut stream,
@@ -822,7 +829,7 @@ async fn handle_connection(
                 // (`/serial-live`, and the `warn-serial-restart` modal).
                 SaveAction::SaveAndRestartSerial => {
                     let changed =
-                        crate::serial::ports_changed(&before, &crate::config::get_config());
+                        crate::serial::ports_to_restart(&before, &crate::config::get_config());
                     for &id in &changed {
                         crate::serial::restart_serial(id);
                     }
@@ -1190,6 +1197,27 @@ fn decode_base64(input: &str) -> Vec<u8> {
     out
 }
 
+/// How long a client may take to accept *any* of what is being sent to it.
+const WRITE_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Write all of `bytes`, giving up when the client accepts nothing for
+/// [`WRITE_STALL`].  Per write rather than for the whole reply, so a slow link
+/// is fine and only a stopped one ends: a client that asked for a page and
+/// never read it held its in-flight slot for as long as it stayed connected,
+/// and [`MAX_INFLIGHT`] of them locked everyone else out.
+async fn send_all<W: tokio::io::AsyncWrite + Unpin>(stream: &mut W, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let sent = tokio::time::timeout(WRITE_STALL, stream.write(bytes)).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "the client stopped reading the reply")
+        })??;
+        if sent == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[sent..];
+    }
+    Ok(())
+}
+
 /// Write a 429 Too Many Requests response with `Retry-After` so a
 /// well-behaved client knows roughly how long to back off.  Used after
 /// the lockout map records too many failed Basic-Auth attempts from
@@ -1203,8 +1231,8 @@ async fn write_locked_out(
         body.len(),
         LOCKOUT_RETRY_SECS,
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    send_all(stream, head.as_bytes()).await?;
+    send_all(stream, body).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -1221,7 +1249,7 @@ async fn write_redirect(
         "HTTP/1.1 303 See Other\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
         location,
     );
-    stream.write_all(head.as_bytes()).await?;
+    send_all(stream, head.as_bytes()).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -1267,8 +1295,8 @@ async fn write_response(
         head.push_str("WWW-Authenticate: Basic realm=\"Ethernet Gateway\"\r\n");
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    send_all(stream, head.as_bytes()).await?;
+    send_all(stream, body).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -1548,7 +1576,8 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     // everything else on the page.  Its answer, not a check made beforehand,
     // because it decides under the config lock -- the same answer telnet and
     // the desktop editor report.
-    if let Some(clash) = config::update_config_values(&pairs) {
+    let (clash, unwritten) = config::update_config_values_reporting(&pairs);
+    if let Some(clash) = clash {
         // Nothing about the web listener changed, so its "reconnect at the
         // new port" must not stand: acted on, it loses the page.  Always the
         // tail of a sentence ("saved." or "not changed.") and so preceded by
@@ -1564,6 +1593,16 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
         notice = format!("{notice} {msg}");
     }
 
+    if let Some(why) = unwritten {
+        // In use now, but gone at the next start.  And not restarted into: the
+        // restart is the one thing sure to lose it.
+        logger::log(format!("Web: configuration NOT saved: {why}"));
+        let msg = format!(
+            "NOT saved to the configuration file: {why}. The settings are in use until the \
+             gateway stops; nothing was restarted."
+        );
+        return (msg, SaveAction::Save);
+    }
     logger::log("Web: configuration saved.".into());
     (notice, action)
 }
@@ -1676,7 +1715,9 @@ fn bool_checkbox_gated_off(key: &str, fields: &HashMap<String, String>) -> bool 
 }
 
 /// What a save's web-listener change will do to this very connection --
-/// "disabled" or "port changed", or nothing.  Its own function so a save that
+/// "disabled" or "port changed", or nothing.  The listener reads its settings
+/// only when the server starts, so a save that does not restart says so rather
+/// than sending the operator to a port nothing is on yet.  Its own function so a save that
 /// ends up *not* applying the listener settings (two on one port) can take
 /// back exactly the sentence it would otherwise leave standing.
 fn web_reconnect_warning(fields: &HashMap<String, String>, old_cfg: &Config) -> String {
@@ -1684,13 +1725,23 @@ fn web_reconnect_warning(fields: &HashMap<String, String>, old_cfg: &Config) -> 
         .get("web_enabled")
         .map(|v| is_truthy(v))
         .unwrap_or(false);
-    let new_web_port = fields.get("web_port").and_then(|s| s.parse::<u16>().ok());
+    // Zero is refused by the config, so it changes nothing.
+    let new_web_port = fields.get("web_port").and_then(|s| s.parse::<u16>().ok()).filter(|&v| v >= 1);
+    let restarting = fields.get("action").map(String::as_str) == Some("save_and_restart");
     if old_cfg.web_enabled && !new_web_enabled {
-        "Web server disabled — this connection will stop responding.".into()
+        if restarting {
+            "Web server disabled — this connection will stop responding.".into()
+        } else {
+            "Web server disabled — it stops at the next server restart.".into()
+        }
     } else if let Some(v) = new_web_port
         && v != old_cfg.web_port
     {
-        format!("Web server port changed to {}. Reconnect at the new port.", v)
+        if restarting {
+            format!("Web server port changed to {}. Reconnect at the new port.", v)
+        } else {
+            format!("Web server port changed to {}; it moves there at the next server restart.", v)
+        }
     } else {
         String::new()
     }
@@ -2525,7 +2576,23 @@ function vdmKeyBytes(e) {
   }
   return null;
 }
+/* One request at a time, and whatever is typed meanwhile goes in the next:
+   each request is a connection of its own, so two in flight could arrive in
+   either order and the guest would read the letters swapped. */
+var vdmKeyQueue = [];
+var vdmKeyBusy = false;
 function vdmSendKeys(bytes) {
+  vdmKeyQueue.push({id: vdmCurrent, bytes: bytes});
+  vdmPumpKeys();
+}
+function vdmPumpKeys() {
+  if (vdmKeyBusy || vdmKeyQueue.length === 0) { return; }
+  var id = vdmKeyQueue[0].id;
+  var bytes = [];
+  while (vdmKeyQueue.length && vdmKeyQueue[0].id === id) {
+    bytes = bytes.concat(vdmKeyQueue.shift().bytes);
+  }
+  vdmKeyBusy = true;
   var enc = '';
   for (var i = 0; i < bytes.length; i++) {
     enc += '%' + ('0' + bytes[i].toString(16)).slice(-2);
@@ -2533,7 +2600,7 @@ function vdmSendKeys(bytes) {
   fetch('/vdm/key', {
     method: 'POST',
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'id=' + vdmCurrent + '&k=' + enc
+    body: 'id=' + id + '&k=' + enc
   }).then(function(r) { return r.json(); }).then(function(d) {
     if (!d.typed && d.why === 'off') {
       /* The operator turned typing off while this page was open.  Say so once
@@ -2541,7 +2608,10 @@ function vdmSendKeys(bytes) {
       VDM_INPUT = false;
       vdmKbNote();
     }
-  }).catch(function() {});
+  }).catch(function() {}).then(function() {
+    vdmKeyBusy = false;
+    vdmPumpKeys();
+  });
 }
 /* ---- Joystick -------------------------------------------------------------
    The board is a LEVEL, not a stream of presses, so the page reports the whole
@@ -2574,7 +2644,7 @@ var JOY_SEEN = false;
 var joyBeat = null;
 
 function joyBit(e) {
-  if (!JOY_ON || e.ctrlKey || e.altKey || e.metaKey) { return 0; }
+  if (!JOY_ON) { return 0; }
   var k = (e.key || '').toLowerCase();
   return VDM_JOY_KEYS[k] || 0;
 }
@@ -2611,6 +2681,9 @@ function joyStopBeat() {
 }
 
 function joyKeydown(e) {
+  /* A modifier makes it a shortcut -- going down only.  Let go while Ctrl is
+     held, the key is still let go, and ignoring that left the stick over. */
+  if (e.ctrlKey || e.altKey || e.metaKey) { return false; }
   var bit = joyBit(e);
   if (!bit) { return false; }
   e.preventDefault();
@@ -4065,6 +4138,17 @@ fn render_more_popups(cfg: &Config) -> String {
     let zsel = |target: f32| -> &'static str {
         if zf.is_some_and(|z| (z - target).abs() < 0.01) { "selected" } else { "" }
     };
+    // A factor the list does not carry is still a valid setting, and is offered
+    // as itself: with nothing selected the browser submits the first option, so
+    // a Save of anything else reset the scale to Auto.
+    let z_custom = match zf {
+        Some(z) if ![0.75, 1.0, 1.25, 1.5, 2.0].iter().any(|t: &f32| (z - t).abs() < 0.01) => format!(
+            "<option value=\"{}\" selected>{:.0}%</option>",
+            html_escape(cfg.gui_zoom.trim()),
+            z * 100.0
+        ),
+        _ => String::new(),
+    };
     // Server More — session cap, idle timeout, gateway advanced.
     out.push_str(&format!(
         "<div class=\"modal\" id=\"more-server\"><div class=\"modal-body wide\">\
@@ -4257,7 +4341,7 @@ fn render_more_popups(cfg: &Config) -> String {
          <option value=\"1.0\" {z100}>100%</option>\
          <option value=\"1.25\" {z125}>125%</option>\
          <option value=\"1.5\" {z150}>150%</option>\
-         <option value=\"2.0\" {z200}>200%</option>\
+         <option value=\"2.0\" {z200}>200%</option>{z_custom}\
          </select></div>\
          <h3>Log File</h3>\
          <div class=\"row\">{logfile}</div>\
@@ -4615,7 +4699,7 @@ fn render_more_popups(cfg: &Config) -> String {
              character and then printing the character they deleted. CP/M 1.x is \
              the opposite: the rubout is its editing key and BS prints a literal \
              ^H. This is the whole answer: set it to match the disk you \
-             this.</span>\
+             boot.</span>\
              <span class=\"label\">Printer output:</span>\
              <select name=\"cpm_printer\">{cpm_printer_options}</select>\
              <span class=\"hint\">Where CP/M printer output goes. Reaches both \
@@ -6021,9 +6105,9 @@ function refreshSerialPorts() {
     document.querySelectorAll('select.serial-port-select').forEach(function(sel) {
       // Preserve the operator's current choice — they may have just
       // picked a value, and a background refresh shouldn't reset it.
-      // Falls back to data-current (the on-page-render value) if the
-      // select hasn't been touched yet.
-      var keep = sel.value || sel.dataset.current || '';
+      // The stored device is always an option (marked \"(saved)\" when it is
+      // not plugged in), so an empty value means \"(none)\" was chosen.
+      var keep = sel.value;
       var html = '<option value=\"\"' + (keep === '' ? ' selected' : '') + '>(none)</option>';
       var inList = false;
       detected.forEach(function(p) {
@@ -6534,7 +6618,7 @@ mod tests {
         assert!(code.contains("(\"GET\", \"/serial-live\") => {"), "the live endpoint is gone");
         let arm = &code[code.find("SaveAction::SaveAndRestartSerial => {").expect("the serial arm")..];
         let arm = &arm[..arm.find("SaveAction::SaveAndRestart => {").expect("the next arm")];
-        assert!(arm.contains("crate::serial::ports_changed(&before, &crate::config::get_config());"));
+        assert!(arm.contains("crate::serial::ports_to_restart(&before, &crate::config::get_config());"));
         assert!(arm.contains("for &id in &changed {\n                        crate::serial::restart_serial(id);"));
         assert!(!arm.contains("restart_all"), "a serial Save restarts both ports again");
     }
@@ -7018,6 +7102,64 @@ mod tests {
         assert!(same_origin_ok(&req(&[("origin", "http://whatever")])));
     }
 
+    /// The listener reads its port when the server starts, so only a save that
+    /// restarts may say to reconnect there -- and port 0, which the config
+    /// refuses, is no change at all.
+    #[test]
+    fn test_the_reconnect_line_is_only_for_a_save_that_restarts() {
+        let cfg = Config { web_enabled: true, web_port: 8080, ..Config::default() };
+        let say = |body: &str| web_reconnect_warning(&parse_form(body), &cfg);
+        assert!(say("web_enabled=true&web_port=8099&action=save_and_restart").contains("Reconnect at"));
+        let later = say("web_enabled=true&web_port=8099&action=save");
+        assert!(later.contains("next server restart") && !later.contains("Reconnect"), "{later}");
+        assert!(say("web_port=8080&action=save_and_restart").contains("will stop responding"));
+        assert!(say("web_port=8080&action=save").contains("next server restart"));
+        assert_eq!(say("web_enabled=true&web_port=0&action=save_and_restart"), "");
+    }
+
+    /// A display scale the list does not carry keeps its place: with no option
+    /// selected a browser submits the first, and any Save reset it to Auto.
+    #[test]
+    fn test_a_custom_display_scale_is_offered_as_itself() {
+        let page = |z: &str| {
+            let html = render_more_popups(&Config { gui_zoom: z.into(), ..Config::default() });
+            let at = html.find("<select name=\"gui_zoom\">").expect("the scale select");
+            let end = at + html[at..].find("</select>").expect("its end");
+            html[at..end].to_string()
+        };
+        let custom = page("1.1");
+        assert!(custom.contains("<option value=\"1.1\" selected>110%</option>"), "{custom}");
+        for z in ["auto", "1", "2.0"] {
+            assert_eq!(page(z).matches("selected").count(), 1, "{z}: {}", page(z));
+            assert_eq!(page(z).matches("<option").count(), 6, "{z}");
+        }
+    }
+
+    /// A client that stops reading gives its slot back; one that is merely slow
+    /// keeps going.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_client_that_stops_reading_is_let_go() {
+        use tokio::io::AsyncReadExt;
+        let (mut server, mut client) = tokio::io::duplex(64);
+        let body = vec![b'x'; 1000];
+        let err = send_all(&mut server, &body).await.expect_err("nobody is reading");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let (mut server, mut slow) = tokio::io::duplex(64);
+        let reader = tokio::spawn(async move {
+            let mut got = 0;
+            let mut buf = [0u8; 64];
+            while got < 1000 {
+                tokio::time::sleep(WRITE_STALL / 2).await;
+                got += slow.read(&mut buf).await.unwrap();
+            }
+            got
+        });
+        send_all(&mut server, &body).await.expect("a slow reader is not a stopped one");
+        assert_eq!(reader.await.unwrap(), 1000);
+        let _ = client.read(&mut [0u8; 1]).await;
+    }
+
     /// **A web save refused for a port clash says so, and takes back only the
     /// reconnect sentence.**  The listener settings are kept as they were, so
     /// "Reconnect at the new port" would send the operator to a port nothing
@@ -7047,7 +7189,7 @@ mod tests {
         assert_eq!(live.max_sessions, 7, "the rest of the page was thrown away");
 
         // Positive control: a free port is saved and the line is kept.
-        let (notice, _) = apply_form_post(form(8099, "7").as_bytes());
+        let (notice, _) = apply_form_post(format!("{}&action=save_and_restart", form(8099, "7")).as_bytes());
         assert!(notice.contains("Reconnect at the new port"), "{notice}");
         assert!(!notice.contains("Not saved"), "{notice}");
         assert_eq!(config::get_config().web_port, 8099);

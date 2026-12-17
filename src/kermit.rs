@@ -4028,8 +4028,9 @@ pub(crate) async fn kermit_receive_with_init(
     kermit_receive_with_init_in(reader, writer, is_tcp, is_petscii, verbose, init_pkt, &root).await
 }
 
-/// [`kermit_receive`] for a caller that saves somewhere other than the
-/// transfer root -- the Upload menu in a subdirectory.
+/// [`kermit_receive`] for the Upload menu: saves somewhere other than the
+/// transfer root, and keeps every file confirmed to the sender when a later
+/// one fails, as YMODEM and ZMODEM do -- see [`crate::xmodem::BatchReceipt`].
 pub(crate) async fn kermit_receive_in(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -4037,8 +4038,20 @@ pub(crate) async fn kermit_receive_in(
     is_petscii: bool,
     verbose: bool,
     save_dir: &std::path::Path,
-) -> Result<Vec<KermitReceive>, String> {
-    kermit_receive_with_init_in(reader, writer, is_tcp, is_petscii, verbose, None, save_dir).await
+) -> crate::xmodem::BatchReceipt<KermitReceive> {
+    let mut files: Vec<KermitReceive> = Vec::new();
+    // Taken at each Z, the moment before the ACK that tells the sender the
+    // file is delivered.
+    let error = kermit_receive_committing(
+        reader, writer, is_tcp, is_petscii, verbose, None, save_dir,
+        |done| {
+            let data = std::mem::take(&mut done.data);
+            files.push(KermitReceive { data, ..done.clone() });
+        },
+    )
+    .await
+    .err();
+    crate::xmodem::BatchReceipt { files, error }
 }
 
 /// [`kermit_receive_with_init`] with the directory the caller will save
@@ -13181,6 +13194,30 @@ mod tests {
         );
     }
 
+
+    /// A menu upload keeps the files whose Z was ACKed when a later one
+    /// fails, and not the one in flight.
+    #[tokio::test]
+    async fn test_a_menu_upload_keeps_confirmed_files_when_a_later_one_fails() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let peer_caps = Capabilities { chkt: b'1', maxl: 80, ..Capabilities::default() };
+        let pkt = |kind, seq, body: &[u8]| build_packet(kind, seq, body, b'1', 0, 0, CR);
+        let q = Quoting::default();
+        let mut wire = pkt(TYPE_SEND_INIT, 0, &build_send_init_payload(&peer_caps));
+        wire.extend(pkt(TYPE_FILE, 1, &encode_data(b"ONE.TXT", q)));
+        wire.extend(pkt(TYPE_DATA, 2, b"one"));
+        wire.extend(pkt(TYPE_EOF, 3, b""));
+        wire.extend(pkt(TYPE_FILE, 4, &encode_data(b"TWO.TXT", q)));
+        wire.extend(pkt(TYPE_DATA, 5, b"tw"));
+        wire.extend(pkt(TYPE_ERROR, 6, b"disk error"));
+        let mut reader = &wire[..];
+        let mut out = Vec::new();
+        let dir = std::env::temp_dir();
+        let got = kermit_receive_in(&mut reader, &mut out, false, false, false, &dir).await;
+        assert!(got.error.is_some(), "the batch failed and must say so");
+        let files: Vec<_> = got.files.iter().map(|f| (f.filename.as_str(), &f.data[..])).collect();
+        assert_eq!(files, [("ONE.TXT", &b"one"[..])]);
+    }
 
     #[tokio::test]
     async fn test_receive_stores_an_unusual_name_converted_and_says_so() {

@@ -18,6 +18,9 @@
 set -u
 OUT=${1:?usage: tools/cpm-boot-sweep <output-folder>}
 mkdir -p "$OUT"
+# Absolute, because the runs below happen in the repo, not where this was typed.
+OUT=$(CDPATH= cd -- "$OUT" && pwd)
+rc=0
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO"
 
@@ -30,14 +33,19 @@ for spec in \
   "cromemcosim:$HOME/z80pack/cromemcosim/disks/library" \
   "imsaisim:$HOME/z80pack/imsaisim/disks/library" ; do
   tag=${spec%%:*}; dir=${spec#*:}
+  # Gone first, or a collection skipped now reports an earlier run as its own.
+  rm -f "$OUT/$tag.txt"
   [ -d "$dir" ] || { echo "SKIP $tag -- no $dir"; continue; }
   echo "===== $tag ($dir) ====="
   CPM_BOOT_DIR="$dir" cargo test --release \
     test_every_bootable_disk_boots_and_sees_a_companion_on_its_board \
     -- --ignored --nocapture --test-threads=1 > "$OUT/$tag.txt" 2>&1
-  echo "exit=$? -> $OUT/$tag.txt"
+  st=$?
+  [ "$st" -eq 0 ] || rc=1
+  echo "exit=$st -> $OUT/$tag.txt"
   grep 'offered as bootable --' "$OUT/$tag.txt" || true
 done
 echo
 echo "===== every collection ====="
-grep -h 'offered as bootable --' "$OUT"/*.txt
+grep -h 'offered as bootable --' "$OUT"/*.txt || rc=1   # nothing booted is not a pass
+exit "$rc"

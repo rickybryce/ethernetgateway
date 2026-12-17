@@ -4255,8 +4255,8 @@ mod egt80_tests {
         // there were two, which is exactly the mistake that would otherwise
         // pin each binary against the other one's hash and pass.
         const PINNED: &[(&str, &str)] = &[
-            ("EGT8080.COM", "c73286d4b5ef928e230ff1d3893ad06605c84a5b66c28c980844326eecfc6b9d"),
-            ("EGT80.COM", "deba2c9b2fb3286a2520ff06d853aa117bd2adf48d2266478441a590f21dbefa"),
+            ("EGT8080.COM", "20dbe52d0c045a72758784020700ee0b7ad70d13c97688436403a7ca7c826265"),
+            ("EGT80.COM", "47cbb6db9d404e1b5912bb0c317c186a8d15d45ce8dce91d4d3a79b7e10529a4"),
         ];
 
         for ((name, bytes), (pin_name, pinned)) in BUNDLED_TERMINALS.iter().zip(PINNED) {

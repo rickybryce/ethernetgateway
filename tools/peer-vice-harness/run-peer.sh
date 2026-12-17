@@ -3,6 +3,9 @@
 #   run-peer.sh <protocol> [savename]
 # Sender sends "puntest"; the receiver saves it under [savename].
 #
+# **This drives a transfer; it does not grade one.**  The exit status says only
+# that the steps ran: compare the saved file's bytes before calling it a pass.
+#
 # **Both ends are addresses, and neither has to be the master.**  These were
 # `SLAVE`/`MASTER` with the 141/178 rig baked in, which named a topology
 # rather than a role: the master is a *crossbar* here, not an endpoint, so a

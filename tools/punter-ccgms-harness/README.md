@@ -28,14 +28,16 @@ path is set):
 ```sh
 # download direction: gateway punter_send -> CCGMS receiver
 CCGMS_RECV_BIN=tools/punter-ccgms-harness/ccgms_recv \
-  cargo test ccgms_real_receiver_interop -- --nocapture
+  cargo test ccgms_real_receiver_interop -- --ignored --nocapture
 
 # upload direction: CCGMS sender -> gateway punter_receive
 CCGMS_SEND_BIN=tools/punter-ccgms-harness/ccgms_send \
-  cargo test ccgms_real_sender_interop -- --nocapture
+  cargo test ccgms_real_sender_interop -- --ignored --nocapture
 ```
 
-Both should complete a 300-byte transfer (type SEQ).
+Both should complete a 300-byte transfer. The receiver compares every byte with
+the pattern the test sends and exits non-zero on a difference or a short file.
+`--ignored` is needed: without it cargo runs no tests and still reports `ok`.
 
 ## Caveat
 

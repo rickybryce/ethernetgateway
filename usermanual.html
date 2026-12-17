@@ -1705,7 +1705,7 @@ immediately to running services where possible.
     <dt><span class="kbd">A</span> Add-Ons</dt>
     <dd><em>Offer add-ons</em>, the <em>GUI display</em>, an On switch for each installed add-on, and <span class="kbd">C</span> to check for new ones (&sect;5.7).</dd>
     <dt><span class="kbd">O</span> Other Settings</dt>
-    <dd>The Groq API key, the AI model, browser homepage, weather location and units, verbose transfer logging, the Show-GUI-on-Startup flag, the gateway debug trace, log-file settings and Restart Server.</dd>
+    <dd>The Groq API key, the AI model, browser homepage, weather location and units, verbose transfer logging, the Show-GUI-on-Startup flag, the gateway debug trace, log-file settings and Restart Server. At a prompt for a value, <span class="kbd">RETURN</span> keeps the value and <span class="kbd">-</span> makes it blank.</dd>
     <dt><span class="kbd">R</span> Reset Defaults</dt>
     <dd>Restore every recognised key to its built-in default. Confirms with <em>Y/N</em> first; credentials are reset to <code>admin</code> / <code>changeme</code>, so you'll want to set new ones immediately afterward if security is enabled.</dd>
 </dl>
@@ -2765,8 +2765,8 @@ exact variant. The logic is:
 </ol>
 
 <p>
-Cancellations are handled both ways: sending <code>ESC</code> from your side
-aborts the transfer. The gateway cancels by sending three <code>CAN</code>
+<code>ESC</code> cancels while the gateway is waiting for the transfer to
+start. Once blocks are moving, cancel from your terminal program. The gateway cancels by sending three <code>CAN</code>
 bytes, and two consecutive <code>CAN</code> bytes from the other side abort
 with "Transfer cancelled".
 </p>
@@ -5272,7 +5272,7 @@ want to drive it remotely.
 <ul>
     <li><strong>GUI:</strong> open the chosen port's <em>More&#8230;</em> popup from the Serial Port frame and set its <em>Mode</em> dropdown &mdash; <em>Modem (AT Command) Mode</em>, <em>Telnet-Serial Mode</em>, or <em>Kermit Server Mode</em>.  Saving reconfigures only the changed port; the other port keeps running.</li>
     <li><strong>Telnet/SSH menu:</strong> from <em>Configuration &rarr; M (Serial Configuration) &rarr; A or B</em>, press <span class="kbd">T</span> (<em>Mode: Modem/Console/Kermit</em>) inside the per-port menu to cycle the three modes.  The banner rotates between <code>PORT A - MODEM EMULATOR</code>, <code>PORT A - SERIAL CONSOLE</code>, and <code>PORT A - KERMIT SERVER</code> (or B), and the Dialup Mapping / Ring Emulator items hide in the two non-modem modes (they're modem-only features).  The <span class="kbd">T</span> entry is hidden from sessions connected over the modem itself, since flipping the mode would tear down the caller's own connection before they could acknowledge &mdash; flip the mode from a telnet, SSH, or system-console session instead.</li>
-    <li><strong>Config file:</strong> set <code>serial_a_mode = console</code> (or <code>= kermit</code>, or <code>serial_b_mode = &hellip;</code>) in <code>egateway.conf</code>.  The change is hot-applied within one manager-poll interval &mdash; no restart required.</li>
+    <li><strong>Config file:</strong> set <code>serial_a_mode = console</code> (or <code>= kermit</code>, or <code>serial_b_mode = &hellip;</code>) in <code>egateway.conf</code>.  The file is read at startup, so restart the gateway to apply it.</li>
 </ul>
 </aside>
 
@@ -7126,7 +7126,7 @@ and <code>&amp;C</code> reaches a pin only with
     <tbody>
         <tr><td><code>,</code></td><td>Pause for S8 seconds per comma.</td></tr>
         <tr><td><code>W</code></td><td>Wait for dial tone (adds S6 seconds).</td></tr>
-        <tr><td><code>;</code></td><td>Return to command mode after connect.</td></tr>
+        <tr><td><code>;</code></td><td>Answer <code>OK</code> and stay in command mode without dialing.</td></tr>
         <tr><td><code>*</code>, <code>#</code></td><td>DTMF digits, preserved for dial-up lookup.</td></tr>
         <tr><td><code>P</code>, <code>T</code>, <code>@</code>, <code>!</code></td><td>Ignored.</td></tr>
     </tbody>

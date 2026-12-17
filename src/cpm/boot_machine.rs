@@ -474,7 +474,7 @@ impl BootMachine {
     /// commonly fitted with Z80 upgrade boards, and the CP/M emulator next door
     /// is on the same setting.
     ///
-    /// This used to be settled by our own terminal: `EGT8080.COM` is Z80 code,
+    /// This used to be settled by our own terminal: `EGT80.COM` is Z80 code,
     /// so on an 8080 core it loaded, executed a Z80-only opcode as something
     /// else, and took CP/M down with it — the sign-on came back corrupted on
     /// the warm boot.  `EGT8080.COM` runs on either processor and is placed
@@ -644,6 +644,14 @@ impl BootMachine {
             self.console_blocked = false;
             cpu.registers().set_pc(before);
         }
+    }
+
+    /// Has the guest stopped for good?  Halted with no interrupt ever coming,
+    /// or wedged on prefixes: either way [`BootMachine::step`] moves neither
+    /// the program nor the cycle count, so the speed governor never sleeps and
+    /// the session pump has to.
+    pub fn stopped_for_good(&self, cpu: &Cpu) -> bool {
+        self.prefix_wedged || cpu.is_halted()
     }
 
     /// Is a received character available to the guest *yet*?

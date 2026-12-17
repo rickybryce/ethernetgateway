@@ -296,7 +296,7 @@ impl Wizard {
             port.enabled = draft.enabled;
             port.port = draft.port.clone();
             if let Ok(b) = draft.baud.trim().parse::<u32>()
-                && b > 0
+                && b >= 300
             {
                 port.baud = b;
             }
@@ -526,8 +526,8 @@ impl Wizard {
             if d.port.is_empty() {
                 return Err(format!("{name} is enabled: choose its device, or untick it."));
             }
-            if !d.baud.trim().parse::<u32>().is_ok_and(|b| b > 0) {
-                return Err(format!("{name}'s baud rate must be a number, such as 9600."));
+            if !d.baud.trim().parse::<u32>().is_ok_and(|b| b >= 300) {
+                return Err(format!("{name}'s baud rate must be a number, 300 or more, such as 9600."));
             }
         }
         if self.serial.iter().all(|d| d.enabled) && self.serial[0].port == self.serial[1].port {
@@ -875,8 +875,7 @@ impl Wizard {
     fn draw_welcome(&mut self, ui: &mut egui::Ui) {
         body(
             ui,
-            "This looks like the first time this gateway has run, so let's set up the \
-             essentials: a login, which servers to start, any serial ports, where transferred \
+            "Let's set up the essentials: a login, which servers to start, any serial ports, where transferred \
              files go, and whether this machine stands alone or is part of a master/slave \
              pair — and, if you like, the weather location and an AI chat key.",
         );
@@ -947,8 +946,8 @@ impl Wizard {
             ui,
             "On: a telnet session must enter the username and password before it reaches the \
              menu, and three bad tries ban that IP for five minutes. Off: telnet sessions go \
-             straight to the menu. The SSH server and the web page always require the \
-             password either way.",
+             straight to the menu, and the web page asks for no password. The SSH server \
+             always requires it.",
         );
         ui.add_space(6.0);
 

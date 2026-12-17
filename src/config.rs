@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use crate::logger::glog;
@@ -287,10 +288,14 @@ const DEFAULT_SETUP_WIZARD_COMPLETED: bool = false;
 /// fresh install from an upgrade without that trick, so not using it means a
 /// missing key simply starts the clock.
 const DEFAULT_WELCOME_FIRST_SHOWN: u64 = 0;
+/// The longest idle timeout: ten years, far past any use and far inside what a
+/// clock can add.
+const IDLE_TIMEOUT_SECS_MAX: u64 = 10 * 365 * 24 * 3600;
 const DEFAULT_SECURITY_ENABLED: bool = false;
 /// When `security_enabled` is false, the telnet listener restricts
 /// inbound connections to RFC 1918 / loopback / link-local / ULA
-/// addresses and rejects gateway-style `*.*.*.1` addresses.  This
+/// addresses (and refuses the router, when
+/// `disable_gateway_connections` is on).  This
 /// flag, when true, disables that allowlist entirely and accepts
 /// every connection regardless of source.  Off by default because
 /// the allowlist is the only thing standing between a public IP
@@ -615,7 +620,7 @@ const DEFAULT_CPM_EMU_ENABLED: bool = true;
 /// Can the web UI's disk-screen page type at a booted guest?
 ///
 /// **On**, and the reasoning is Ricky's (2026-08-09): the web UI already edits
-/// every setting and shows the password and the API key, so anyone who can
+/// every setting and shows the API key, so anyone who can
 /// reach it can do far more than type at a CP/M prompt, and an operator who
 /// exposes it to a public network has already been told what that means.  The
 /// key exists because typing is a *different* thing from watching and deserves
@@ -1887,6 +1892,9 @@ impl Config {
         self.punter_max_retries = self.punter_max_retries.clamp(1, TRANSFER_MAX_RETRIES_MAX);
         self.kermit_max_retries = self.kermit_max_retries.clamp(1, KERMIT_MAX_RETRIES_MAX);
         self.kermit_idle_timeout = self.kermit_idle_timeout.min(KERMIT_IDLE_TIMEOUT_MAX);
+        // Not a transfer key, but the same hazard: it is added to a clock, and
+        // a number past the clock's range panics.  0 stays "never".
+        self.idle_timeout_secs = self.idle_timeout_secs.min(IDLE_TIMEOUT_SECS_MAX);
     }
 }
 
@@ -2318,6 +2326,16 @@ pub fn detect_elevation() -> (bool, Option<String>) {
     (false, None)
 }
 
+/// The group a Linux system uses to gate serial devices, or `None` on a
+/// platform that does not work that way.
+///
+/// Linux only. macOS does not gate a `/dev/cu.*` behind a group, and Windows
+/// has no concept of one, so on both the advice stays general rather than
+/// naming something the operator cannot find.
+pub fn serial_access_group() -> Option<&'static str> {
+    if cfg!(target_os = "linux") { Some("dialout") } else { None }
+}
+
 /// What a root session needs to be told *before* it writes anything here.
 ///
 /// **This is the same trap `unreadable_config_diagnosis` explains after the
@@ -2330,16 +2348,6 @@ pub fn detect_elevation() -> (bool, Option<String>) {
 /// own to get wrong; the GUI banner and the startup log both render whatever
 /// this returns, because a warning duplicated in two places is a warning that
 /// will disagree with itself.
-/// The group a Linux system uses to gate serial devices, or `None` on a
-/// platform that does not work that way.
-///
-/// Linux only. macOS does not gate a `/dev/cu.*` behind a group, and Windows
-/// has no concept of one, so on both the advice stays general rather than
-/// naming something the operator cannot find.
-pub fn serial_access_group() -> Option<&'static str> {
-    if cfg!(target_os = "linux") { Some("dialout") } else { None }
-}
-
 pub fn elevation_warning_lines(
     is_root: bool,
     sudo_user: Option<&str>,
@@ -2418,6 +2426,31 @@ fn read_config_file(path: &str) -> Config {
     }
 }
 
+/// A true/false value as somebody may have typed it into the file.  `None` for
+/// anything that is neither.
+fn parse_file_bool(value: &str) -> Option<bool> {
+    match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" | "" => Some(false),
+        _ => None,
+    }
+}
+
+/// A flag read from the file: anything that is not a yes is a no.
+fn file_bool(value: &str) -> bool {
+    parse_file_bool(value).unwrap_or(false)
+}
+
+/// `security_enabled`, which fails closed: `yes` used to read as false, so an
+/// operator who had asked for a login got none, and the rewrite at start-up
+/// then put `false` in the file.  A value that says neither asks for the login.
+fn file_security_enabled(value: &str) -> bool {
+    parse_file_bool(value).unwrap_or_else(|| {
+        glog!("Warning: security_enabled = {:?} is neither true nor false; login is required", value);
+        true
+    })
+}
+
 /// Like `read_config_file`, but surfaces a read failure — missing file,
 /// non-UTF-8 bytes, a permission/I/O error, or an existing file with no
 /// recognizable `key = value` lines — as an `Err` instead of falling back to
@@ -2455,7 +2488,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
     let mut cfg = Config {
         telnet_enabled: map
             .get("telnet_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_TELNET_ENABLED),
         telnet_port: map
             .get("telnet_port")
@@ -2464,23 +2497,23 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_TELNET_PORT),
         telnet_gateway_negotiate: map
             .get("telnet_gateway_negotiate")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_TELNET_GATEWAY_NEGOTIATE),
         telnet_gateway_raw: map
             .get("telnet_gateway_raw")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_TELNET_GATEWAY_RAW),
         telnet_gateway_cr_nul: map
             .get("telnet_gateway_cr_nul")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_TELNET_GATEWAY_CR_NUL),
         gateway_debug: map
             .get("gateway_debug")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_GATEWAY_DEBUG),
         gateway_petscii_translate: map
             .get("gateway_petscii_translate")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_GATEWAY_PETSCII_TRANSLATE),
         // No `>= 1` filter on either: 0 means "auto" and is the only way to
         // ask for it, so flooring these would make auto unreachable.
@@ -2494,14 +2527,14 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_GATEWAY_TERM_HEIGHT),
         enable_console: map
             .get("enable_console")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_ENABLE_CONSOLE),
         // Missing key on an existing file => already-configured install: do NOT
         // run the wizard (see DEFAULT_SETUP_WIZARD_COMPLETED).  Only a config
         // file we create ourselves carries `false`.
         setup_wizard_completed: map
             .get("setup_wizard_completed")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(true),
         welcome_first_shown: map
             .get("welcome_first_shown")
@@ -2509,11 +2542,11 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_WELCOME_FIRST_SHOWN),
         security_enabled: map
             .get("security_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_security_enabled(v))
             .unwrap_or(DEFAULT_SECURITY_ENABLED),
         disable_ip_safety: map
             .get("disable_ip_safety")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_DISABLE_IP_SAFETY),
         username: map
             .get("username")
@@ -2538,7 +2571,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             // `= True` read as false at start-up and as true through the
             // config UIs, so the file and the live config differed about
             // the same text.
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_PLACE_BUNDLED_TERMINALS),
         gui_window_geometry: map
             .get("gui_window_geometry")
@@ -2601,7 +2634,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or_else(|| DEFAULT_WEATHER_UNITS.into()),
         log_to_file: map
             .get("log_to_file")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_LOG_TO_FILE),
         log_file: map
             .get("log_file")
@@ -2618,7 +2651,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_LOG_MAX_FILES),
         verbose: map
             .get("verbose")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_VERBOSE),
         xmodem_negotiation_timeout: map
             .get("xmodem_negotiation_timeout")
@@ -2703,23 +2736,23 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_KERMIT_BLOCK_CHECK_TYPE),
         kermit_long_packets: map
             .get("kermit_long_packets")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_LONG_PACKETS),
         kermit_sliding_windows: map
             .get("kermit_sliding_windows")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_SLIDING_WINDOWS),
         kermit_streaming: map
             .get("kermit_streaming")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_STREAMING),
         kermit_attribute_packets: map
             .get("kermit_attribute_packets")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_ATTRIBUTE_PACKETS),
         kermit_repeat_compression: map
             .get("kermit_repeat_compression")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_REPEAT_COMPRESSION),
         kermit_8bit_quote: map
             .get("kermit_8bit_quote")
@@ -2728,7 +2761,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or_else(|| DEFAULT_KERMIT_8BIT_QUOTE.into()),
         kermit_resume_partial: map
             .get("kermit_resume_partial")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_RESUME_PARTIAL),
         kermit_resume_max_age_hours: map
             .get("kermit_resume_max_age_hours")
@@ -2737,23 +2770,23 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_KERMIT_RESUME_MAX_AGE_HOURS),
         kermit_locking_shifts: map
             .get("kermit_locking_shifts")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_LOCKING_SHIFTS),
         kermit_wait_for_receiver: map
             .get("kermit_wait_for_receiver")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_WAIT_FOR_RECEIVER),
         allow_atdt_kermit: map
             .get("allow_atdt_kermit")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_ALLOW_ATDT_KERMIT),
         allow_peer_dial: map
             .get("allow_peer_dial")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_ALLOW_PEER_DIAL),
         kermit_server_enabled: map
             .get("kermit_server_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_KERMIT_SERVER_ENABLED),
         kermit_server_port: map
             .get("kermit_server_port")
@@ -2762,7 +2795,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_KERMIT_SERVER_PORT),
         ftp_enabled: map
             .get("ftp_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_FTP_ENABLED),
         ftp_port: map
             .get("ftp_port")
@@ -2776,7 +2809,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or_else(|| DEFAULT_FTP_PASSIVE_PORTS.into()),
         addons_enabled: map
             .get("addons_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_ADDONS_ENABLED),
         addon_display: map
             .get("addon_display")
@@ -2819,11 +2852,11 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_PUNTER_NEGOTIATION_RETRY_INTERVAL),
         punter_hangup_on_failure: map
             .get("punter_hangup_on_failure")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_PUNTER_HANGUP_ON_FAILURE),
         web_enabled: map
             .get("web_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_WEB_ENABLED),
         web_port: map
             .get("web_port")
@@ -2832,15 +2865,15 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or(DEFAULT_WEB_PORT),
         cpm_emu_enabled: map
             .get("cpm_emu_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_CPM_EMU_ENABLED),
         cpm_screen_input: map
             .get("cpm_screen_input")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_CPM_SCREEN_INPUT),
         cpm_joystick: map
             .get("cpm_joystick")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_CPM_JOYSTICK),
         cpm_boot_speed: map
             .get("cpm_boot_speed")
@@ -2848,15 +2881,15 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or_else(|| DEFAULT_CPM_BOOT_SPEED.to_string()),
         cpm_boot_writable: map
             .get("cpm_boot_writable")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_CPM_BOOT_WRITABLE),
         open_screen_after_restart: map
             .get("open_screen_after_restart")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(false),
         disable_gateway_connections: map
             .get("disable_gateway_connections")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_DISABLE_GATEWAY_CONNECTIONS),
         // Clamped at the top, rejected at the bottom.  `0` has always meant
         // "unreadable, use the default" here and still does; a number above the
@@ -2864,9 +2897,11 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
         // [`MAX_CPM_EMU_MAX_MINSTR`].
         cpm_emu_max_minstr: map
             .get("cpm_emu_max_minstr")
-            .and_then(|v| v.parse().ok())
-            .filter(|&v: &u32| v >= 1)
-            .map(|v: u32| v.min(MAX_CPM_EMU_MAX_MINSTR))
+            // As u64, so a number past u32 is capped like any other too-big
+            // one rather than read as unreadable and reset.
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v >= 1)
+            .map(|v| v.min(u64::from(MAX_CPM_EMU_MAX_MINSTR)) as u32)
             .unwrap_or(DEFAULT_CPM_EMU_MAX_MINSTR),
         // Missing means the default; *present* but unrecognised means `off`.
         // This is the key that closes the guest's way to the network, so a
@@ -2912,7 +2947,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
         // Missing means the modern behaviour, which is a change for a config
         // written before this key existed -- deliberately, because that config
         // predates the fix and its owner is the person who reported the
-        // reprinted characters.  The boot picker asks again either way.
+        // reprinted characters.
         cpm_boot_backspace: map
             .get("cpm_boot_backspace")
             .cloned()
@@ -2955,15 +2990,15 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
         cpm_emu_modem: CpmModemProfile {
             echo: map
                 .get("cpm_emu_echo")
-                .map(|v| v.eq_ignore_ascii_case("true"))
+                .map(|v| file_bool(v))
                 .unwrap_or(true),
             verbose: map
                 .get("cpm_emu_verbose")
-                .map(|v| v.eq_ignore_ascii_case("true"))
+                .map(|v| file_bool(v))
                 .unwrap_or(true),
             quiet: map
                 .get("cpm_emu_quiet")
-                .map(|v| v.eq_ignore_ascii_case("true"))
+                .map(|v| file_bool(v))
                 .unwrap_or(false),
             x_code: map
                 .get("cpm_emu_x_code")
@@ -2981,7 +3016,7 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
         serial_b: read_serial_port_config(&map, "serial_b", false),
         ssh_enabled: map
             .get("ssh_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_SSH_ENABLED),
         ssh_port: map
             .get("ssh_port")
@@ -3000,11 +3035,11 @@ fn read_config_file_checked(path: &str) -> std::io::Result<Config> {
             .unwrap_or_else(|| DEFAULT_GATEWAY_ROLE.into()),
         master_accept_relays: map
             .get("master_accept_relays")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_MASTER_ACCEPT_RELAYS),
         allow_relay_kermit: map
             .get("allow_relay_kermit")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(v))
             .unwrap_or(DEFAULT_ALLOW_RELAY_KERMIT),
         slave_master_host: map
             .get("slave_master_host")
@@ -3095,7 +3130,7 @@ fn read_serial_port_config(
 
     SerialPortConfig {
         enabled: lookup("enabled", "serial_enabled")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(&v))
             .unwrap_or(DEFAULT_SERIAL_ENABLED),
         mode: lookup("mode", "serial_mode")
             .map(|v| v.trim().to_ascii_lowercase())
@@ -3123,13 +3158,13 @@ fn read_serial_port_config(
             .filter(|v| matches!(v.as_str(), "none" | "hardware" | "software"))
             .unwrap_or_else(|| DEFAULT_SERIAL_FLOWCONTROL.into()),
         echo: lookup("echo", "serial_echo")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(&v))
             .unwrap_or(DEFAULT_SERIAL_ECHO),
         verbose: lookup("verbose", "serial_verbose")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(&v))
             .unwrap_or(DEFAULT_SERIAL_VERBOSE),
         quiet: lookup("quiet", "serial_quiet")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(&v))
             .unwrap_or(DEFAULT_SERIAL_QUIET),
         s_regs: lookup("s_regs", "serial_s_regs")
             .unwrap_or_else(|| DEFAULT_SERIAL_S_REGS.into()),
@@ -3156,10 +3191,10 @@ fn read_serial_port_config(
             lookup("stored_3", "serial_stored_3").unwrap_or_default(),
         ],
         petscii_translate: lookup("petscii_translate", "serial_petscii_translate")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(&v))
             .unwrap_or(DEFAULT_SERIAL_PETSCII_TRANSLATE),
         drive_carrier: lookup("drive_carrier", "serial_drive_carrier")
-            .map(|v| v.eq_ignore_ascii_case("true"))
+            .map(|v| file_bool(&v))
             .unwrap_or(DEFAULT_SERIAL_DRIVE_CARRIER),
         // Missing means `passthrough`: a config written before this key existed
         // described a wire that was getting the bytes untouched, and it must go
@@ -3188,20 +3223,6 @@ fn sanitize_value(s: &str) -> String {
         .to_string()
 }
 
-/// Save a full `Config` to disk and update the global singleton.
-/// Used by the GUI save button.
-///
-/// Holds the `CONFIG` mutex across the write so that a concurrent
-/// `update_config_values` (from a session-side toggle, e.g. the Telnet
-/// Gateway's raw-mode toggle) can't race and clobber our write with its
-/// own re-read-then-write.
-/// Persist `cfg` to disk and refresh the in-memory singleton.
-///
-/// Returns `Err` with a human-readable reason if the file write failed, so
-/// an explicit "Save" action can tell the user the change was not persisted
-/// instead of silently reporting success.  The in-memory cache is updated
-/// regardless so the running process reflects the requested settings even
-/// when persistence fails.
 /// Lay out the CP/M container for a config that has just enabled the emulator.
 ///
 /// Kept here rather than at each call site so telnet, the web server and the
@@ -3237,8 +3258,8 @@ fn ensure_cpm_layout(cfg: &Config) {
 /// One rule for every surface, because there are four ways in -- the telnet
 /// serial screens, the web form, the desktop editor and the setup wizard --
 /// and the first three had each forgotten it.  Telnet and the web land in
-/// [`update_config_values`]; the desktop and the wizard land in
-/// [`save_config`]; both call this.  Pure, so the rule can be tested without
+/// [`update_config_values`], which calls this; the desktop and the wizard call
+/// it themselves, as the device is picked, because [`save_config`] must not.  Pure, so the rule can be tested without
 /// touching a config file.
 pub fn enable_ports_that_gained_a_device(old: &Config, new: &mut Config) {
     for id in [SerialPortId::A, SerialPortId::B] {
@@ -3268,6 +3289,19 @@ impl std::fmt::Display for SaveError {
     }
 }
 
+/// Save a full `Config` to disk and update the global singleton.
+/// Used by the GUI save button.
+///
+/// Holds the `CONFIG` mutex across the write so that a concurrent
+/// `update_config_values` (from a session-side toggle, e.g. the Telnet
+/// Gateway's raw-mode toggle) can't race and clobber our write with its
+/// own re-read-then-write.
+///
+/// Returns `Err` with a human-readable reason if the file write failed, so
+/// an explicit "Save" action can tell the user the change was not persisted
+/// instead of silently reporting success.  The in-memory cache is updated
+/// regardless so the running process reflects the requested settings even
+/// when persistence fails.
 pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
     // A password typed into the desktop editor or the first-run wizard is
     // hashed before it reaches the disk *or* the in-memory config, so the two
@@ -3290,17 +3324,70 @@ pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
     }
     let was_cpm_enabled = guard.as_ref().map(|c| c.cpm_emu_enabled).unwrap_or(false);
     let result = write_config_file(&config_file_path(), cfg).map_err(SaveError::Write);
+    FILE_IS_BEHIND.store(result.is_err(), Ordering::SeqCst);
     if let Err(ref e) = result {
         glog!("Warning: {}", e);
     }
-    if cfg.cpm_emu_enabled && !was_cpm_enabled {
+    let cpm_turned_on = cfg.cpm_emu_enabled && !was_cpm_enabled;
+    if cpm_turned_on {
         ensure_cpm_layout(cfg);
     }
     if was_cpm_enabled && !cfg.cpm_emu_enabled {
         crate::cpm::image::registry::clear_all();
     }
     *guard = Some(cfg.clone());
+    drop(guard);
+    if cpm_turned_on {
+        restore_cpm_mounts(cfg);
+    }
     result
+}
+
+/// Set while the running config holds a change the file does not, because the
+/// last write failed.  The next save then builds on the running config: the
+/// file's older copy would undo, in memory too, what the operator was told had
+/// changed -- a login just switched on, for one.
+static FILE_IS_BEHIND: AtomicBool = AtomicBool::new(false);
+
+/// Put back the images `cpm_mounts` names when the emulator is switched on.
+///
+/// Switching it off releases them and keeps the key, so it has to be read again
+/// here: the mount table is what every later save writes back, and an empty one
+/// erased the operator's drives on the next save of anything.  Never under the
+/// CONFIG lock -- mounting reads the config.
+fn restore_cpm_mounts(cfg: &Config) {
+    crate::cpm::image::apply_config_mounts(
+        &crate::cpm::layout::cpm_dir(&cfg.transfer_dir),
+        &cfg.cpm_mounts,
+    );
+}
+
+/// `edited`'s changes since `base`, applied on top of `live`.
+///
+/// For an editor that holds a whole copy of the config while other surfaces
+/// change it: saving the copy whole put every one of those changes back.  Goes
+/// through the file's own keys, so a new setting is merged without being named
+/// here (`test_every_written_key_can_be_applied` holds the two sides together).
+pub fn merge_edits(edited: &Config, base: &Config, live: &Config) -> Config {
+    let base: HashMap<String, String> = written_pairs(base).into_iter().collect();
+    let mut out = live.clone();
+    for (key, value) in written_pairs(edited) {
+        if base.get(&key) != Some(&value) {
+            apply_config_key(&mut out, &key, &value);
+        }
+    }
+    out
+}
+
+/// Every `key = value` the config file would hold for `cfg`, in file order.
+fn written_pairs(cfg: &Config) -> Vec<(String, String)> {
+    render_config(cfg)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
 }
 
 /// Write `key = value` to `out`, applying `Display` formatting to the
@@ -3386,7 +3473,7 @@ fn write_serial_port_section(
     out.push('\n');
 }
 
-/// Write the config file with comments.
+/// The config file's text, with comments.
 ///
 /// Section-by-section build pattern: each comment block + `write_kv`
 /// call pairs the human-visible key name with its `cfg.field` value at
@@ -3394,15 +3481,7 @@ fn write_serial_port_section(
 /// Replacing the original 60-positional-arg `format!()` template
 /// closes the misalignment footgun where missing one slot mid-template
 /// would silently shift every subsequent field onto the wrong line.
-fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
-    // The directory must exist before anything in it can be written.
-    // `main` creates it at startup, but relying on that alone was wrong twice
-    // over: a unit test reaches this writer without going through `main` (which
-    // is how the missing directory was found), and an operator can remove the
-    // folder while the gateway is running.  The parent of `path` rather than
-    // `DATA_DIR`: under `cfg(test)` this writes to a temp file, and a guard on
-    // the constant created a folder it never used -- see `ensure_parent_dir`.
-    ensure_parent_dir(path);
+fn render_config(cfg: &Config) -> String {
     let mut content = String::with_capacity(8192);
 
     content.push_str("\
@@ -3548,9 +3627,9 @@ fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
 
     content.push_str("\
 # Disable IP-safety allowlist.  When security_enabled is false, the telnet
-# listener normally rejects every non-private source IP and every
-# gateway-style *.*.*.1 address — that allowlist is the only thing
-# standing between a public IP and an unauthenticated session.  Set this
+# listener normally rejects every non-private source IP (and the router,
+# when disable_gateway_connections is on) — that allowlist is the only
+# thing standing between a public IP and an unauthenticated session.  Set this
 # to true to accept connections from every source regardless.  For the
 # TELNET listener it has no effect when security_enabled is true (auth
 # runs in either case).  The WEB server is different: it keeps the
@@ -4066,8 +4145,8 @@ fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
     content.push_str("\
 # cpm_boot_backspace: what a BOOTED disk (above) is handed when you press
 #   Backspace.  Ignored by the CP/M emulator, which reads its own console line
-#   and already accepts either.  This is the ruling, not a default: the boot
-#   from whatever is set here, so this is the default rather than the ruling.
+#   and already accepts either.  Nothing asks again when a disk boots: what is
+#   set here is what it gets.
 #     backspace  DEFAULT - send BS (0x08), which the disk erases on
 #     rubout     send the key as your terminal did (DEL, 0x7F)
 #   There is no answer that is right for every disk, and this was measured
@@ -4213,7 +4292,8 @@ fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
 # proxies to a remote SSH server).  Values:
 #   key      — use the gateway's built-in Ed25519 client key.  Copy the
 #              public half (shown in the GUI Server > More popup, or
-#              extract with `ssh-keygen -y -f ethernet_gateway_ssh_key`)
+#              extract with
+#              `ssh-keygen -y -f ethernetgateway-data/ethernet_gateway_ssh_key`)
 #              into the remote's ~/.ssh/authorized_keys first.
 #   password — prompt the operator for the remote account's password on
 #              each connect.  No key is offered.
@@ -4271,6 +4351,20 @@ fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
          #   it is settable only here.\n",
     );
     write_kv_str(&mut content, "relay_transport", &cfg.relay_transport);
+    content
+}
+
+/// Write the config file, replacing it whole or not at all.
+fn write_config_file(path: &str, cfg: &Config) -> Result<(), String> {
+    // The directory must exist before anything in it can be written.
+    // `main` creates it at startup, but relying on that alone was wrong twice
+    // over: a unit test reaches this writer without going through `main` (which
+    // is how the missing directory was found), and an operator can remove the
+    // folder while the gateway is running.  The parent of `path` rather than
+    // `DATA_DIR`: under `cfg(test)` this writes to a temp file, and a guard on
+    // the constant created a folder it never used -- see `ensure_parent_dir`.
+    ensure_parent_dir(path);
+    let content = render_config(cfg);
 
     // Write to a per-PID + per-thread tmp file with owner-only mode
     // from the moment of creation, then rename into place.  On Unix
@@ -4503,9 +4597,17 @@ pub fn update_config_value(key: &str, value: &str) -> Option<PortClash> {
 /// An editor reports it from here rather than from a check of its own made
 /// beforehand, which a save from another surface can overtake.
 pub fn update_config_values(pairs: &[(&str, &str)]) -> Option<PortClash> {
+    update_config_values_reporting(pairs).0
+}
+
+/// [`update_config_values`], also returning why the file could not be written,
+/// if it could not.  The running config takes the change either way.
+pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortClash>, Option<String>) {
     let mut guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     let path = config_file_path();
-    let mut cfg = if Path::new(&path).exists() {
+    let mut cfg = if let (true, Some(running)) = (FILE_IS_BEHIND.load(Ordering::SeqCst), guard.as_ref()) {
+        running.clone()
+    } else if Path::new(&path).exists() {
         match read_config_file_checked(&path) {
             Ok(c) => c,
             // Unreadable mid-run: keep the current in-memory config rather
@@ -4520,7 +4622,14 @@ pub fn update_config_values(pairs: &[(&str, &str)]) -> Option<PortClash> {
             }
         }
     } else {
-        Config::default()
+        // Gone mid-run: the running config is put back.  Defaults here made the
+        // next small save of anything -- a weather lookup, a moved window -- a
+        // live factory reset, with the login off.  To start over, delete the
+        // file while the gateway is stopped.
+        if guard.is_some() {
+            glog!("Warning: {} is missing; writing it again from the running settings.", CONFIG_FILE);
+        }
+        guard.as_ref().cloned().unwrap_or_default()
     };
     let was_cpm_enabled = cfg.cpm_emu_enabled;
     // The ports as the file has them, so a device that CHANGES can be told
@@ -4558,7 +4667,8 @@ pub fn update_config_values(pairs: &[(&str, &str)]) -> Option<PortClash> {
     // operator can put software in CPM/A and a disk image in CPM/images
     // without first having to start a session.  Only on the transition: doing
     // it on every save would be a filesystem sweep per settings change.
-    if cfg.cpm_emu_enabled && !was_cpm_enabled {
+    let cpm_turned_on = cfg.cpm_emu_enabled && !was_cpm_enabled;
+    if cpm_turned_on {
         ensure_cpm_layout(&cfg);
     }
     // Turning the emulator off releases every mounted image, so the files are
@@ -4568,13 +4678,19 @@ pub fn update_config_values(pairs: &[(&str, &str)]) -> Option<PortClash> {
         crate::cpm::image::registry::clear_all();
     }
     // High-frequency runtime persistence (setting toggles, AT&W, etc.):
-    // best-effort with a logged warning rather than propagating to every
-    // call site.  The explicit save_config path returns the error instead.
-    if let Err(e) = write_config_file(&path, &cfg) {
+    // best-effort with a logged warning, and returned for the web page's Save.
+    let unwritten = write_config_file(&path, &cfg).err();
+    FILE_IS_BEHIND.store(unwritten.is_some(), Ordering::SeqCst);
+    if let Some(e) = &unwritten {
         glog!("Warning: {}", e);
     }
+    let mounts_for = cpm_turned_on.then(|| cfg.clone());
     *guard = Some(cfg);
-    refused
+    drop(guard);
+    if let Some(cfg) = mounts_for {
+        restore_cpm_mounts(&cfg);
+    }
+    (refused, unwritten)
 }
 
 /// Apply one per-port key/value pair to a `SerialPortConfig`.  `suffix`
@@ -4725,7 +4841,13 @@ pub(crate) fn apply_config_key(cfg: &mut Config, key: &str, value: &str) {
         "disable_ip_safety" => cfg.disable_ip_safety = value.eq_ignore_ascii_case("true"),
         "username" => cfg.username = value.to_string(),
         "password" => cfg.password = value.to_string(),
-        "transfer_dir" => cfg.transfer_dir = value.to_string(),
+        // Blank is not a folder: the reader turns it into the default, so
+        // taking it here made the live config disagree with the file.
+        "transfer_dir" => {
+            if !value.trim().is_empty() {
+                cfg.transfer_dir = value.to_string();
+            }
+        }
         "place_bundled_terminals" => {
             cfg.place_bundled_terminals = value.eq_ignore_ascii_case("true")
         }
@@ -5065,8 +5187,8 @@ pub(crate) fn apply_config_key(cfg: &mut Config, key: &str, value: &str) {
             // Clamped, not rejected — the same rule the file loader follows, so
             // typing a huge number into any of the three UIs lands on the cap
             // rather than on the default.  See [`MAX_CPM_EMU_MAX_MINSTR`].
-            if let Ok(v) = value.parse::<u32>() && v >= 1 {
-                cfg.cpm_emu_max_minstr = v.min(MAX_CPM_EMU_MAX_MINSTR);
+            if let Ok(v) = value.parse::<u64>() && v >= 1 {
+                cfg.cpm_emu_max_minstr = v.min(u64::from(MAX_CPM_EMU_MAX_MINSTR)) as u32;
             }
         }
         "cpm_emu_uart" => {
@@ -6019,7 +6141,7 @@ mod tests {
         // the guarantee behind every editor and every popup.
         let src = include_str!("config.rs").replace('\r', "");
         for (start, write) in [
-            ("pub fn update_config_values(", "write_config_file(&path, &cfg)"),
+            ("pub fn update_config_values_reporting(", "write_config_file(&path, &cfg)"),
             ("pub fn save_config(", "write_config_file(&config_file_path(), cfg)"),
         ] {
             let body = &src[src.find(start).unwrap()..];
@@ -6070,6 +6192,72 @@ mod tests {
         swap_config_for_test(saved);
     }
 
+    /// An editor's save carries its own edits and nothing else.
+    #[test]
+    fn test_merge_edits_keeps_what_changed_elsewhere() {
+        let base = Config::default();
+        let mut edited = base.clone();
+        edited.max_sessions = 7;
+        edited.serial_a.baud = 1200;
+        let mut live = base.clone();
+        live.cpm_mounts = "B:WORK.DSK".into();
+        live.disable_ip_safety = !base.disable_ip_safety;
+        live.serial_a.s_regs = "5".into();
+        live.max_sessions = 9;
+        let want = Config { max_sessions: 7, ..live.clone() };
+        let mut want = want;
+        want.serial_a.baud = 1200;
+        assert_eq!(merge_edits(&edited, &base, &live), want);
+        assert_eq!(merge_edits(&base, &base, &live), live, "no edit, no change");
+    }
+
+    /// `yes` asks for a login, and so does a value nobody can read.
+    #[test]
+    fn test_security_enabled_fails_closed() {
+        let path = std::env::temp_dir().join(format!("egw_secbool_{}.conf", std::process::id()));
+        let path = path.to_str().unwrap();
+        for (text, want) in [("yes", true), ("On", true), ("1", true), ("true", true), ("ture", true), ("no", false), ("false", false), ("0", false)] {
+            std::fs::write(path, format!("security_enabled = {text}\nweb_enabled = {text}\n")).unwrap();
+            let cfg = read_config_file_checked(path).unwrap();
+            assert_eq!(cfg.security_enabled, want, "{text:?}");
+            assert_eq!(cfg.web_enabled, want && text != "ture", "{text:?}: only the login fails closed");
+        }
+        // Over the cap is the cap, not the default.
+        std::fs::write(path, "cpm_emu_max_minstr = 5000000000\n").unwrap();
+        assert_eq!(read_config_file_checked(path).unwrap().cpm_emu_max_minstr, MAX_CPM_EMU_MAX_MINSTR);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A file deleted under a running gateway is written again from what is
+    /// running: one small save must not be a factory reset.  And a save after
+    /// one that did not reach the file keeps what that one changed.
+    #[tokio::test]
+    async fn test_a_missing_or_stale_file_does_not_reset_the_running_settings() {
+        let _lock = CONFIG_TEST_LOCK.lock().await;
+        let _cheap = crate::credential::CheapRounds::new();
+        let saved = swap_config_for_test(None);
+        let base = Config { security_enabled: true, max_sessions: 7, ..Config::default() };
+        save_config(&base).expect("a starting file");
+        std::fs::remove_file(config_file_path()).unwrap();
+        update_config_value("weather_location", "Paris");
+        let now = get_config();
+        assert!(now.security_enabled && now.max_sessions == 7, "reset to the defaults");
+        assert_eq!(now.weather_location, "Paris");
+
+        // As a failed write leaves it: memory ahead of the file.
+        swap_config_for_test(Some(Config { max_sessions: 11, ..now }));
+        FILE_IS_BEHIND.store(true, Ordering::SeqCst);
+        update_config_value("weather_location", "Rome");
+        assert_eq!(get_config().max_sessions, 11, "the unwritten change was undone");
+        assert!(!FILE_IS_BEHIND.load(Ordering::SeqCst), "written now");
+        assert_eq!(read_config_file(&config_file_path()).max_sessions, 11);
+
+        let dir = get_config().transfer_dir;
+        update_config_value("transfer_dir", " ");
+        assert_eq!(get_config().transfer_dir, dir, "a blank folder went live");
+        swap_config_for_test(saved);
+    }
+
     /// Every editor acts on that answer: bounded to the function that saves.
     #[test]
     fn test_every_editor_reports_the_writers_refusal() {
@@ -6104,7 +6292,7 @@ mod tests {
         let web = include_str!("webserver.rs").replace('\r', "");
         let web = &web[web.find("fn apply_form_post(").unwrap()..];
         let web = &web[..web.find("\n}\n").unwrap()];
-        assert!(web.contains("if let Some(clash) = config::update_config_values(&pairs) {"));
+        assert!(web.contains("let (clash, unwritten) = config::update_config_values_reporting(&pairs);\n    if let Some(clash) = clash {"));
 
         let tn = include_str!("telnet/config_ui.rs").replace('\r', "");
         assert!(body(&tn, "async fn config_save_listener(").contains("config::update_config_value(&k, &v)"));
@@ -6475,7 +6663,7 @@ mod tests {
         // Both writers clamp before they write.
         let src = include_str!("config.rs").replace('\r', "");
         for (start, write) in [
-            ("pub fn update_config_values(", "write_config_file(&path, &cfg)"),
+            ("pub fn update_config_values_reporting(", "write_config_file(&path, &cfg)"),
             ("pub fn save_config(", "write_config_file(&config_file_path(), cfg)"),
         ] {
             let body = &src[src.find(start).unwrap()..];
@@ -6796,7 +6984,8 @@ mod tests {
         let defaults = Config::default();
         assert_eq!(cfg.telnet_port, defaults.telnet_port);
         assert_eq!(cfg.max_sessions, defaults.max_sessions);
-        assert_eq!(cfg.security_enabled, defaults.security_enabled);
+        // Except the login: a value nobody can read asks for it.
+        assert!(cfg.security_enabled);
         // Malformed legacy `serial_*` keys must still fall back to defaults
         // even though the migration path picks them up for Port A.
         assert_eq!(cfg.serial_a.baud, defaults.serial_a.baud);

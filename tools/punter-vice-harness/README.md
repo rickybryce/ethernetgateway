@@ -74,7 +74,7 @@ You can also run the pieces separately (in order): `./start-gateway.sh`,
 ## Troubleshooting
 
 - **Garbled at the first `0xFF`:** IAC escaping didn't engage — toggle it with
-  `X` in the gateway's transfer menu and retry.
+  `I` in the gateway's transfer menu and retry.
 - **Can't dial:** confirm tcpser is up (`ss -ltn | grep 25232`) and the VICE
   ACIA base matches the NovaTerm disk variant.
 - **Speed:** start at 2400 baud; raise NovaTerm's SwiftLink baud and

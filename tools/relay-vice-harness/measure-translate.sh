@@ -9,7 +9,8 @@
 set -u
 export SSH_AUTH_SOCK=/run/user/1000/keyring/ssh
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
-SLAVE=192.168.1.141
+# Exported, so the sweep below runs on the machine this script just set up.
+export SLAVE="${SLAVE:-192.168.1.64}"
 CONF=/home/ricky/relay-vice/run/ethernetgateway-data/egateway.conf
 
 # A `sed -i` that matches nothing succeeds, so the old version could announce a
