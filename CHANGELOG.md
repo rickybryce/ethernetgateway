@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Restart or reload after a save that failed:** settings the disk refused are
+  kept, and written again if the file can be. The restart read the older file
+  and dropped them, a login just switched on included. A hand edit made to the
+  file in between still counts.
+- Security: `serde_json` 1.0.157 (RUSTSEC-2026-0649, 0650, 0659) and `p521`
+  0.14.1 (RUSTSEC-2026-0662); `rustix`, `chrono`, `serde`, `zvariant` and others
+  move off unsound, withdrawn or older versions. The waiver for the `rsa` timing
+  advisory (RUSTSEC-2023-0071) is gone: 0.10.0 has the fix.
 - **Modem emulator, serial and CP/M:** when the far end hangs up on a call held
   by `+++`, the modem says `NO CARRIER` by itself, drops DCD under `&C1` and
   frees the line, as a Hayes modem does. The port stayed busy until an `ATH`.
