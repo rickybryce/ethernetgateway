@@ -134,7 +134,6 @@ BOPEN   EQU     15              ; open file
 BCLOSE  EQU     16              ; close file
 BSETDMA EQU     26              ; set the DMA (record buffer) address
 BWRRAN  EQU     34              ; write random record
-BRDBUF  EQU     10              ; read console buffer (a line)
 BDELET  EQU     19              ; delete file
 BREADS  EQU     20              ; read sequential record
 BWRITS  EQU     21              ; write sequential record
@@ -171,16 +170,15 @@ XSHORT  EQU     1               ; inter-byte wait, in XGETB passes
 XLONG   EQU     6               ; wait for a block / handshake
 
 ;-----------------------------------------------------------------------
-; Port kinds.  Only SIO is implemented in phase 1; the rest are listed
-; here because the settings block records the kind numerically and the
-; numbering must not shift when they arrive.
+; Port kinds.  The settings block records the kind as this number, so the
+; numbering must not shift.
 ;-----------------------------------------------------------------------
 PKNONE  EQU     0               ; nothing selected
 PKSIO   EQU     1               ; Z80 SIO/2
-PKACIA  EQU     2               ; 6850 ACIA        (phase 2)
-PKHBIO  EQU     3               ; RomWBW HBIOS     (phase 2)
-PKASCI  EQU     4               ; Z180 ASCI        (phase 2)
-PKAUX   EQU     5               ; CP/M BDOS AUX    (phase 2)
+PKACIA  EQU     2               ; 6850 ACIA
+PKHBIO  EQU     3               ; RomWBW HBIOS
+PKASCI  EQU     4               ; Z180 ASCI
+PKAUX   EQU     5               ; CP/M BDOS AUX
 PKS88   EQU     6               ; Altair 88-SIO (the original MITS board)
 
 ; Build identity lives in MVER, in the strings, and nowhere else - a
@@ -1941,8 +1939,10 @@ XSLOOP: CALL    XCHKAB          ; a keypress can stop this
         LD      DE,XFCB
         LD      C,BREADS
         CALL    BDOS
-        OR      A
-        JP      NZ,XSDONE       ; no more records: end of file
+        CP      1
+        JP      Z,XSDONE        ; no more records: end of file
+        JP      NC,XSRDER       ; anything else (CP/M 3: disk changed, bad
+                                ; FCB) is not the end: "Sent." would be a lie
         LD      A,XRETRY
         LD      (XCNT),A
         LD      A,XNOISE        ; ...and a fresh junk budget, which the
@@ -1953,6 +1953,9 @@ XSLOOP: CALL    XCHKAB          ; a keypress can stop this
                                 ; could fail an upload on its 255th one with
                                 ; every block acknowledged.
 XSBLK:  CALL    XBLKSN          ; put the block on the wire
+        LD      A,(PDEAD)       ; the port stopped taking characters
+        OR      A
+        JP      NZ,XFAIL
 XSWAIT: LD      A,XLONG
         LD      (XTMO),A
         CALL    XGETB
@@ -1987,6 +1990,12 @@ XSNEXT: LD      A,'.'
         INC     (HL)            ; block numbers wrap at 256, as they must
         JP      XSLOOP
 
+XSRDER: CALL    XCANC
+        CALL    RSTDMA
+        CALL    CRLF
+        LD      HL,MXRDER
+        JP      PSTR
+
 ;--- end of file: EOT until acknowledged, then tidy up ---
 XSDONE: LD      A,XRETRY
         LD      (XCNT),A
@@ -2020,14 +2029,25 @@ XSOK:   LD      DE,XFCB
 
 ;-----------------------------------------------------------------------
 ; XBLKSN - send the block in XBUF: header, 128 bytes, then the check.
+; Stops early once PDEAD is set: each byte to a dead port waits out PSEND's
+; whole bound, which made one block half an hour with ^C unread.
 ;-----------------------------------------------------------------------
 XBLKSN: LD      A,SOH
         CALL    PSEND
+        LD      A,(PDEAD)
+        OR      A
+        RET     NZ
         LD      A,(XBLK)
         CALL    PSEND
+        LD      A,(PDEAD)
+        OR      A
+        RET     NZ
         LD      A,(XBLK)
         CPL                     ; the header carries the block number twice,
         CALL    PSEND           ; the second time inverted
+        LD      A,(PDEAD)
+        OR      A
+        RET     NZ
         LD      HL,0            ; CRC accumulator
         LD      (XCRC),HL
         XOR     A
@@ -2036,6 +2056,9 @@ XBLKSN: LD      A,SOH
         LD      B,128
 XBLKS1: LD      A,(HL)
         CALL    PSEND
+        LD      A,(PDEAD)
+        OR      A
+        RET     NZ
         LD      A,(HL)
         CALL    XACCUM          ; fold the byte into both checks
         INC     HL
@@ -2069,8 +2092,27 @@ XRECV:  CALL    XREADY
         LD      DE,XFCB         ; refuse to clobber silently
         LD      C,BSEARF
         CALL    BDOS
-        INC     A
+        LD      (XSAVA),A
+        ; Writing to a read-only file or disk warm-boots out of the program
+        ; (see SAVCFG), so ask first.  After the search, which is what finds
+        ; that a disk was changed and marks it read-only.
+        LD      A,(XFCB)
+        CALL    RODRV
+        JP      NZ,XRECRO
+        LD      A,(XSAVA)       ; which of the sector's 4 entries: 0FFH, none
+        CP      0FFH
         JP      Z,XRECV1
+        ADD     A,A
+        ADD     A,A
+        ADD     A,A
+        ADD     A,A
+        ADD     A,A             ; 32 bytes each
+        ADD     A,80H+9         ; in the default DMA; t1' is its R/O bit
+        LD      L,A
+        LD      H,0
+        LD      A,(HL)
+        AND     80H
+        JP      NZ,XRECRO
         LD      HL,MXEXIST
         CALL    PSTR
         CALL    CIN
@@ -2092,6 +2134,8 @@ XRECV1: LD      DE,XFCB
         LD      HL,MXNOMK       ; directory full, or a bad name
         CALL    PSTR
         RET
+XRECRO: LD      HL,MXRO
+        JP      PSTR
 XRECV2: XOR     A
         LD      (XEOTN),A       ; no EOT seen yet
         LD      (XRGOT1),A      ; nor any block
@@ -2280,13 +2324,15 @@ XREOT:  LD      A,(XRGOT1)      ; before any block an EOT is noise: NAKing
         LD      A,NAK
         CALL    PSEND
         JP      XRWAIT
-XRDONE: LD      A,ACK
+XRDONE: LD      DE,XFCB         ; close first: the sender takes the ACK as
+        LD      C,BCLOSE        ; delivered, and a failed close loses the
+        CALL    BDOS            ; last extent
+        INC     A
+        JP      Z,XRDISK
+        LD      A,ACK
         CALL    PSEND
         XOR     A
         LD      (XRXACT),A      ; complete: it is a real file now
-        LD      DE,XFCB
-        LD      C,BCLOSE
-        CALL    BDOS
         CALL    RSTDMA
         CALL    CRLF
         LD      HL,MXRECVD
@@ -2892,7 +2938,10 @@ XRDY1: CALL   CRLF
 ; how XMODEM says "stop"; one can be line noise, which is why the
 ; protocol asks for two and why we send two.
 ;-----------------------------------------------------------------------
-XCANC:  LD      A,CAN
+XCANC:  LD      A,(PDEAD)       ; nothing gets through a dead port, and each
+        OR      A               ; try waits out PSEND's whole bound
+        RET     NZ
+        LD      A,CAN
         CALL    PSEND
         LD      A,CAN
         JP      PSEND
@@ -2914,6 +2963,13 @@ XSCRAP: LD      A,(XRXACT)
         RET     Z               ; no download in progress: nothing to undo
         XOR     A
         LD      (XRXACT),A
+        LD      DE,XFCB         ; close first: BDELET frees only the blocks in
+        LD      C,BCLOSE        ; the directory, not the open extent's
+        CALL    BDOS
+        LD      A,(XFCB)        ; a disk changed under us is read-only by now,
+        CALL    RODRV           ; and deleting on it would leave the program
+        LD      HL,MXNODL
+        JP      NZ,PSTR
         LD      DE,XFCB
         LD      C,BDELET
         CALL    BDOS
@@ -2933,7 +2989,7 @@ XFAIL:  CALL    XCANC
         LD      HL,MXFAIL
         CALL    PSTR
         JP      XSCRAP
-XFAILP: LD      HL,MDEAD        ; then give the port diagnosis, not a vague
+XFAILP: LD      HL,MXDEAD       ; then give the port diagnosis, not a vague
         CALL    PSTR            ; "the other end stopped answering"
         CALL    SHPORT
         LD      HL,MDEAD2
@@ -2943,7 +2999,8 @@ XFAILP: LD      HL,MDEAD        ; then give the port diagnosis, not a vague
 ;-----------------------------------------------------------------------
 ; XCHKAB - has the user asked to stop?  Carry set if so.
 ;
-; Checked once per block rather than per byte: a block is milliseconds of
+; Checked once per block, and in XGETB's waits, rather than per byte: a
+; block is milliseconds of
 ; work, and this way the cost is nothing while the transfer still answers
 ; a keypress.  Without it, a transfer whose peer has walked away can only
 ; be waited out through every retry - which is the one moment a person is
@@ -2990,40 +3047,57 @@ XUSER:  CALL    XCANC
 ; pads the name and type with spaces the way CP/M expects.  Carry set if
 ; the user typed nothing, so RETURN always means "never mind".
 ;
-; XFN4 checks B before reading, and that check is load-bearing.  BDOS 10
-; reports how many characters were typed but leaves the rest of the buffer
-; holding the PREVIOUS line, so reading one byte past the count reads the
-; last prompt's text.  A name longer than eight characters that ends in a
-; dot ("LONGFILENAME.") consumed its dot in the skip-to-the-dot loop and
-; arrived here with B at zero; the stale byte was then tested as the
-; separator, and if it happened to be a dot, B went 0 -> 0FFH and the type
-; field was filled from whatever the user typed last.  Demonstrated: typing
-; "ABCDEFGHIJKLM.TXT" and then "LONGFILENAME." opened LONGFILE.TXT - a file
-; the user never named.  Bounded (three bytes into an FCB field that is
-; three bytes long, so nothing was corrupted) but wrong, and on a download
-; it would have offered to overwrite the wrong file.
+; Reads the keys itself.  BDOS 10 takes a ^C typed first as a warm boot, so
+; the cancel the help promises left the program, with the call still up and
+; unsaved settings gone.
+;
+; XFN4 checks B before reading, and that check is load-bearing: the buffer
+; past the count still holds the PREVIOUS name, and reading one byte too far
+; once opened a file the user never named.
 ;-----------------------------------------------------------------------
-XFNAME: LD      A,20            ; room for drive + 8.3 + slack
-        LD      (XLINE),A
-        LD      DE,XLINE
-        LD      C,BRDBUF
-        CALL    BDOS
+XFNAME: LD      HL,XLINE+2
+        LD      B,0             ; characters so far
+XFNK:   CALL    CIN
+        CP      03H             ; ^C anywhere in the line cancels
+        JP      Z,XFNKC
+        CP      CR
+        JP      Z,XFNKD
+        CP      BS
+        JP      Z,XFNKB
+        CP      7FH
+        JP      Z,XFNKB
+        CP      ' '
+        JP      C,XFNK          ; no other control character is in a name
+        LD      C,A
+        LD      A,B
+        CP      20              ; room for drive + 8.3 + slack
+        JP      NC,XFNK
+        LD      A,C
+        LD      (HL),A
+        INC     HL
+        INC     B
+        CALL    COUT
+        JP      XFNK
+XFNKB:  LD      A,B
+        OR      A
+        JP      Z,XFNK
+        DEC     B
+        DEC     HL
+        LD      A,BS
+        CALL    COUT
+        LD      A,' '
+        CALL    COUT
+        LD      A,BS
+        CALL    COUT
+        JP      XFNK
+XFNKC:  CALL    CRLF
+        JP      XFNBAD
+XFNKD:  LD      A,B
+        LD      (XLINE+1),A
         CALL    CRLF
         LD      A,(XLINE+1)     ; how many characters were typed
         OR      A
         JP      Z,XFNBAD        ; bare RETURN: never mind
-        LD      B,A
-        LD      HL,XLINE+2
-        ; ^C anywhere in the line cancels as well.  A user who has thought
-        ; better of a transfer reaches for ^C, not RETURN, and without this the
-        ; 03H is taken as part of a filename - opening some other file, or
-        ; creating one with a control character in its name.
-XFNCC:  LD      A,(HL)
-        CP      03H
-        JP      Z,XFNBAD
-        INC     HL
-        DEC     B
-        JP      NZ,XFNCC
         LD      A,(XLINE+1)     ; rewind for the parse proper
         LD      B,A
         LD      HL,XLINE+2
@@ -3214,30 +3288,8 @@ SAVCFG: LD      DE,CFGFCB
         LD      A,(CFGFCB+9)
         AND     80H
         JP      NZ,SAVRO
-        LD      A,(CFGFCB)      ; the drive: 0 means the current one
-        OR      A
-        JP      NZ,SAVDR
-        LD      C,25            ; BDOS 25: current drive, 0 = A:
-        CALL    BDOS
-        INC     A
-SAVDR:  DEC     A               ; 0 = A:
-        PUSH    AF
-        LD      C,29            ; BDOS 29: the R/O vector, in HL
-        CALL    BDOS
-        EX      DE,HL
-        POP     AF
-        LD      HL,1            ; this drive's bit
-SAVDR1: OR      A
-        JP      Z,SAVDR2
-        ADD     HL,HL
-        DEC     A
-        JP      SAVDR1
-SAVDR2: LD      A,H
-        AND     D
-        LD      B,A
-        LD      A,L
-        AND     E
-        OR      B
+        LD      A,(CFGFCB)
+        CALL    RODRV
         JP      NZ,SAVRO
         LD      A,CFGREC        ; which record the block sits in
         LD      (CFGFCB+33),A   ; random-record number, low byte
@@ -3272,6 +3324,34 @@ SAVERR: CALL    RSTDMA
         CALL    CRLF
         LD      HL,MSAVERR
         CALL    PSTR
+        RET
+
+;-----------------------------------------------------------------------
+; RODRV - is a drive read-only?  A = the drive as an FCB holds it, 0 for the
+; current one.  NZ if CP/M has it marked so.
+RODRV:  OR      A
+        JP      NZ,RODR1
+        LD      C,25            ; BDOS 25: current drive, 0 = A:
+        CALL    BDOS
+        INC     A
+RODR1:  DEC     A               ; 0 = A:
+        PUSH    AF
+        LD      C,29            ; BDOS 29: the R/O vector, in HL
+        CALL    BDOS
+        EX      DE,HL
+        POP     AF
+        LD      HL,1            ; this drive's bit
+RODR2:  OR      A
+        JP      Z,RODR3
+        ADD     HL,HL
+        DEC     A
+        JP      RODR2
+RODR3:  LD      A,H
+        AND     D
+        LD      B,A
+        LD      A,L
+        AND     E
+        OR      B
         RET
 
 ;-----------------------------------------------------------------------
@@ -4226,6 +4306,11 @@ SCPAUX: LD      A,PKAUX
 PDONE:  CALL    XDIRTS          ; the port changed but is not on disk yet
         XOR     A
         LD      (PSGONE),A      ; a port has been chosen: the notice is done
+        LD      (CALLST),A      ; what the last port's modem said is not true
+        LD      (ATPEND),A      ; of this one: X must ask, not skip the
+        LD      (CTTST),A       ; hang-up
+        DEC     A
+        LD      (CTLEN),A
         CALL    PORTST
         CALL    CRLF
         LD      HL,MPSET
@@ -5099,7 +5184,7 @@ SCHELP: CALL    CLS
 ;=======================================================================
 MTITLE: DB      'Ethernet Gateway Terminal',CR,LF,0
 MRULE:  DB      '-------------------------',CR,LF,0
-MVER:   DB      'EGT8080 v0.7  CP/M 2.2 / CP/M 3  8080',CR,LF,0
+MVER:   DB      'EGT8080 v0.8  CP/M 2.2 / CP/M 3  8080',CR,LF,0
 
 MPORT:  DB      'Port: ',0
 MMKEY:  DB      'Keys: ',0
@@ -5379,9 +5464,15 @@ MXRECVD: DB     'Received.',CR,LF,0
 MXFAIL: DB      'Transfer failed - the other end stopped answering.',CR,LF,0
 MXCAN:  DB      'The other end cancelled the transfer.',CR,LF,0
 MXSCRAP: DB     'The incomplete file has been deleted.',CR,LF,0
+MXNODL: DB      'The disk was changed or is read-only: the',CR,LF
+        DB      'incomplete file was not deleted.',CR,LF,0
+MXDEAD: DB      'Transfer stopped: the port is not taking',CR,LF
+        DB      'characters.  Selected port is ',0
 MXUSER: DB      'Stopped at this end.',CR,LF,0
 MXBACK: DB      'Back in the session - press a key if the far end',CR,LF
         DB      'is waiting for one.',CR,LF,0
+MXRO:   DB      CR,LF,'That file or disk is read-only - nothing done.',CR,LF,0
+MXRDER: DB      'Disk read error - transfer stopped.',CR,LF,0
 MXDISK: DB      'Disk full or write failed - transfer stopped.',CR,LF,0
 
 MUNSAVE: DB    '  (changed - press V to keep it for next time)',CR,LF,0
@@ -5517,6 +5608,7 @@ FSTATE: DB      0               ; inbound escape-sequence state
 FU8N:   DB      0               ; ...its UTF-8 bytes owed (FUTF8: HL+1)
 ESTATE: DB      0               ; local-echo escape-sequence state
 EU8N:   DB      0               ; ...and the echo stream's
+XSAVA:  DB      0               ; BDOS 17's answer, across RODRV
 SENDCH: DB      0               ; byte in flight in PSEND
 PTRIES: DB      0               ; PSEND give-up counter
 PDEAD:  DB      0               ; set when the transmitter never freed

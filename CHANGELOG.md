@@ -9,6 +9,81 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Restart or reload after a save that failed:** settings the disk refused are
+  kept, and written again if the file can be. The restart read the older file
+  and dropped them, a login just switched on included. A hand edit made to the
+  file in between still counts.
+- Security: `serde_json` 1.0.157 (RUSTSEC-2026-0649, 0650, 0659) and `p521`
+  0.14.1 (RUSTSEC-2026-0662); `rustix`, `chrono`, `serde`, `zvariant` and others
+  move off unsound, withdrawn or older versions. The waiver for the `rsa` timing
+  advisory (RUSTSEC-2023-0071) is gone: 0.10.0 has the fix.
+- **Modem emulator, serial and CP/M:** when the far end hangs up on a call held
+  by `+++`, the modem says `NO CARRIER` by itself, drops DCD under `&C1` and
+  frees the line, as a Hayes modem does. The port stayed busy until an `ATH`.
+  If the call is still up, `ATO` first shows what came in meanwhile.
+- **CP/M emulator:** BDOS 6 with `E = FFh` returns 0 at once when no key is
+  waiting, as CP/M 2.2 does. It waited for a key, which stopped programs that
+  look for one while doing something else.
+- **Web page Save** writes only what was edited on the page. A page left open
+  put back every setting changed since from telnet, the desktop or `AT&W`.
+- **Transfers:** the files of one batch may come to 64 MB in all. A batch over
+  that is stopped and the files already received are kept.
+- **Desktop window:** the disk screen's "Enable and Restart" also saves the
+  other unsaved changes, which were lost; the setup wizard warns that the
+  Kermit server asks for no login.
+- **Kermit upload (menu):** when one file of a batch fails, the files before
+  it are saved. The sender had been told they arrived, and they were thrown
+  away. Two files whose names convert to one are both kept, the second
+  numbered.
+- **XMODEM / YMODEM receive:** stray bytes before the transfer no longer use
+  up the start attempts; the checksum fallback comes at two thirds of the wait
+  whatever the retry interval; a YMODEM block 0 whose header is damaged is
+  asked for again (the name and the rest of the batch used to be lost); one
+  damaged block 0 draws one request, not two.
+- **Configuration:** the desktop Save writes only what was edited there, and
+  keeps changes made meanwhile from telnet, the web page or `AT&W`. A config
+  file deleted while the gateway runs is written again from the running
+  settings instead of the defaults, and a change that could not be written is
+  kept by the next save. `yes`, `on` and `1` are read as true;
+  `security_enabled` with any other word requires the login. A save the disk
+  refused says so on the web page, and does not restart.
+- **Desktop Save and Restart:** a save the disk refused no longer restarts the
+  gateway, which came back with the old settings. The web page does the same.
+- **CP/M virtual modem:** commands of other modems such as `AT\Q1` change
+  nothing, as on the serial ports; `\Q1` used to silence the result codes.
+- **Desktop window:** a password pasted with the mouse no longer keeps the
+  line ending it was copied with; a number out of range is reported in the log
+  and the box goes back; the wizard refuses a baud rate under 300, and says
+  that the web page asks for no password when Require login is off.
+- **Serial ports:** a change stored by a plain Save is applied by the next
+  serial Save, and the web page asks first when that would cut somebody off.
+  A slave's console or modem port starts relaying as soon as its master is
+  set, without a restart.
+- **Modem emulator (serial ports):** `AT&FE0` and `ATZE0` leave echo off; `AT&F0` resets;
+  commands of other modems such as `AT\Q1` and `AT%E0` are accepted as one
+  command and change nothing; the LF of a CR LF that dials is not passed to
+  the call (it answered the menu's BACKSPACE question); a caller who hangs up
+  stops the ringing at once, and a mistyped `ATA` can be corrected; a key, a
+  restart or a shutdown ends a dial's commas and its name lookup.
+- **CP/M emulator:** a program that ends on `HALT` no longer stops the next
+  one. A booted machine that has stopped for good no longer uses a full
+  processor, it ends at shutdown, and disk changes that could not be saved are
+  reported on the screen.
+- **CP/M mounts:** turning CP/M off and on again restores them. An image with
+  a comma in its name is refused, because the mount was lost at the next start.
+- **Web page:** a browser that stops reading is let go after 30 seconds; keys
+  typed on the disk screen arrive in order.
+- **Telnet settings:** the three security questions fit a C64 screen; `-`
+  makes a setting blank; the login switch and the connection limit say they
+  apply from the next connection, which they always did; a value that was
+  refused is not reported as updated.
+- **EGT80 / EGT8080 v0.8:** an upload to a port that has stopped ends with a
+  message instead of running on for many minutes; a download onto a read-only
+  file or disk is refused instead of leaving the program; `^C` as the first
+  key at the filename prompt cancels; a failed close is reported; a deleted
+  partial download gives back all its space; choosing another port no longer
+  carries over what the last port's modem said. Copies already in place are
+  not replaced: fetch the new ones to have this.
 - **Relay, two gateways behind one address:** when two slaves at one IP (a
   site behind NAT, or two instances on one host) both offered the same port
   -- most often `CPM` -- each registration replaced the other's, for ever,

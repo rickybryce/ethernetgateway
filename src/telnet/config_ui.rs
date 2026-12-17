@@ -303,7 +303,7 @@ impl TelnetSession {
             .await?;
             self.send_line(&format!(
                 "  Homepage:     {}",
-                self.amber(&cfg.browser_homepage)
+                self.amber(&truncate_to_width(&cfg.browser_homepage, w))
             ))
             .await?;
             // Truncate the location to what fits on one line — a saved value
@@ -369,7 +369,7 @@ impl TelnetSession {
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Set AI model (blank = default)",
+                "  {}  Set AI model",
                 self.cyan("M")
             ))
             .await?;
@@ -549,6 +549,7 @@ impl TelnetSession {
         label: &str,
         current_display: &str,
         is_secret: bool,
+        clearable: bool,
     ) -> Result<Option<String>, std::io::Error> {
         // Its own screen, with a heading.  This used to print underneath
         // whichever menu called it — and every one of those menus is at or near
@@ -574,6 +575,10 @@ impl TelnetSession {
         // "New value" rather than "New <label>": the heading has already said
         // which field this is, and the label reads badly folded to lower case
         // when it contains an acronym ("new groq api key").
+        if clearable {
+            self.send_line(&format!("  {}", self.dim("RETURN keeps it, - makes it blank.")))
+                .await?;
+        }
         self.send(&format!("  {}", self.cyan("New value: "))).await?;
         self.flush().await?;
 
@@ -604,6 +609,17 @@ impl TelnetSession {
         Ok(())
     }
 
+    /// Settings `-` makes blank at [`Self::other_set_field`].
+    const CLEARED_BY_DASH: [&str; 7] = [
+        "groq_api_key",
+        "ai_model",
+        "browser_homepage",
+        "weather_location",
+        "log_file",
+        "cpm_emu_s_regs",
+        "slave_master_host",
+    ];
+
     pub(in crate::telnet) async fn other_set_field(
         &mut self,
         label: &str,
@@ -611,9 +627,17 @@ impl TelnetSession {
         current_display: &str,
         is_secret: bool,
     ) -> Result<bool, std::io::Error> {
-        let Some(v) = self.other_prompt_value(label, current_display, is_secret).await? else {
+        let Some(v) = self.other_prompt_value(label, current_display, is_secret, Self::CLEARED_BY_DASH.contains(&key)).await? else {
             return Ok(false);
         };
+        // RETURN keeps the value, so blank needs a key of its own: `-`, as at
+        // the FTP passive-ports prompt.  These are the settings where blank
+        // means something (off, the default, this computer alone).
+        let v = if v.trim() == "-" && Self::CLEARED_BY_DASH.contains(&key) { String::new() } else { v };
+        if key == "cpm_emu_max_minstr" && !v.trim().parse::<u64>().is_ok_and(|n| n >= 1) {
+            self.show_error("Enter a whole number, 1 or more.").await?;
+            return Ok(false);
+        }
         // An address is taken as the browser's URL prompt takes it: the bytes
         // typed (`typed_url`), so a homepage set here goes to its server as
         // the same address typed at G does.
@@ -646,7 +670,7 @@ impl TelnetSession {
         if petscii {
             &[
                 "  A  Groq API key for AI Chat",
-                "     (get one free at groq.com)",
+                "  M  AI model (- for the default)",
                 "  B  Default homepage URL for",
                 "     the built-in web browser",
                 "  W  Weather location (city or",
@@ -666,7 +690,7 @@ impl TelnetSession {
             &[
                 "  A  Groq API key for AI Chat (get one",
                 "     free at console.groq.com)",
-                "  M  Groq model AI Chat asks (blank =",
+                "  M  Groq model AI Chat asks (- for the",
                 "     default; they retire old ones)",
                 "  B  Default homepage URL for the",
                 "     built-in web browser",
@@ -1241,7 +1265,7 @@ impl TelnetSession {
                 "c" => set("cpm_emu_dcd_mode", ((m.dcd_mode + 1) % 2).to_string()).await,
                 "s" => {
                     self.other_set_field(
-                        "S-registers S0..S27 (blank = power-on)",
+                        "S-registers S0..S27",
                         "cpm_emu_s_regs",
                         &m.s_regs,
                         false,
@@ -1568,6 +1592,10 @@ impl TelnetSession {
         };
         let name = typed.trim().to_string();
         if name.is_empty() {
+            return Ok(());
+        }
+        if !crate::cpm::image::is_safe_image_name(&name) {
+            self.show_error("That is not a valid image name.").await?;
             return Ok(());
         }
         // The folder is read off the runtime: this is a directory scan, and the
@@ -2290,7 +2318,7 @@ impl TelnetSession {
                     })
                     .await
                     .ok();
-                    self.config_restart_notice().await?;
+                    self.config_next_connection_notice().await?;
                 }
                 "u" => {
                     self.security_set_field("Username", "username", &cfg.username, false).await?;
@@ -2426,6 +2454,7 @@ impl TelnetSession {
                 "  Configure login security.",
                 "",
                 "  Menu items:",
+                "  G  Allow or block the router",
                 "  L  Toggle login requirement",
                 "  U  Set the login username",
                 "  P  Set the login password",
@@ -2442,9 +2471,9 @@ impl TelnetSession {
                 "  Only private-range IPs can",
                 "  connect (RFC 1918, loopback,",
                 "  link-local, IPv6 unique-local).",
-                "  Public IPs are refused, and",
-                "  gateway addresses (*.*.*.1)",
-                "  are rejected defensively.",
+                "  Public IPs are refused, and so",
+                "  is this network's router when G",
+                "  blocks it.",
                 "",
                 "  When security is ON:",
                 "  Any IP may connect, but must",
@@ -2456,14 +2485,15 @@ impl TelnetSession {
                 "  in cleartext. Use SSH for any",
                 "  non-local access.",
                 "",
-                "  Changes are saved immediately",
-                "  but require a server restart.",
+                "  Changes apply from the next",
+                "  connection; no restart needed.",
             ]
         } else {
             &[
                 "  Configure login security.",
                 "",
                 "  Menu items:",
+                "  G  Allow or block this network's router",
                 "  L  Toggle whether a login is required",
                 "  U  Set the login username",
                 "  P  Set the login password",
@@ -2481,9 +2511,9 @@ impl TelnetSession {
                 "  loopback 127.0.0.0/8, link-local",
                 "  169.254.0.0/16, IPv6 ::1, fe80::/10,",
                 "  and fd00::/8). Public IPs get a refusal",
-                "  message, and gateway addresses (those",
-                "  ending in .1) are rejected to guard",
-                "  against accidental router exposure.",
+                "  message, and so does this network's router",
+                "  when G blocks it, to guard against",
+                "  accidental router exposure.",
                 "",
                 "  When security is ON:",
                 "  Any IP may connect but must authenticate.",
@@ -2497,8 +2527,8 @@ impl TelnetSession {
                 "  non-local access, use the SSH interface",
                 "  instead (Configuration > Server > S).",
                 "",
-                "  Changes are saved immediately but",
-                "  require a server restart to take effect.",
+                "  Changes apply from the next connection;",
+                "  no restart is needed.",
             ]
         }
     }
@@ -3206,10 +3236,18 @@ impl TelnetSession {
                             false,
                         )
                         .await?;
-                        // `other_set_field` confirms the save itself. Nothing
-                        // more to say: a relaying port's registration
-                        // fingerprint includes the master's address and user,
-                        // so it re-registers within a second -- no restart.
+                        // `other_set_field` confirms the save itself. A relaying
+                        // port re-registers within a second by itself; a
+                        // Kermit port that was serving locally, because no
+                        // master was set, has to change over.
+                        let after = config::get_config();
+                        for id in config::SERIAL_PORT_IDS {
+                            if crate::serial::kermit_relayed_to_master(&cfg, id)
+                                != crate::serial::kermit_relayed_to_master(&after, id)
+                            {
+                                crate::serial::restart_serial(id);
+                            }
+                        }
                     }
                 }
                 "p" => {
@@ -3261,7 +3299,7 @@ impl TelnetSession {
                             &cfg.slave_master_password,
                         );
                         if let Some(v) = self
-                            .other_prompt_value("Master pass", state.label(), true)
+                            .other_prompt_value("Master pass", state.label(), true, false)
                             .await?
                         {
                             // The letters typed, as every password now is
@@ -3353,85 +3391,7 @@ impl TelnetSession {
             return Ok(());
         }
 
-        self.clear_screen().await?;
-        let sep = self.separator();
-        self.send_line(&sep).await?;
-        self.send_line(&format!(
-            "  {}",
-            self.yellow("DISABLE IP SAFETY — SECURITY WARNING")
-        ))
-        .await?;
-        self.send_line(&sep).await?;
-        self.send_line("").await?;
-        self.send_line(&format!(
-            "  {}",
-            self.amber("This removes the private-IP allowlist.")
-        ))
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  When Require Login is off, the telnet listener",
-        )
-        .await?;
-        self.send_line(
-            "  normally accepts only private/loopback/link-local",
-        )
-        .await?;
-        self.send_line(
-            "  addresses, and rejects gateway-style *.*.*.1",
-        )
-        .await?;
-        self.send_line(
-            "  addresses. That allowlist is the only thing",
-        )
-        .await?;
-        self.send_line(
-            "  standing between a public IP and an unauthenticated",
-        )
-        .await?;
-        self.send_line("  session.").await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  Disabling it accepts every source IP. Anyone who",
-        )
-        .await?;
-        self.send_line(
-            "  can reach your telnet port will be able to connect.",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  Disable only when a firewall, VPN, or other network",
-        )
-        .await?;
-        self.send_line(
-            "  control sits in front of the listener, or when you",
-        )
-        .await?;
-        self.send_line(
-            "  are about to enable Require Login. The change takes",
-        )
-        .await?;
-        self.send_line(
-            "  effect on the next inbound connection.",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send(&format!(
-            "  Disable IP safety? ({}/{}): ",
-            self.cyan("Y"),
-            self.cyan("N")
-        ))
-        .await?;
-        self.flush().await?;
-
-        let answer = self.get_menu_input(false).await?;
-        let confirmed = matches!(
-            answer.as_deref().map(|s| s.trim()),
-            Some("y") | Some("Y")
-        );
-
-        self.send_line("").await?;
+        let confirmed = self.confirm_security_warning("disable_ip_safety", "Disable IP safety?").await?;
         if confirmed {
             tokio::task::spawn_blocking(move || {
                 config::update_config_value("disable_ip_safety", "true");
@@ -3483,72 +3443,7 @@ impl TelnetSession {
             return Ok(());
         }
 
-        self.clear_screen().await?;
-        let sep = self.separator();
-        self.send_line(&sep).await?;
-        self.send_line(&format!(
-            "  {}",
-            self.yellow("ENABLE KERMIT SERVER — SECURITY WARNING")
-        ))
-        .await?;
-        self.send_line(&sep).await?;
-        self.send_line("").await?;
-        self.send_line(&format!(
-            "  {}",
-            self.amber("This bypasses ALL gateway security.")
-        ))
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  When enabled, the gateway opens a dedicated TCP",
-        )
-        .await?;
-        self.send_line(
-            "  listener that drops every accepted connection",
-        )
-        .await?;
-        self.send_line(
-            "  straight into Kermit server mode — no telnet menu,",
-        )
-        .await?;
-        self.send_line(
-            "  no username, no password, no private-IP filter.",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  Anyone who can reach the listener can read and",
-        )
-        .await?;
-        self.send_line(
-            "  write files in your transfer directory.",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  Enable only when the network path is trusted",
-        )
-        .await?;
-        self.send_line(
-            "  (LAN you control, isolated lab, single-user setup).",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send(&format!(
-            "  Enable Kermit server? ({}/{}): ",
-            self.cyan("Y"),
-            self.cyan("N")
-        ))
-        .await?;
-        self.flush().await?;
-
-        let answer = self.get_menu_input(false).await?;
-        let confirmed = matches!(
-            answer.as_deref().map(|s| s.trim()),
-            Some("y") | Some("Y")
-        );
-
-        self.send_line("").await?;
+        let confirmed = self.confirm_security_warning("kermit_server_enabled", "Enable Kermit server?").await?;
         if confirmed {
             if let Some(clash) = self.config_save_listener("kermit_server_enabled", "true").await? {
                 // On a screen of its own: under the warning above it would run
@@ -4220,7 +4115,8 @@ impl TelnetSession {
         };
 
         if let Ok(v) = input.parse::<u64>() {
-            if v >= min {
+            // `conn_rate_max` is a u32, and a larger one was not stored.
+            if v >= min && (key != "conn_rate_max" || v <= u64::from(u32::MAX)) {
                 let k = key.to_string();
                 let val = v.to_string();
                 tokio::task::spawn_blocking(move || {
@@ -4228,7 +4124,13 @@ impl TelnetSession {
                 })
                 .await
                 .ok();
-                self.config_restart_notice().await?;
+                // The rate limit is read at each connection; the others are
+                // taken once, at start-up.
+                if key.starts_with("conn_rate_") {
+                    self.config_next_connection_notice().await?;
+                } else {
+                    self.config_restart_notice().await?;
+                }
             } else {
                 self.show_error("Value out of range.").await?;
             }
@@ -4236,6 +4138,98 @@ impl TelnetSession {
             self.show_error("Enter a whole number.").await?;
         }
         Ok(())
+    }
+
+    /// For a setting the listeners read at each connection.  Saying it waited
+    /// for a restart left an operator who had turned the login off believing
+    /// the door was still shut.
+    async fn config_next_connection_notice(&mut self) -> Result<(), std::io::Error> {
+        self.send_line("").await?;
+        self.send_line(&format!("  {}", self.yellow("In effect from the next connection."))).await?;
+        self.send_line("").await?;
+        self.send("  Press any key to continue.").await?;
+        self.flush().await?;
+        self.wait_for_key().await?;
+        Ok(())
+    }
+
+    /// The three "this opens a door" questions, as `(title, warning)`.  One
+    /// text for every terminal, so it fits 40 columns and, with the frame
+    /// [`Self::confirm_security_warning`] puts round it, 22 rows: the old
+    /// ones ran to 53 columns, and on a C64 the title and the first warnings
+    /// had scrolled off before the question.
+    pub(in crate::telnet) fn security_warning_lines(key: &str) -> (&'static str, &'static [&'static str]) {
+        match key {
+            "disable_ip_safety" => (
+                "WARNING: DISABLE IP SAFETY",
+                &[
+                    "With Require Login off, only private",
+                    "addresses may connect. That is all",
+                    "that stands between a public IP and",
+                    "a session with no password.",
+                    "",
+                    "Disabled, anyone who can reach your",
+                    "telnet port can connect.",
+                    "",
+                    "Do this only behind a firewall or",
+                    "VPN, or with Require Login on. It",
+                    "applies from the next connection.",
+                ],
+            ),
+            "kermit_server_enabled" => (
+                "WARNING: ENABLE KERMIT SERVER",
+                &[
+                    "This bypasses ALL gateway security.",
+                    "",
+                    "It opens a TCP port of its own that",
+                    "goes straight to Kermit: no menu, no",
+                    "login, no private-address check.",
+                    "",
+                    "Anyone who can reach it can read and",
+                    "write your transfer directory.",
+                    "",
+                    "Enable it only on a network you",
+                    "trust.",
+                ],
+            ),
+            _ => (
+                "WARNING: ENABLE ATDT KERMIT",
+                &[
+                    "This bypasses the login.",
+                    "",
+                    "Anyone at a serial port can dial",
+                    "ATDT KERMIT and reach the Kermit",
+                    "server: no login and no menu.",
+                    "",
+                    "If every caller must log in, leave",
+                    "this OFF and have them use K on the",
+                    "File Transfer menu.",
+                    "",
+                    "Enable it only on a serial line you",
+                    "trust.",
+                ],
+            ),
+        }
+    }
+
+    /// Show a [`Self::security_warning_lines`] screen and ask.
+    async fn confirm_security_warning(&mut self, key: &str, question: &str) -> Result<bool, std::io::Error> {
+        let (title, lines) = Self::security_warning_lines(key);
+        self.clear_screen().await?;
+        let sep = self.separator();
+        self.send_line(&sep).await?;
+        self.send_line(&format!("  {}", self.yellow(title))).await?;
+        self.send_line(&sep).await?;
+        self.send_line("").await?;
+        for line in lines {
+            self.send_line(&format!("  {line}")).await?;
+        }
+        self.send_line("").await?;
+        self.send(&format!("  {question} ({}/{}): ", self.cyan("Y"), self.cyan("N"))).await?;
+        self.flush().await?;
+        let answer = self.get_menu_input(false).await?;
+        self.send_line("").await?;
+        Ok(answer.is_some_and(|a| a.trim().eq_ignore_ascii_case("y")))
     }
 
     pub(in crate::telnet) async fn config_restart_notice(&mut self) -> Result<(), std::io::Error> {
@@ -4496,7 +4490,7 @@ impl TelnetSession {
                 "  I  Toggle IP safety. When ON (default), and",
                 "     login is not required, the telnet listener",
                 "     only accepts private/loopback addresses",
-                "     and rejects *.*.*.1 gateways. When OFF, every",
+                "     (and not a blocked router). When OFF, every",
                 "     source IP is accepted. Takes effect on the",
                 "     next inbound connection (no restart needed).",
                 "  R  Restart the server now",
@@ -4557,9 +4551,10 @@ impl TelnetSession {
             self.send_line(&sep).await?;
             self.send_line("").await?;
 
+            let room = self.confirmation_content_width().saturating_sub("Transfer dir:  ".len() + 1);
             self.send_line(&format!(
                 "  Transfer dir:  {}",
-                self.amber(&cfg.transfer_dir)
+                self.amber(&crate::webbrowser::truncate_path_to_width(&cfg.transfer_dir, room))
             ))
             .await?;
             self.send_line("").await?;
@@ -4648,7 +4643,11 @@ impl TelnetSession {
                     // Persisted immediately, like the other one-key toggles on
                     // the config screens: there is no Save on this menu.
                     let v = (!cfg.place_bundled_terminals).to_string();
-                    config::update_config_value("place_bundled_terminals", &v);
+                    tokio::task::spawn_blocking(move || {
+                        config::update_config_value("place_bundled_terminals", &v);
+                    })
+                    .await
+                    .ok();
                 }
                 "r" => {
                     self.config_restart_server().await?;
@@ -5819,81 +5818,7 @@ impl TelnetSession {
         }
 
         // Enable path — full-screen warning, Y/N prompt.
-        self.clear_screen().await?;
-        let sep = self.separator();
-        self.send_line(&sep).await?;
-        self.send_line(&format!(
-            "  {}",
-            self.yellow("ENABLE ATDT KERMIT — SECURITY WARNING")
-        ))
-        .await?;
-        self.send_line(&sep).await?;
-        self.send_line("").await?;
-        self.send_line(&format!(
-            "  {}",
-            self.amber("This bypasses telnet authentication.")
-        ))
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  When enabled, anyone who can reach a serial port",
-        )
-        .await?;
-        self.send_line(
-            "  can dial ATDT KERMIT and land directly in Kermit",
-        )
-        .await?;
-        self.send_line(
-            "  server mode — no username, no password, no menu.",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  If your gateway has security_enabled = true and you",
-        )
-        .await?;
-        self.send_line(
-            "  need every caller to authenticate, leave this OFF",
-        )
-        .await?;
-        self.send_line(&format!(
-            "  and have callers go via the {} menu's {} entry",
-            self.cyan("File Transfer"),
-            self.cyan("K")
-        ))
-        .await?;
-        self.send_line(&format!(
-            "  (main menu {} then {}) — that path runs the auth",
-            self.cyan("F"),
-            self.cyan("K")
-        ))
-        .await?;
-        self.send_line("  prompt before handing off to Kermit.").await?;
-        self.send_line("").await?;
-        self.send_line(
-            "  Enable only when the serial line itself is trusted",
-        )
-        .await?;
-        self.send_line(
-            "  (private cable, isolated lab, single-user setup).",
-        )
-        .await?;
-        self.send_line("").await?;
-        self.send(&format!(
-            "  Enable ATDT KERMIT? ({}/{}): ",
-            self.cyan("Y"),
-            self.cyan("N")
-        ))
-        .await?;
-        self.flush().await?;
-
-        let answer = self.get_menu_input(false).await?;
-        let confirmed = matches!(
-            answer.as_deref().map(|s| s.trim()),
-            Some("y") | Some("Y")
-        );
-
-        self.send_line("").await?;
+        let confirmed = self.confirm_security_warning("allow_atdt_kermit", "Enable ATDT KERMIT?").await?;
         if confirmed {
             tokio::task::spawn_blocking(move || {
                 config::update_config_value("allow_atdt_kermit", "true");
@@ -6002,7 +5927,8 @@ impl TelnetSession {
                 "  T  Streaming capability",
                 "  A  Attribute-packet capability",
                 "  E  Repeat-count compression",
-                "  I  Telnet IAC escape during transfer",
+                "  I  Idle timeout in seconds (0 = none)",
+                "  G  Wait for the receiver's NAK on download",
                 "  8  8-bit quote: auto / on / off",
                 "  F  Locking-shift (SO/SI) capability for",
                 "     8-bit data over 7-bit links",
@@ -6034,7 +5960,7 @@ impl TelnetSession {
         self.send_line("").await?;
         self.send_line(&format!(
             "  Current directory: {}",
-            self.amber(&truncate_to_width(current, path_w))
+            self.amber(&crate::webbrowser::truncate_path_to_width(current, path_w))
         ))
         .await?;
         self.send("  New directory: ").await?;
@@ -6058,7 +5984,7 @@ impl TelnetSession {
             "  {}",
             self.green(&format!(
                 "Transfer dir set to: {}",
-                truncate_to_width(&input, shown_w)
+                crate::webbrowser::truncate_path_to_width(&input, shown_w)
             ))
         ))
         .await?;

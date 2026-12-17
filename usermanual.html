@@ -1705,7 +1705,7 @@ immediately to running services where possible.
     <dt><span class="kbd">A</span> Add-Ons</dt>
     <dd><em>Offer add-ons</em>, the <em>GUI display</em>, an On switch for each installed add-on, and <span class="kbd">C</span> to check for new ones (&sect;5.7).</dd>
     <dt><span class="kbd">O</span> Other Settings</dt>
-    <dd>The Groq API key, the AI model, browser homepage, weather location and units, verbose transfer logging, the Show-GUI-on-Startup flag, the gateway debug trace, log-file settings and Restart Server.</dd>
+    <dd>The Groq API key, the AI model, browser homepage, weather location and units, verbose transfer logging, the Show-GUI-on-Startup flag, the gateway debug trace, log-file settings and Restart Server. At a prompt for a value, <span class="kbd">RETURN</span> keeps the value and <span class="kbd">-</span> makes it blank.</dd>
     <dt><span class="kbd">R</span> Reset Defaults</dt>
     <dd>Restore every recognised key to its built-in default. Confirms with <em>Y/N</em> first; credentials are reset to <code>admin</code> / <code>changeme</code>, so you'll want to set new ones immediately afterward if security is enabled.</dd>
 </dl>
@@ -2062,12 +2062,12 @@ semantics:
 </p>
 
 <ul>
-    <li><strong>Server: Save and Restart</strong> — persists every field
-        and cycles the gateway through a full restart so new listener
+    <li><strong>Server: Save and Restart</strong> — saves every change made
+        on the page and cycles the gateway through a full restart so new listener
         ports and enable-flags take effect (same flow as the GUI's
         <em>Save and Restart</em> button).</li>
-    <li><strong>Serial Ports: Save</strong> — persists every field and
-        restarts only the serial ports whose settings changed; telnet, SSH,
+    <li><strong>Serial Ports: Save</strong> — saves every change made on
+        the page and restarts only the serial ports whose settings changed; telnet, SSH,
         and the web UI itself stay running.  When a port about to restart
         has someone connected, the page warns that the connection will be
         lost and asks first.</li>
@@ -2075,6 +2075,11 @@ semantics:
         — persists only.  The relevant code paths read these settings
         live, so no restart is needed.</li>
 </ul>
+
+<p>
+A setting changed somewhere else since the page was opened, and not edited on
+the page, is left as it is.
+</p>
 
 <p>
 The page also includes a live <code>Console Output</code> tail (polled
@@ -2669,7 +2674,10 @@ Filename rules:
 
 <p>
 File size is capped at <strong>8 MB</strong>. Larger uploads are aborted
-server-side with three <code>CAN</code> bytes.
+server-side with three <code>CAN</code> bytes. The files of one YMODEM, ZMODEM
+or Kermit batch may come to <strong>64 MB</strong> in all; a batch that goes
+over is stopped, and the files already received are kept. The always-on Kermit
+servers save each file as it arrives, so this total does not apply there.
 </p>
 
 <h2>8.2 Navigation</h2>
@@ -2765,8 +2773,8 @@ exact variant. The logic is:
 </ol>
 
 <p>
-Cancellations are handled both ways: sending <code>ESC</code> from your side
-aborts the transfer. The gateway cancels by sending three <code>CAN</code>
+<code>ESC</code> cancels while the gateway is waiting for the transfer to
+start. Once blocks are moving, cancel from your terminal program. The gateway cancels by sending three <code>CAN</code>
 bytes, and two consecutive <code>CAN</code> bytes from the other side abort
 with "Transfer cancelled".
 </p>
@@ -5144,6 +5152,8 @@ The implementation details:
     <li>Fewer or more than three consecutive escape characters are passed through as data.</li>
     <li>Each of the three must follow the one before within the guard time. One or two followed by a guard time of silence are passed through as data, so a lone <code>+</code> typed at a remote prompt still arrives.</li>
     <li>The escape is interrupted if the sender emits any non-escape byte mid-sequence.</li>
+    <li>If the far end hangs up while you are in command mode, the modem sends <code>NO CARRIER</code> by itself, drops DCD if <code>&amp;C1</code> is set, and the line is free again. If you are typing a command at that moment, the message comes after the line.</li>
+    <li>If the call is still up, <code>ATO</code> first shows what the far end sent while you were in command mode: up to 64&nbsp;KB from another machine, about one second's worth from this gateway's own menu or the other port. Beyond that the modem stops reading, and a hang-up is then noticed only at <code>ATO</code>. What a far end sent before it hung up is discarded.</li>
 </ul>
 
 <aside class="note">
@@ -5272,7 +5282,7 @@ want to drive it remotely.
 <ul>
     <li><strong>GUI:</strong> open the chosen port's <em>More&#8230;</em> popup from the Serial Port frame and set its <em>Mode</em> dropdown &mdash; <em>Modem (AT Command) Mode</em>, <em>Telnet-Serial Mode</em>, or <em>Kermit Server Mode</em>.  Saving reconfigures only the changed port; the other port keeps running.</li>
     <li><strong>Telnet/SSH menu:</strong> from <em>Configuration &rarr; M (Serial Configuration) &rarr; A or B</em>, press <span class="kbd">T</span> (<em>Mode: Modem/Console/Kermit</em>) inside the per-port menu to cycle the three modes.  The banner rotates between <code>PORT A - MODEM EMULATOR</code>, <code>PORT A - SERIAL CONSOLE</code>, and <code>PORT A - KERMIT SERVER</code> (or B), and the Dialup Mapping / Ring Emulator items hide in the two non-modem modes (they're modem-only features).  The <span class="kbd">T</span> entry is hidden from sessions connected over the modem itself, since flipping the mode would tear down the caller's own connection before they could acknowledge &mdash; flip the mode from a telnet, SSH, or system-console session instead.</li>
-    <li><strong>Config file:</strong> set <code>serial_a_mode = console</code> (or <code>= kermit</code>, or <code>serial_b_mode = &hellip;</code>) in <code>egateway.conf</code>.  The change is hot-applied within one manager-poll interval &mdash; no restart required.</li>
+    <li><strong>Config file:</strong> set <code>serial_a_mode = console</code> (or <code>= kermit</code>, or <code>serial_b_mode = &hellip;</code>) in <code>egateway.conf</code>.  The file is read at startup, so restart the gateway to apply it.</li>
 </ul>
 </aside>
 
@@ -7126,7 +7136,7 @@ and <code>&amp;C</code> reaches a pin only with
     <tbody>
         <tr><td><code>,</code></td><td>Pause for S8 seconds per comma.</td></tr>
         <tr><td><code>W</code></td><td>Wait for dial tone (adds S6 seconds).</td></tr>
-        <tr><td><code>;</code></td><td>Return to command mode after connect.</td></tr>
+        <tr><td><code>;</code></td><td>Answer <code>OK</code> and stay in command mode without dialing.</td></tr>
         <tr><td><code>*</code>, <code>#</code></td><td>DTMF digits, preserved for dial-up lookup.</td></tr>
         <tr><td><code>P</code>, <code>T</code>, <code>@</code>, <code>!</code></td><td>Ignored.</td></tr>
     </tbody>

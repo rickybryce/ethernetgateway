@@ -931,14 +931,16 @@
                     <tr><td><code>AT&amp;C0</code></td><td>DCD (carrier-detect) always asserted.</td></tr>
                     <tr><td><code>AT&amp;C1</code> <em>(Hayes default)</em></td><td>DCD reflects the connection state.</td></tr>
                     <tr><td><code>AT&amp;D0</code> <em>(gateway default)</em></td><td>Ignore DTR entirely.</td></tr>
-                    <tr><td><code>AT&amp;D1</code></td><td>DTR drop &rarr; return to command mode.</td></tr>
-                    <tr><td><code>AT&amp;D2</code> <em>(Hayes default)</em></td><td>DTR drop &rarr; hang up.</td></tr>
-                    <tr><td><code>AT&amp;D3</code></td><td>DTR drop &rarr; hang up and reset.</td></tr>
+                    <tr><td><code>AT&amp;D1</code></td><td>DTR drop &rarr; return to command mode (stored only).</td></tr>
+                    <tr><td><code>AT&amp;D2</code> <em>(Hayes default)</em></td><td>DTR drop &rarr; hang up (stored only).</td></tr>
+                    <tr><td><code>AT&amp;D3</code></td><td>DTR drop &rarr; hang up and reset (stored only).</td></tr>
                     <tr><td><code>AT&amp;K0</code> <em>(gateway default)</em></td><td>No modem-layer flow control.</td></tr>
                     <tr><td><code>AT&amp;K1</code></td><td>Auto-detect (accepted and stored; no wire-level effect).</td></tr>
                     <tr><td><code>AT&amp;K3</code></td><td>Bidirectional RTS/CTS hardware flow control.</td></tr>
                     <tr><td><code>AT&amp;K4</code></td><td>Bidirectional XON/XOFF software flow control.</td></tr>
                 </table>
+
+                <p class="dim-text">The emulator stores and reports <code>&amp;D</code> but does not watch the DTR line, so a DTR drop does nothing.</p>
 
                 <div class="callout">
                     <strong>Gateway-friendly default deviations.</strong> The emulator ships
@@ -1055,7 +1057,7 @@
                     <tr><th>Modifier</th><th>Effect</th></tr>
                     <tr><td><code>,</code></td><td>Pause <code>S8</code> seconds (default 2) per comma before continuing.</td></tr>
                     <tr><td><code>W</code></td><td>Wait for dial tone &mdash; adds <code>S6</code> seconds to the pre-delay.</td></tr>
-                    <tr><td><code>;</code></td><td>Return to command mode after connect instead of going online (applies to hostnames too).</td></tr>
+                    <tr><td><code>;</code></td><td>Answer <code>OK</code> and stay in command mode without dialing: over TCP there is no line to hold (applies to hostnames too).</td></tr>
                     <tr><td><code>*</code> <code>#</code></td><td>DTMF digits &mdash; preserved in the dial target for <code>dialup.conf</code> lookup.</td></tr>
                     <tr><td><code>P</code> <code>T</code> <code>@</code> <code>!</code></td><td>Pulse / tone / quiet-answer / hookflash selectors &mdash; accepted and ignored.</td></tr>
                 </table>
@@ -1138,6 +1140,8 @@
                     <li>Setting <code>S12 = 0</code>, or <code>S2 &gt; 127</code>, disables escape detection entirely.</li>
                     <li>Exactly three escape characters are required &mdash; fewer or more pass through as data.</li>
                     <li>Any non-escape byte sent in the middle cancels the sequence (it's treated as data).</li>
+                    <li>If the far end hangs up while you are in command mode, the modem sends <code>NO CARRIER</code> by itself, drops DCD under <code>&amp;C1</code>, and frees the line. <code>ATO</code> then has no call to resume.</li>
+                    <li>If the call is still up, <code>ATO</code> first shows what the far end sent meanwhile: up to 64&nbsp;KB from another machine, about one second's worth from the gateway's own menu or the other port. Beyond that the modem stops reading, and a hang-up is then noticed only at <code>ATO</code>.</li>
                 </ul>
                 <pre><code><span class="output-text">(online, exchanging data)</span>
    ...wait ~1 second of silence...
@@ -1228,7 +1232,7 @@ ATDS0                       <span class="output-text">CONNECT 9600</span></code>
                 <pre><code>+++                      <span class="output-text">OK   (still connected)</span>
 ATO                      <span class="output-text">CONNECT 9600   (back online)</span>
 <span class="output-text">...or...</span>
-ATH                      <span class="output-text">NO CARRIER   (hung up)</span></code></pre>
+ATH                      <span class="output-text">OK   (hung up)</span></code></pre>
 
                 <div class="cat">Tune behaviour with S-registers</div>
                 <pre><code>ATS0=2                   <span class="output-text">OK   (auto-answer after 2 rings)</span>

@@ -15,9 +15,10 @@
 # TDISK01..06, CDISK01..03).  Nothing here is written to it; every gate that
 # writes works on a copy in memory or in a temp dir.
 #
-# Release, because several gates run billions of instructions.  With no images
-# at all every gate still passes — it skips itself and says so — and that is how
-# CI runs them.
+# Release, because several gates run billions of instructions.
+#
+# A gate whose variable is unset returns early and COUNTS AS A PASS, so the ones
+# this file has no disk for are named before the run.
 set -e
 
 DISKS=${1:?usage: tools/cpm-live-gates <altair-disk-folder> [cargo args]}
@@ -133,4 +134,12 @@ export CPM_DUMP_FILE=PIP.COM
 
 cd "$REPO"
 echo "CP/M live gates against $DISKS"
-exec cargo test --release -- --ignored --test-threads=1 "$@"
+for v in CPM_DISK11 CPM_CUTER_HEX CPM_D7A_IMAGE CPM_SPACEWAR_IMAGE CPM_DAZZLER_IMAGE \
+         CPM_SPEED_IMAGE CPM_CPUTEST_COM CPM_CPM3_IMAGE; do
+  eval "[ -n \"\${$v:-}\" ]" || echo "NOT SET: $v -- its gate skips itself and is counted as a pass"
+done
+# Only the CP/M gates: every ignored test also means live downloads, the other
+# protocols' peers, and an AI call that fails without a key.  Not `exec`, which
+# would skip the trap that removes $WORK.
+[ $# -gt 0 ] || set -- cpm::
+cargo test --release -- --ignored --test-threads=1 "$@"

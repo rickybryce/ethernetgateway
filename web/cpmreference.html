@@ -2192,7 +2192,7 @@ altairhd_cobol.dsk</code></pre>
                         <tr><td><code>3</code></td><td>Reader Input</td><td><code>AUX:</code> in &mdash; the virtual modem.</td></tr>
                         <tr><td><code>4</code></td><td>Punch Output</td><td><code>AUX:</code> out &mdash; the virtual modem.</td></tr>
                         <tr><td><code>5</code></td><td>List Output</td><td>Printer: spooled to a document per <code>cpm_printer</code> (default <code>text</code>); your terminal only when it is <code>off</code>.</td></tr>
-                        <tr><td><code>6</code></td><td>Direct Console I/O</td><td>Non-blocking read / write.</td></tr>
+                        <tr><td><code>6</code></td><td>Direct Console I/O</td><td><code>E = 0xFF</code> returns a waiting key, or 0 at once; <code>0xFE</code> is status; anything else is written.</td></tr>
                         <tr><td><code>7</code> / <code>8</code></td><td>Get / Set IOBYTE</td><td>Backed by the page-zero IOBYTE.</td></tr>
                         <tr><td><code>9</code></td><td>Print String</td><td><code>$</code>-terminated string at <code>DE</code>.</td></tr>
                         <tr><td><code>10</code></td><td>Read Console Buffer</td><td>Line input with editing.</td></tr>

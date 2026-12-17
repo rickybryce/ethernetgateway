@@ -9,6 +9,10 @@
 extern int punter_recv(void);
 
 static long saved = 0;
+static int wrong = 0;
+
+/* What the gateway's test sends: 300 bytes of i*7+1. */
+#define EXPECTED_LEN 300
 
 int _inbyte(unsigned short timeout_ms) {
     struct pollfd p = { .fd = 0, .events = POLLIN };
@@ -26,7 +30,9 @@ void _outbyte(int c) {
 }
 
 int xfer_save_data(unsigned char *data, int length) {
-    (void)data;
+    for (int i = 0; i < length; i++) {
+        if (data[i] != (unsigned char)((saved + i) * 7 + 1)) wrong = 1;
+    }
     saved += length;
     fprintf(stderr, "xfer_save_data: +%d (total %ld)\n", length, saved);
     return 1;                          /* success */
@@ -36,5 +42,9 @@ int main(void) {
     fprintf(stderr, "=== CCGMS punter_recv start ===\n");
     int ok = punter_recv();
     fprintf(stderr, "=== CCGMS punter_recv done: ret=%d, %ld bytes saved ===\n", ok, saved);
+    if (wrong || saved != EXPECTED_LEN) {
+        fprintf(stderr, "=== PAYLOAD DIFFERS: %ld bytes, %s ===\n", saved, wrong ? "wrong bytes" : "wrong length");
+        return 1;
+    }
     return ok ? 0 : 1;
 }

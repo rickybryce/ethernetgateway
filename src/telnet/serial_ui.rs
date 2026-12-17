@@ -110,6 +110,10 @@ pub(in crate::telnet) fn serial_menu_key_hint(keys: &[char]) -> String {
     }
 }
 
+/// Held from reading the dialup list to writing it back, so two sessions
+/// changing it at once both keep their change.
+static DIALUP_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl TelnetSession {
     // ─── MODEM EMULATOR ──────────────────────────────────────
 
@@ -316,6 +320,7 @@ impl TelnetSession {
             },
         };
 
+        let writing = DIALUP_WRITE.lock().await;
         // Checked load: this path writes the whole file back, so a read
         // failure must abort rather than degrade to an empty list — saving
         // from that would delete every other mapping to add this one.
@@ -325,6 +330,7 @@ impl TelnetSession {
                 glog!("Dialup: refusing to save — could not read mappings: {}", e);
                 // show_error_lines, not show_error: the latter emits one
                 // unwrapped line, and this doesn't fit 40-column PETSCII.
+                drop(writing);
                 self.show_error_lines(&[
                     "Could not read the dialup mapping",
                     "file, so it cannot be updated",
@@ -348,9 +354,11 @@ impl TelnetSession {
             port,
         });
         if config::save_dialup_mappings(&entries).is_err() {
-            self.show_error_lines(&["Could not write the dialup mapping", "file; nothing was saved."]).await?;
+            drop(writing);
+                self.show_error_lines(&["Could not write the dialup mapping", "file; nothing was saved."]).await?;
             return Ok(());
         }
+        drop(writing); // not held while a key is waited for
 
         self.send_line("").await?;
         self.send_line("  Mapping saved.").await?;
@@ -393,10 +401,12 @@ impl TelnetSession {
         // delete of something else.  Read again, checked so a failed read
         // cannot save an empty list, and only the entry the operator saw goes.
         let shown = entries[idx].clone();
+        let writing = DIALUP_WRITE.lock().await;
         let mut current = match config::try_load_dialup_mappings() {
             Ok(e) => e,
             Err(e) => {
                 glog!("Dialup: refusing to delete — could not read mappings: {}", e);
+                drop(writing);
                 self.show_error_lines(&[
                     "Could not read the dialup mapping",
                     "file, so nothing was deleted.",
@@ -406,7 +416,8 @@ impl TelnetSession {
             }
         };
         let Some(at) = current.iter().position(|e| *e == shown) else {
-            self.show_error_lines(&[
+            drop(writing);
+                self.show_error_lines(&[
                 "That mapping changed while this",
                 "screen was open; nothing deleted.",
             ])
@@ -415,9 +426,11 @@ impl TelnetSession {
         };
         let removed = current.remove(at);
         if config::save_dialup_mappings(&current).is_err() {
-            self.show_error_lines(&["Could not write the dialup mapping", "file; nothing was deleted."]).await?;
+            drop(writing);
+                self.show_error_lines(&["Could not write the dialup mapping", "file; nothing was deleted."]).await?;
             return Ok(());
         }
+        drop(writing); // not held while a key is waited for
         // Bounded like the list it came from: a long host wrapped here.
         let w = if self.terminal_type == TerminalType::Petscii { 38 } else { 78 };
         let removed_line = format!("Removed: {} = {}:{}", removed.number, removed.host, removed.port);
@@ -1133,7 +1146,7 @@ impl TelnetSession {
         current: &str,
     ) -> Result<(), std::io::Error> {
         let shown = if current.is_empty() { "(empty)" } else { current };
-        let Some(v) = self.other_prompt_value(label, shown, false).await? else {
+        let Some(v) = self.other_prompt_value(label, shown, false, false).await? else {
             return Ok(());
         };
         let v = self.typed_text(&v);

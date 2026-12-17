@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# Stop any harness processes left running (gateway on :2323, tcpser, VICE).
-# Uses precise matches so it won't disturb an unrelated gateway you run
-# normally.
+# Stop any harness processes left running (gateway, tcpser, VICE, socat).
+#
+# A process is this harness's when it was started from this directory, the same
+# test the other scripts here use.  It used to stop whatever owned port 2323,
+# which is the program's default port and so most likely your everyday gateway.
 set -uo pipefail
 
-pkill -f "punter-vice.*tcpser/tcpser" 2>/dev/null && echo "stopped tcpser" || true
-pkill -f "x64sc .*novaterm" 2>/dev/null && echo "stopped VICE" || true
-
-# Stop the gateway by the port it owns (don't pkill the binary by name — that
-# could hit another instance, and pkill races its tokio shutdown).
-gw_pid=$(ss -ltnp 2>/dev/null | awk '/:2323 /{print}' \
-    | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)
-if [ -n "${gw_pid:-}" ]; then
-    kill "$gw_pid" 2>/dev/null && echo "stopped gateway (pid $gw_pid on :2323)" || true
-fi
+for name in x64sc ethernetgateway tcpser socat; do
+    for p in $(pgrep -x "$name" 2>/dev/null); do
+        case "$(readlink "/proc/$p/cwd" 2>/dev/null)" in
+            *punter-vice-harness*) kill "$p" 2>/dev/null && echo "stopped $name (pid $p)" ;;
+        esac
+    done
+done
 echo "done"

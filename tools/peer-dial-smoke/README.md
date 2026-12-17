@@ -19,7 +19,7 @@ unit tests can't reach (two live port threads talking to each other).
 ```
 
 `run.sh` creates two PTY pairs under `work/` (`ttyA_gw`/`ttyA_dev`,
-`ttyB_gw`/`ttyB_dev`), writes a headless `work/egateway.conf`
+`ttyB_gw`/`ttyB_dev`), writes a headless `work/ethernetgateway-data/egateway.conf`
 (`enable_console=false`, servers off, `allow_peer_dial=true`, Port A modem,
 Port B modem or console), launches the gateway, and runs `driver.py` against
 the two device ends. Exit code 0 = all checks passed. The gateway log is at
@@ -52,7 +52,7 @@ validated live end to end.
   Gateway menu** entry (picking a modem port, which rings it the same way) needs
   a telnet client and is a manual check — enable `telnet_enabled` and point a
   telnet session at the menu.
-- Cross-gateway peer-dial (`<Port>@<other-ip>` over the relay) is Phase 2, not
-  built — a remote address returns `NO CARRIER`.
+- Cross-gateway peer-dial (`<Port>@<other-ip>`, through a master/slave relay) is
+  not exercised here; `tools/relay-vice-harness/` covers the relay.
 - PTYs don't carry modem-control lines, so this does not exercise DCD/`drive_carrier`
   (see `tools/dcd-validate/` for that).

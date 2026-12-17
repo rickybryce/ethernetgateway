@@ -59,6 +59,34 @@ pub(crate) const CAN: u8 = 0x18;
 /// already `usize`-shaped.
 pub(crate) const MAX_FILE_SIZE: u64 = 8 * 1024 * 1024;
 
+/// The most one batch may hold in memory.  Files wait there until the batch
+/// ends, so the per-file limit alone let a batch take a small machine's all.
+pub(crate) const MAX_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The error for a batch over [`MAX_BATCH_BYTES`].
+pub(crate) const BATCH_TOO_BIG: &str = "Batch is over the 64 MB limit; send the rest separately";
+
+#[cfg(not(test))]
+fn max_batch_bytes() -> u64 {
+    MAX_BATCH_BYTES
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A lower limit for this thread's tests.
+    pub(crate) static TEST_BATCH_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_BATCH_BYTES) };
+}
+
+#[cfg(test)]
+fn max_batch_bytes() -> u64 {
+    TEST_BATCH_BYTES.get()
+}
+
+/// Would `more` bytes on top of what `held` files already take be too many?
+pub(crate) fn batch_is_full(held: impl Iterator<Item = usize>, more: usize) -> bool {
+    held.map(|n| n as u64).sum::<u64>() + more as u64 > max_batch_bytes()
+}
+
 /// The error a read returns when the peer has hung up.
 ///
 /// A distinct value because a closed connection is not line noise: a

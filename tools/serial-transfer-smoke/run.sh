@@ -64,7 +64,7 @@ transfer_dir = ethernetgateway-data/transfer
 verbose = true
 enable_console = false
 ssh_enabled = false
-webserver_enabled = false
+web_enabled = false
 serial_a_enabled = true
 serial_a_port = $WORK/ttyGW
 serial_a_mode = modem
@@ -72,7 +72,7 @@ serial_a_baud = 115200
 CONF
 
 ( cd "$WORK" && "$GATEWAY_BIN" > "$WORK/gateway.log" 2>&1 & )
-for _ in $(seq 1 60); do grep -q "Serial port A" "$WORK/gateway.log" 2>/dev/null && break; sleep 0.5; done
+for _ in $(seq 1 60); do grep -q "Serial modem (Port A)" "$WORK/gateway.log" 2>/dev/null && break; sleep 0.5; done
 sleep 2
 
 echo "=== gateway startup"

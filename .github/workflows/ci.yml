@@ -313,11 +313,14 @@ jobs:
       # bulk `--ignored` run like this one cannot silently rewrite the
       # committed fixtures.
       - name: lrzsz interop (XMODEM / XMODEM-1K / YMODEM / ZMODEM)
-        continue-on-error: true
-        run: cargo test --verbose -- --ignored --test-threads=1 --skip ckermit
+        # By name: "every ignored test but ckermit" also took in live downloads
+        # and an AI call that fails without a key, so this step was never green.
+        # No `continue-on-error` on the steps: the job has it, and with it here
+        # as well the job reported success whatever failed.
+        run: cargo test --verbose lrzsz -- --ignored --test-threads=1
 
       - name: C-Kermit interop (send, sliding-window, streaming, server)
-        continue-on-error: true
+        if: ${{ !cancelled() }}
         run: cargo test --verbose ckermit -- --ignored --test-threads=1
 
   rustfmt:

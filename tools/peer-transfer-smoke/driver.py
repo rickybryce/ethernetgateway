@@ -286,6 +286,9 @@ def main():
     LINGER = {"ymodem"}
     LINE_MODE = {"kermit"}
     if args.only:
+        known = [p[0] for p in protocols] + ["punter"]
+        if args.only not in known:
+            ap.error(f"--only: no such protocol {args.only!r} (one of {', '.join(known)})")
         protocols = [p for p in protocols if p[0] == args.only]
 
     for name, recv_cmd, send_cmd in protocols:
@@ -311,7 +314,8 @@ def main():
             bad("punter: could not bring up the bridge")
 
     print(f"\n{PASS} passed, {FAIL} failed.", flush=True)
-    return 1 if FAIL else 0
+    # Nothing passed is not a success: every case may have been skipped.
+    return 1 if FAIL or not PASS else 0
 
 
 if __name__ == "__main__":

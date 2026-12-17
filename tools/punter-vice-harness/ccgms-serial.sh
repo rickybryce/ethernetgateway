@@ -46,13 +46,13 @@ ours() { # name -> pids whose cwd is inside this harness
 for name in x64sc ethernetgateway socat tcpser; do
     for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-pkill -f "socat.*ttyGW" 2>/dev/null
+pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
 # Wait for them to be GONE, never sleep a guess: the gateway holds the data
 # directory's lock until it has finished its graceful shutdown (~5 s), and
 # socat unlinks its own symlinks on the way out.
 for _ in $(seq 1 200); do
     [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)" ] \
-        && ! pgrep -f "socat.*ttyGW" >/dev/null 2>&1 && break
+        && ! pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 && break
     sleep 0.1
 done
 [ -n "$(ours ethernetgateway)" ] && { echo "FATAL: previous gateway will not exit" >&2; exit 1; }
@@ -69,6 +69,10 @@ find "$DATA/transfer" -maxdepth 1 -type f \
     ! -name 'EGT8080.COM' ! -name 'EGT80.COM' -delete
 cp -f payloads/* "$DATA/transfer/" 2>/dev/null
 sed -i 's/^serial_a_enabled = .*/serial_a_enabled = true/' "$DATA/egateway.conf"
+# And the device: the seeded config names none, so on a fresh clone port A
+# was enabled with nothing to open.
+sed -i '/^serial_a_port = /d' "$DATA/egateway.conf"
+echo "serial_a_port = $HERE/run/ttyGW" >> "$DATA/egateway.conf"
 
 # The wire.  `raw` matters: a cooked discipline maps CR to LF and would corrupt
 # every block of every protocol, identically on each retry, past any CRC.

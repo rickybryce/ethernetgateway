@@ -398,8 +398,15 @@ fn test_a_desktop_sessions_signal_pair_stops_the_binary() {
     let pid = child.id() as i32;
 
     // Let it get as far as binding; the defect is in the exit path, so the
-    // test has to signal a process that is actually serving.
-    wait_for_port(telnet_port, Duration::from_secs(20));
+    // test has to signal a process that is actually serving.  One that died at
+    // start-up has also "exited", and used to pass.
+    let serving = wait_for_port(telnet_port, Duration::from_secs(20));
+    if !serving || child.try_wait().expect("try_wait failed").is_some() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&tmp);
+        panic!("the binary never served telnet on port {telnet_port}");
+    }
 
     // Exactly what the session scope does, in that order.
     unsafe {
@@ -429,20 +436,19 @@ fn test_a_desktop_sessions_signal_pair_stops_the_binary() {
          session ending would sit out systemd's 90 s stop timeout and then \
          SIGKILL it, losing the goodbye broadcast and the staged image write",
     );
+    // Its own exit, not the signal's: with no handler SIGTERM kills the process
+    // on the spot, which is "gone" too and skips everything named above.
+    assert_eq!(outcome.and_then(|s| s.code()), Some(0), "killed by the signal: {outcome:?}");
 }
 
-/// Wait until something is listening on `port`, or give up.
-///
-/// Returns quietly either way: the caller's own assertion is the verdict, and
-/// a bind that never happened shows up there as the process not exiting -- a
-/// worse message, but this helper panicking would hide it behind a different
-/// failure.
-fn wait_for_port(port: u16, budget: Duration) {
+/// Wait until something is listening on `port`; false if nothing ever was.
+fn wait_for_port(port: u16, budget: Duration) -> bool {
     let deadline = Instant::now() + budget;
     while Instant::now() < deadline {
         if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return;
+            return true;
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+    false
 }
