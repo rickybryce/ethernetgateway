@@ -287,10 +287,10 @@ CHANGELOG.md            # Pre-release, the next version's notes accumulate under
 #   Verifying a bundle needs cosign v2.5+ (measured: 2.4.0 refuses it).
 #
 #   A failed cut with no release published is recovered by fixing the workflow
-#   and re-pointing the tag (delete the remote tag, re-tag, push).  Do NOT use
-#   the `workflow_dispatch` tag input for this: `NAME=` and the release name
-#   both read `github.ref_name`, which under a dispatch is the BRANCH -- the
-#   assets would be published as `ethernetgateway-master-<target>`.
+#   and re-pointing the tag (delete the remote tag, re-tag, push).  A manual
+#   run (`workflow_dispatch`) must be started ON the tag (`--ref vX.Y.Z`): the
+#   names all read `github.ref_name`, and from a branch the assets would be
+#   published as `ethernetgateway-master-<target>`.
 #
 # ── AFTER TAGGING: watch the release pipeline ──────────────────
 #   gh run list --workflow=release.yml --limit 3
@@ -303,9 +303,9 @@ CHANGELOG.md            # Pre-release, the next version's notes accumulate under
 #     * `gh release download` refuses to run inside this repo -- "Stopping at
 #       filesystem boundary".  Run it from a scratch directory and pass
 #       `-R rickybryce/ethernetgateway`.
-#     * the .sha256 files record the path as `dist/<name>`, so `sha256sum -c`
-#       must be run with the tarball inside a `dist/` subdirectory or it
-#       reports "No such file" -- which reads like a corrupt download.
+#     * from 1.1.3 the .sha256 files name the bare file, so `sha256sum -c`
+#       works beside the download.  Up to 1.1.2 they said `dist/<name>` and
+#       needed the file inside a `dist/` subdirectory.
 #   Then extract and run the binary to confirm it prints the new version, and
 #   check the archive contains everything in the shipped-files list above.
 #

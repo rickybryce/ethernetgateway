@@ -4028,8 +4028,9 @@ pub(crate) async fn kermit_receive_with_init(
     kermit_receive_with_init_in(reader, writer, is_tcp, is_petscii, verbose, init_pkt, &root).await
 }
 
-/// [`kermit_receive`] for a caller that saves somewhere other than the
-/// transfer root -- the Upload menu in a subdirectory.
+/// [`kermit_receive`] for the Upload menu: saves somewhere other than the
+/// transfer root, and keeps every file confirmed to the sender when a later
+/// one fails, as YMODEM and ZMODEM do -- see [`crate::xmodem::BatchReceipt`].
 pub(crate) async fn kermit_receive_in(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -4037,8 +4038,22 @@ pub(crate) async fn kermit_receive_in(
     is_petscii: bool,
     verbose: bool,
     save_dir: &std::path::Path,
-) -> Result<Vec<KermitReceive>, String> {
-    kermit_receive_with_init_in(reader, writer, is_tcp, is_petscii, verbose, None, save_dir).await
+) -> crate::xmodem::BatchReceipt<KermitReceive> {
+    let mut files: Vec<KermitReceive> = Vec::new();
+    // Taken at each Z, the moment before the ACK that tells the sender the
+    // file is delivered.
+    let error = kermit_receive_committing(
+        reader, writer, is_tcp, is_petscii, verbose, None, save_dir,
+        |done| {
+            let data = std::mem::take(&mut done.data);
+            let held = data.len();
+            files.push(KermitReceive { data, ..done.clone() });
+            held
+        },
+    )
+    .await
+    .err();
+    crate::xmodem::BatchReceipt { files, error }
 }
 
 /// [`kermit_receive_with_init`] with the directory the caller will save
@@ -4055,7 +4070,7 @@ pub(crate) async fn kermit_receive_with_init_in(
     init_pkt: Option<Packet>,
     save_dir: &std::path::Path,
 ) -> Result<Vec<KermitReceive>, String> {
-    kermit_receive_committing(reader, writer, is_tcp, is_petscii, verbose, init_pkt, save_dir, |_| {})
+    kermit_receive_committing(reader, writer, is_tcp, is_petscii, verbose, init_pkt, save_dir, |f| f.data.len())
         .await
 }
 
@@ -4069,7 +4084,8 @@ pub(crate) async fn kermit_receive_with_init_in(
 /// discarded files one and two that the sender had already been told were
 /// safe -- and held every file of the batch in memory until then.  The hook
 /// may take the record's `data` (the server frees it once written), and the
-/// record stays in the returned list either way for the summary.
+/// record stays in the returned list either way for the summary.  It answers
+/// how many of the file's bytes are still held in memory, for the batch limit.
 #[allow(clippy::too_many_arguments)]
 async fn kermit_receive_committing(
     reader: &mut (impl AsyncRead + Unpin),
@@ -4079,7 +4095,7 @@ async fn kermit_receive_committing(
     verbose: bool,
     init_pkt: Option<Packet>,
     save_dir: &std::path::Path,
-    mut on_complete: impl FnMut(&mut KermitReceive),
+    mut on_complete: impl FnMut(&mut KermitReceive) -> usize,
 ) -> Result<Vec<KermitReceive>, String> {
     let cfg = config::get_config();
     let save_dir_str = save_dir.to_string_lossy().into_owned();
@@ -4177,6 +4193,9 @@ async fn kermit_receive_committing(
     };
 
     let mut received: Vec<KermitReceive> = Vec::new();
+    // What the finished files still take in memory, here or at the caller, as
+    // `on_complete` answers: the data may have been moved out of `received`.
+    let mut held = 0usize;
     // Peer's next packet runs at S.seq + 1 (mod 64).  Hard-coding 1
     // would break server-mode receive where the S could arrive at any
     // seq (e.g., after the dispatcher's R/I/G handling has already
@@ -4786,7 +4805,10 @@ async fn kermit_receive_committing(
                     }
                     pending_resume_offset = None;
                 }
+                // A partial the batch has no room for is not loaded; the file
+                // comes whole and meets the limit like any other.
                 if let Some(offset) = pending_resume_offset.take()
+                    && !crate::tnio::batch_is_full(std::iter::once(held), offset as usize)
                     && let Some(last) = received.last_mut()
                 {
                     let path = save_dir.join(&last.filename);
@@ -4873,11 +4895,13 @@ async fn kermit_receive_committing(
                     .await?;
                     return Err("Kermit: D-packet before F-packet".into());
                 };
-                if last.data.len() + raw.len() > MAX_FILE_SIZE as usize {
+                let this_file = last.data.len() + raw.len();
+                let batch_full = crate::tnio::batch_is_full(std::iter::once(held), this_file);
+                if batch_full || this_file > MAX_FILE_SIZE as usize {
                     send_error(
                         writer,
                         pkt.seq,
-                        "File too large",
+                        if batch_full { crate::tnio::BATCH_TOO_BIG } else { "File too large" },
                         session.chkt,
                         session.npad,
                         session.padc,
@@ -4885,7 +4909,11 @@ async fn kermit_receive_committing(
                         is_tcp,
                     )
                     .await?;
-                    return Err("Kermit: file size cap exceeded".into());
+                    return Err(if batch_full {
+                        crate::tnio::BATCH_TOO_BIG.into()
+                    } else {
+                        "Kermit: file size cap exceeded".into()
+                    });
                 }
                 d_packets_received += 1;
                 if verbose && d_packets_received <= D_PACKET_TRACE_LIMIT {
@@ -5071,7 +5099,7 @@ async fn kermit_receive_committing(
                 // the ACK that tells it the file is delivered.  Not after a
                 // discard -- `last` is then the previous file, already done.
                 if !discarded && let Some(last) = received.last_mut() {
-                    commit_off_worker(|| on_complete(last));
+                    held += commit_off_worker(|| on_complete(last));
                 }
                 send_ack(
                     writer,
@@ -6544,6 +6572,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
                 if !retain_data {
                     rx.data = Vec::new();
                 }
+                rx.data.len()
             },
         )
         .await?;
@@ -13181,6 +13210,55 @@ mod tests {
         );
     }
 
+
+    /// A menu upload keeps the files whose Z was ACKed when a later one
+    /// fails, and not the one in flight.
+    #[tokio::test]
+    async fn test_a_menu_upload_keeps_confirmed_files_when_a_later_one_fails() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let peer_caps = Capabilities { chkt: b'1', maxl: 80, ..Capabilities::default() };
+        let pkt = |kind, seq, body: &[u8]| build_packet(kind, seq, body, b'1', 0, 0, CR);
+        let q = Quoting::default();
+        let mut wire = pkt(TYPE_SEND_INIT, 0, &build_send_init_payload(&peer_caps));
+        wire.extend(pkt(TYPE_FILE, 1, &encode_data(b"ONE.TXT", q)));
+        wire.extend(pkt(TYPE_DATA, 2, b"one"));
+        wire.extend(pkt(TYPE_EOF, 3, b""));
+        wire.extend(pkt(TYPE_FILE, 4, &encode_data(b"TWO.TXT", q)));
+        wire.extend(pkt(TYPE_DATA, 5, b"tw"));
+        wire.extend(pkt(TYPE_ERROR, 6, b"disk error"));
+        let mut reader = &wire[..];
+        let mut out = Vec::new();
+        let dir = std::env::temp_dir();
+        let got = kermit_receive_in(&mut reader, &mut out, false, false, false, &dir).await;
+        assert!(got.error.is_some(), "the batch failed and must say so");
+        let files: Vec<_> = got.files.iter().map(|f| (f.filename.as_str(), &f.data[..])).collect();
+        assert_eq!(files, [("ONE.TXT", &b"one"[..])]);
+    }
+
+    /// The batch's total counts files the Upload menu has already taken.
+    #[tokio::test]
+    async fn test_a_menu_upload_is_limited_in_total() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let peer_caps = Capabilities { chkt: b'1', maxl: 80, ..Capabilities::default() };
+        let pkt = |kind, seq, body: &[u8]| build_packet(kind, seq, body, b'1', 0, 0, CR);
+        let mut wire = pkt(TYPE_SEND_INIT, 0, &build_send_init_payload(&peer_caps));
+        for (i, name) in [&b"ONE.TXT"[..], b"TWO.TXT", b"THREE.TXT"].iter().enumerate() {
+            let seq = 1 + 3 * i as u8;
+            wire.extend(pkt(TYPE_FILE, seq, &encode_data(name, Quoting::default())));
+            wire.extend(pkt(TYPE_DATA, seq + 1, &[b'x'; 40]));
+            wire.extend(pkt(TYPE_EOF, seq + 2, b""));
+        }
+        wire.extend(pkt(TYPE_EOT, 10, b""));
+        for (limit, kept) in [(120, 3), (119, 2)] {
+            crate::tnio::TEST_BATCH_BYTES.set(limit);
+            let mut out = Vec::new();
+            let dir = std::env::temp_dir();
+            let got = kermit_receive_in(&mut &wire[..], &mut out, false, false, false, &dir).await;
+            crate::tnio::TEST_BATCH_BYTES.set(crate::tnio::MAX_BATCH_BYTES);
+            assert_eq!(got.files.len(), kept, "{:?}", got.error);
+            assert_eq!(got.error.as_deref(), (kept < 3).then_some(crate::tnio::BATCH_TOO_BIG));
+        }
+    }
 
     #[tokio::test]
     async fn test_receive_stores_an_unusual_name_converted_and_says_so() {

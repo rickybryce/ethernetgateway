@@ -270,6 +270,9 @@ pub enum Stop {
 /// instead — plus its 64 KB address space.
 pub struct Cpm {
     cpu: Cpu,
+    /// The `cpm_cpu` value this machine was made with, so each program can
+    /// be given a fresh processor -- see [`Cpm::load_com`].
+    cpu_setting: String,
     mem: CpmMachine,
     /// Total instructions executed since the last load — used both for the
     /// warm-boot gate (ignore the initial `PC == 0`) and diagnostics.
@@ -306,10 +309,11 @@ impl Cpm {
     /// A fresh machine on the processor `cpm_cpu` names.
     ///
     /// See [`cpu`] for what the choice costs: the 8080 is the more literal
-    /// Altair, and it cannot run EGT8080.
+    /// Altair, and it cannot run EGT80.
     pub fn new_for(cpu_setting: &str) -> Cpm {
         let mut cpm = Cpm {
             cpu: cpu::new_cpu(cpu_setting),
+            cpu_setting: cpu_setting.to_string(),
             mem: CpmMachine::new(),
             instructions: 0,
             prefix_wedged: false,
@@ -375,6 +379,10 @@ impl Cpm {
     pub fn load_com(&mut self, program: &[u8]) {
         // New memory, so a previous program's wedge no longer holds.
         self.prefix_wedged = false;
+        // And a new processor: only an interrupt or a reset takes iz80 out of
+        // `HLT`, and no guest here ever gets one, so one program that halted
+        // left every later one in the same visit standing still.
+        self.cpu = cpu::new_cpu(&self.cpu_setting);
         self.install_low_memory();
         let max = TPA_BYTES as usize;
         for (i, b) in program.iter().take(max).enumerate() {
@@ -431,7 +439,8 @@ impl Cpm {
                 let mem = &mut self.mem;
                 self.prefix_wedged = cpu::endless_prefix_run(|a| mem.peek(a), pc);
             }
-            if self.prefix_wedged {
+            // A halted CPU is the same case: nothing here will ever wake it.
+            if self.prefix_wedged || self.cpu.is_halted() {
                 self.instructions += budget - executed;
                 return Stop::BudgetExhausted;
             }
@@ -1412,6 +1421,21 @@ mod tests {
         assert!(matches!(cpm.run(1_000, &abort), Stop::BudgetExhausted));
         cpm.load_com(&[0xC9]); // RET -> warm boot
         assert!(matches!(cpm.run(1_000, &abort), Stop::WarmBoot), "the next program was refused");
+    }
+
+    #[test]
+    fn test_a_halted_program_does_not_stop_the_next_one() {
+        for setting in [cpu::CPU_Z80, cpu::CPU_8080] {
+            let mut cpm = Cpm::new_for(setting);
+            cpm.load_com(&[0x76]); // HLT
+            let abort = AtomicBool::new(false);
+            assert!(matches!(cpm.run(1_000, &abort), Stop::BudgetExhausted));
+            assert!(cpm.cpu.is_halted(), "{setting}: the program did not halt");
+            // The whole batch is charged, so the per-program ceiling ends it.
+            assert_eq!(cpm.instructions, 1_000, "{setting}");
+            cpm.load_com(&[0xC9]); // RET -> warm boot
+            assert!(matches!(cpm.run(1_000, &abort), Stop::WarmBoot), "{setting}: still halted");
+        }
     }
 
     #[test]

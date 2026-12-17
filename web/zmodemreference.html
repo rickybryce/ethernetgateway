@@ -1099,6 +1099,7 @@
                     <tr><td>Abort</td><td><code>ZABORT</code>, or the <code>CAN</code> (0x18) run a terminal sends on Ctrl-X; the session tears down cleanly.</td></tr>
                     <tr><td>Stall (no data within <code>zmodem_frame_timeout</code>)</td><td>The receiver re-prompts with <code>ZRPOS</code> rather than abandoning the transfer on the first quiet moment, counting toward the same consecutive-error bound; the sender likewise retransmits stalled frames up to <code>zmodem_max_retries</code>.</td></tr>
                     <tr><td>File exceeds 8&nbsp;MB</td><td>The transfer is aborted &mdash; the same cap as the other protocols.</td></tr>
+                    <tr><td>Batch exceeds 64&nbsp;MB in all</td><td>The transfer is aborted; the files already received are kept.</td></tr>
                 </table>
             </div>
 

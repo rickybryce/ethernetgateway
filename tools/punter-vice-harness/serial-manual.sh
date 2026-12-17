@@ -35,7 +35,7 @@ ours() { # name -> pids whose cwd is inside this harness
 for name in x64sc ethernetgateway socat; do
     for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-pkill -f "socat.*ttyGW" 2>/dev/null
+pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
 
 # **Wait for them to be gone; do not sleep a guess.**  Both of the processes
 # here take longer to die than the obvious `sleep 2`, and both failures look
@@ -50,7 +50,7 @@ pkill -f "socat.*ttyGW" 2>/dev/null
 #     later with a serial link that simply does not carry.
 for _ in $(seq 1 200); do
     [ -z "$(ours ethernetgateway)$(ours x64sc)" ] \
-        && ! pgrep -f "socat.*ttyGW" >/dev/null 2>&1 && break
+        && ! pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 && break
     sleep 0.1
 done
 if [ -n "$(ours ethernetgateway)" ]; then
@@ -74,6 +74,10 @@ find "$DATA/transfer" -maxdepth 1 -type f \
     ! -name 'EGT8080.COM' ! -name 'EGT80.COM' -delete
 cp -f payloads/* "$DATA/transfer/" 2>/dev/null
 sed -i 's/^serial_a_enabled = .*/serial_a_enabled = true/' "$DATA/egateway.conf"
+# And the device: the seeded config names none, so on a fresh clone port A
+# was enabled with nothing to open.
+sed -i '/^serial_a_port = /d' "$DATA/egateway.conf"
+echo "serial_a_port = $HERE/run/ttyGW" >> "$DATA/egateway.conf"
 
 # The wire.  `raw` is not optional: a cooked line discipline maps CR to LF and
 # would corrupt every block of every protocol, identically on each retry, past
@@ -92,8 +96,8 @@ done
 GATEWAY_BIN="$BIN" nohup ./start-gateway.sh >/dev/null 2>&1 &
 sleep 6
 pgrep -x ethernetgateway >/dev/null || { echo "FATAL: gateway did not start" >&2; exit 1; }
-grep -q "Serial port A" gateway.log 2>/dev/null \
-    && grep "Serial port A" gateway.log | tail -2
+grep -q "Serial modem (Port A)" gateway.log 2>/dev/null \
+    && grep "Serial modem (Port A)" gateway.log | tail -2
 
 # -warp to get NovaTerm loaded quickly; toggled back off below so the transfer
 # itself runs at the C64's real speed.

@@ -1305,6 +1305,13 @@ impl TelnetSession {
             // mounted disk, not just the one the operator chose to boot.
             if let Err(e) = save_image_atomically(&disk.path, &bytes).await {
                 glog!("CP/M boot: could not save {}: {}", disk.path.display(), e);
+                // Said on the session too -- it was promised "Changes are
+                // saved." -- and held with the printouts, so it is still there
+                // to read when the menu would have cleared it.
+                let name = disk.path.file_name().unwrap_or_default().to_string_lossy();
+                let name = crate::webbrowser::truncate_to_width(&name, 36);
+                let lines = [self.red("Changes NOT saved:"), self.amber(&name), self.red("The old disk is unchanged.")];
+                self.held_print_notices.extend(lines);
             }
         }
 
@@ -1509,6 +1516,12 @@ impl TelnetSession {
             }
 
             if executed.is_multiple_of(KEY_POLL_INTERVAL) {
+                // The gateway is stopping: leave now, so the caller saves the
+                // disks.  Waiting for the client to hang up instead lost the
+                // changes when it did not before the runtime was torn down.
+                if self.shutdown.load(Ordering::SeqCst) {
+                    return Ok(());
+                }
                 // Everything the guest printed since the last seam, in one
                 // write.  Draining per instruction instead would be a syscall
                 // per character — a guest printing a directory listing would
@@ -1715,7 +1728,10 @@ impl TelnetSession {
                     // its work is never cut off, only one waiting for a person
                     // who is not there.
                     last_key = tokio::time::Instant::now();
-                } else if governor.is_none() {
+                } else if governor.is_none() || machine.stopped_for_good(cpu) {
+                    // A guest that has stopped for good is napped under a
+                    // governor too: its clock no longer moves, so the governor
+                    // never sleeps and the loop held a core until the user left.
                     // No clock to fall behind, so nothing to forget after the
                     // nap -- the governor's own `MAX_ARREARS` drops any other
                     // stall when there is one.
@@ -1900,7 +1916,8 @@ mod tests {
     /// seam idle when no console, printer, modem or disk byte moved -- which is
     /// also every Dazzler game and demo -- and wrote each nap off as arrears,
     /// so a 4 MHz guest settled near 3.2 (GDEMO measured 3.25 over six minutes,
-    /// SPACEWAR 1.83 at a 2 MHz setting).  The nap is for an unpaced guest only,
+    /// SPACEWAR 1.83 at a 2 MHz setting).  The nap is for an unpaced guest, or
+    /// one that has stopped for good (`stopped_for_good`, tested on its own),
     /// and nothing in the pump rebases the governor any more: dropping a stall
     /// is `Governor::behind`'s job.  The loop (`cpm_boot_run_inner`) needs a
     /// live session to drive, so the rule is read from its source.
@@ -1912,7 +1929,7 @@ mod tests {
         let end = at + 1 + src[at + 1..].find("\n    }\n").expect("fn end");
         let run = &src[at..end];
         let nap = run.find("idle_nap(idle_seams)").expect("the idle nap");
-        let gate_text = "} else if governor.is_none() {";
+        let gate_text = "} else if governor.is_none() || machine.stopped_for_good(cpu) {";
         let gate = run[..nap].rfind(gate_text).expect("the nap is not gated on the governor");
         assert!(!run[gate + gate_text.len()..nap].contains('}'), "the governor gate does not enclose the nap");
         assert!(!run.contains(".rebase("), "the pump rebases the governor again");

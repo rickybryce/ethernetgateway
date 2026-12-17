@@ -1136,6 +1136,7 @@
                     <tr><td>Too many retries</td><td>The transfer is cancelled with three <code>CAN</code> (0x18) bytes.</td></tr>
                     <tr><td>Deliberate abort</td><td><strong>Two</strong> consecutive <code>CAN</code> bytes from either side abort the session (a lone <code>CAN</code> is treated as line noise).</td></tr>
                     <tr><td>File exceeds 8&nbsp;MB</td><td>The receiver aborts with three <code>CAN</code> bytes.</td></tr>
+                    <tr><td>YMODEM batch exceeds 64&nbsp;MB in all</td><td>The same; the files already received are kept.</td></tr>
                     <tr><td>Telnet binary data</td><td>Over telnet, <code>0xFF</code> (IAC) is doubled per RFC&nbsp;854 when IAC mode is on; <code>CR</code> passes through literally (no CR&nbsp;NUL stuffing) &mdash; toggle it with <strong>I</strong> on the File Transfer menu. SSH and serial links skip this.</td></tr>
                 </table>
             </div>

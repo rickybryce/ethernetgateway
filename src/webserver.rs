@@ -4,7 +4,7 @@
 //! private/loopback source IPs unless `disable_ip_safety` is set — applied
 //! regardless of whether login is required (M-9), which DIFFERS from the
 //! telnet listener (there, enabling `security_enabled` opens any IP; here it
-//! does not, because this page renders the password + API key).  HTTP Basic
+//! does not, because this page renders the API key and can change the login).  HTTP Basic
 //! auth is gated by the same `security_enabled` flag using the telnet
 //! `username` / `password`.
 //!
@@ -140,6 +140,10 @@ pub fn start_web_server(
                         }
                         Err(e) => {
                             glog!("Web server: accept failed: {}", e);
+                            // As every other listener here: out of descriptors,
+                            // accept fails at once, and retrying at once held a
+                            // core and filled the log.
+                            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                         }
                     }
                 }
@@ -171,8 +175,8 @@ async fn write_service_unavailable(stream: &mut tokio::net::TcpStream) -> std::i
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nRetry-After: 5\r\n\r\n",
         body.len(),
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    send_all(stream, head.as_bytes()).await?;
+    send_all(stream, body).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -762,7 +766,10 @@ async fn handle_connection(
             // Live serial-port re-scan for the refresh button.  The
             // JS picks up the result and rewrites the option list of
             // both serial selects without a full page reload.
-            let ports = crate::gui::detect_serial_ports();
+            // Off the worker, as telnet's scan is: it asks the OS.
+            let ports = tokio::task::spawn_blocking(crate::gui::detect_serial_ports)
+                .await
+                .unwrap_or_default();
             let body = serial_ports_json(&ports);
             write_response(
                 &mut stream,
@@ -822,7 +829,7 @@ async fn handle_connection(
                 // (`/serial-live`, and the `warn-serial-restart` modal).
                 SaveAction::SaveAndRestartSerial => {
                     let changed =
-                        crate::serial::ports_changed(&before, &crate::config::get_config());
+                        crate::serial::ports_to_restart(&before, &crate::config::get_config());
                     for &id in &changed {
                         crate::serial::restart_serial(id);
                     }
@@ -1190,6 +1197,27 @@ fn decode_base64(input: &str) -> Vec<u8> {
     out
 }
 
+/// How long a client may take to accept *any* of what is being sent to it.
+const WRITE_STALL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Write all of `bytes`, giving up when the client accepts nothing for
+/// [`WRITE_STALL`].  Per write rather than for the whole reply, so a slow link
+/// is fine and only a stopped one ends: a client that asked for a page and
+/// never read it held its in-flight slot for as long as it stayed connected,
+/// and [`MAX_INFLIGHT`] of them locked everyone else out.
+async fn send_all<W: tokio::io::AsyncWrite + Unpin>(stream: &mut W, mut bytes: &[u8]) -> std::io::Result<()> {
+    while !bytes.is_empty() {
+        let sent = tokio::time::timeout(WRITE_STALL, stream.write(bytes)).await.map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "the client stopped reading the reply")
+        })??;
+        if sent == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[sent..];
+    }
+    Ok(())
+}
+
 /// Write a 429 Too Many Requests response with `Retry-After` so a
 /// well-behaved client knows roughly how long to back off.  Used after
 /// the lockout map records too many failed Basic-Auth attempts from
@@ -1203,8 +1231,8 @@ async fn write_locked_out(
         body.len(),
         LOCKOUT_RETRY_SECS,
     );
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    send_all(stream, head.as_bytes()).await?;
+    send_all(stream, body).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -1221,7 +1249,7 @@ async fn write_redirect(
         "HTTP/1.1 303 See Other\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
         location,
     );
-    stream.write_all(head.as_bytes()).await?;
+    send_all(stream, head.as_bytes()).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -1267,8 +1295,8 @@ async fn write_response(
         head.push_str("WWW-Authenticate: Basic realm=\"Ethernet Gateway\"\r\n");
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
-    stream.write_all(body).await?;
+    send_all(stream, head.as_bytes()).await?;
+    send_all(stream, body).await?;
     stream.flush().await?;
     let _ = stream.shutdown().await;
     Ok(())
@@ -1298,13 +1326,19 @@ fn take_master_password_entry(fields: &HashMap<String, String>) -> Option<String
     )
 }
 
-/// `{"a":true,"b":false}` -- [`crate::serial::port_session_live`] per port.
+/// `{"a":true,"b":false,"behind_a":false,"behind_b":false}` --
+/// [`crate::serial::port_session_live`] per port, and whether a serial Save
+/// would restart it for a change stored earlier.
 fn serial_live_json() -> String {
     use crate::config::SerialPortId;
+    let cfg = crate::config::get_config();
+    let behind = crate::serial::ports_to_restart(&cfg, &cfg);
     format!(
-        "{{\"a\":{},\"b\":{}}}",
+        "{{\"a\":{},\"b\":{},\"behind_a\":{},\"behind_b\":{}}}",
         crate::serial::port_session_live(SerialPortId::A),
         crate::serial::port_session_live(SerialPortId::B),
+        behind.contains(&SerialPortId::A),
+        behind.contains(&SerialPortId::B),
     )
 }
 
@@ -1358,7 +1392,7 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
             SaveAction::Save,
         );
     };
-    let fields = parse_form(text);
+    let mut fields = parse_form(text);
     if fields.is_empty() {
         return (
             "Save ignored: empty or malformed form submission.".to_string(),
@@ -1367,7 +1401,23 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     }
     let action = SaveAction::from_form(fields.get("action").map(String::as_str));
     let old_cfg = config::get_config();
-    let (mut updates, mut notice) = collect_form_updates(&fields, &old_cfg);
+    // Only what was edited on the page is saved.  It submits every field, so a
+    // page left open put back each setting changed since from telnet, the
+    // desktop or `AT&W`.  A page this run did not draw is taken as it stands.
+    let drawn = drawn_config(&fields);
+    let shown = drawn.as_ref().map_or(&old_cfg, |d| &d.cfg);
+    let (mut updates, mut notice) = collect_form_updates(&fields, shown);
+    if let Some(drawn) = &drawn {
+        updates = config::pairs_changing(&drawn.cfg, updates);
+        // One setting, many boxes: only the boxes that were changed.
+        if let Some((_, list)) = updates.iter_mut().find(|(k, _)| k == "addons_disabled")
+            && let Some(v) =
+                addons_disabled_from_form(&fields, &drawn.cfg.addons_disabled, &old_cfg.addons_disabled)
+        {
+            *list = v;
+        }
+        drop_unedited_mounts(&mut fields, &drawn.mounts);
+    }
 
     // "Default port" resets the CP/M virtual-modem port whatever the select
     // was showing, so it works as a one-click recovery rather than needing the
@@ -1548,12 +1598,13 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     // everything else on the page.  Its answer, not a check made beforehand,
     // because it decides under the config lock -- the same answer telnet and
     // the desktop editor report.
-    if let Some(clash) = config::update_config_values(&pairs) {
+    let (clash, unwritten) = config::update_config_values_reporting(&pairs);
+    if let Some(clash) = clash {
         // Nothing about the web listener changed, so its "reconnect at the
         // new port" must not stand: acted on, it loses the page.  Always the
         // tail of a sentence ("saved." or "not changed.") and so preceded by
         // its one space.
-        let reconnect = web_reconnect_warning(&fields, &old_cfg);
+        let reconnect = web_reconnect_warning(&fields, shown);
         if !reconnect.is_empty() {
             notice = notice.replacen(&format!(" {reconnect}"), "", 1);
         }
@@ -1564,6 +1615,23 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
         notice = format!("{notice} {msg}");
     }
 
+    if let Some(why) = unwritten {
+        // Held in memory, but gone at the next start.  And not restarted into: the
+        // restart is the one thing sure to lose it.
+        logger::log(format!("Web: configuration NOT saved: {why}"));
+        // What else happened still did: a clash, a refused mount, a new disk.
+        // Not the reconnect line: nothing restarts.
+        let mut rest = notice.strip_prefix("Configuration saved.").unwrap_or(&notice).to_string();
+        let reconnect = web_reconnect_warning(&fields, shown);
+        if !reconnect.is_empty() {
+            rest = rest.replacen(&format!(" {reconnect}"), "", 1);
+        }
+        let msg = format!(
+            "NOT saved to the configuration file: {why}. The changes are kept in memory until \
+             the gateway stops; nothing was restarted.{rest}"
+        );
+        return (msg, SaveAction::Save);
+    }
     logger::log("Web: configuration saved.".into());
     (notice, action)
 }
@@ -1676,7 +1744,9 @@ fn bool_checkbox_gated_off(key: &str, fields: &HashMap<String, String>) -> bool 
 }
 
 /// What a save's web-listener change will do to this very connection --
-/// "disabled" or "port changed", or nothing.  Its own function so a save that
+/// "disabled" or "port changed", or nothing.  The listener reads its settings
+/// only when the server starts, so a save that does not restart says so rather
+/// than sending the operator to a port nothing is on yet.  Its own function so a save that
 /// ends up *not* applying the listener settings (two on one port) can take
 /// back exactly the sentence it would otherwise leave standing.
 fn web_reconnect_warning(fields: &HashMap<String, String>, old_cfg: &Config) -> String {
@@ -1684,13 +1754,23 @@ fn web_reconnect_warning(fields: &HashMap<String, String>, old_cfg: &Config) -> 
         .get("web_enabled")
         .map(|v| is_truthy(v))
         .unwrap_or(false);
-    let new_web_port = fields.get("web_port").and_then(|s| s.parse::<u16>().ok());
+    // Zero is refused by the config, so it changes nothing.
+    let new_web_port = fields.get("web_port").and_then(|s| s.parse::<u16>().ok()).filter(|&v| v >= 1);
+    let restarting = fields.get("action").map(String::as_str) == Some("save_and_restart");
     if old_cfg.web_enabled && !new_web_enabled {
-        "Web server disabled — this connection will stop responding.".into()
+        if restarting {
+            "Web server disabled — this connection will stop responding.".into()
+        } else {
+            "Web server disabled — it stops at the next server restart.".into()
+        }
     } else if let Some(v) = new_web_port
         && v != old_cfg.web_port
     {
-        format!("Web server port changed to {}. Reconnect at the new port.", v)
+        if restarting {
+            format!("Web server port changed to {}. Reconnect at the new port.", v)
+        } else {
+            format!("Web server port changed to {}; it moves there at the next server restart.", v)
+        }
     } else {
         String::new()
     }
@@ -1825,7 +1905,7 @@ fn collect_form_updates(
     // It **overrides** the select rather than merging with it: both controls
     // are submitted on every save and the select always carries something, so
     // there is no merge to do -- and a person who typed a filename meant it.
-    if let Some(v) = addons_disabled_from_form(fields, &old_cfg.addons_disabled) {
+    if let Some(v) = addons_disabled_from_form(fields, &old_cfg.addons_disabled, &old_cfg.addons_disabled) {
         updates.push(("addons_disabled".to_string(), v));
     }
 
@@ -2525,7 +2605,23 @@ function vdmKeyBytes(e) {
   }
   return null;
 }
+/* One request at a time, and whatever is typed meanwhile goes in the next:
+   each request is a connection of its own, so two in flight could arrive in
+   either order and the guest would read the letters swapped. */
+var vdmKeyQueue = [];
+var vdmKeyBusy = false;
 function vdmSendKeys(bytes) {
+  vdmKeyQueue.push({id: vdmCurrent, bytes: bytes});
+  vdmPumpKeys();
+}
+function vdmPumpKeys() {
+  if (vdmKeyBusy || vdmKeyQueue.length === 0) { return; }
+  var id = vdmKeyQueue[0].id;
+  var bytes = [];
+  while (vdmKeyQueue.length && vdmKeyQueue[0].id === id) {
+    bytes = bytes.concat(vdmKeyQueue.shift().bytes);
+  }
+  vdmKeyBusy = true;
   var enc = '';
   for (var i = 0; i < bytes.length; i++) {
     enc += '%' + ('0' + bytes[i].toString(16)).slice(-2);
@@ -2533,7 +2629,7 @@ function vdmSendKeys(bytes) {
   fetch('/vdm/key', {
     method: 'POST',
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-    body: 'id=' + vdmCurrent + '&k=' + enc
+    body: 'id=' + id + '&k=' + enc
   }).then(function(r) { return r.json(); }).then(function(d) {
     if (!d.typed && d.why === 'off') {
       /* The operator turned typing off while this page was open.  Say so once
@@ -2541,7 +2637,10 @@ function vdmSendKeys(bytes) {
       VDM_INPUT = false;
       vdmKbNote();
     }
-  }).catch(function() {});
+  }).catch(function() {}).then(function() {
+    vdmKeyBusy = false;
+    vdmPumpKeys();
+  });
 }
 /* ---- Joystick -------------------------------------------------------------
    The board is a LEVEL, not a stream of presses, so the page reports the whole
@@ -2574,7 +2673,7 @@ var JOY_SEEN = false;
 var joyBeat = null;
 
 function joyBit(e) {
-  if (!JOY_ON || e.ctrlKey || e.altKey || e.metaKey) { return 0; }
+  if (!JOY_ON) { return 0; }
   var k = (e.key || '').toLowerCase();
   return VDM_JOY_KEYS[k] || 0;
 }
@@ -2611,6 +2710,9 @@ function joyStopBeat() {
 }
 
 function joyKeydown(e) {
+  /* A modifier makes it a shortcut -- going down only.  Let go while Ctrl is
+     held, the key is still let go, and ignoring that left the stick over. */
+  if (e.ctrlKey || e.altKey || e.metaKey) { return false; }
   var bit = joyBit(e);
   if (!bit) { return false; }
   e.preventDefault();
@@ -2868,6 +2970,69 @@ const DEFAULT_SUBMIT: &str = "<button type=\"submit\" name=\"action\" value=\"sa
      style=\"position:absolute;left:-10000px;width:1px;height:1px;overflow:hidden\">\
      Save and Restart</button>";
 
+/// The settings the last pages were drawn from, by the number each carries, so
+/// a save can tell an edit from a value that only came back.  Kept here and not
+/// in the page: some of them are secrets.
+static DRAWN: std::sync::Mutex<std::collections::VecDeque<DrawnPage>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[derive(Clone)]
+struct DrawnPage {
+    id: u64,
+    cfg: Config,
+    /// What the sixteen drive boxes showed.  Not `cpm_mounts`: a disk that
+    /// could not be mounted is in that and not in its box.
+    mounts: Vec<Option<String>>,
+}
+
+/// How many of those are kept.
+const DRAWN_MAX: usize = 64;
+
+fn remember_drawn(cfg: &Config) -> u64 {
+    // Counts from the clock, so a page from before a restart matches nothing.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_micros() as u64);
+    let _ = NEXT.compare_exchange(0, start, Ordering::SeqCst, Ordering::SeqCst);
+    let mounts = crate::cpm::image::drive_image_names();
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    // The same page again takes no new place, or a monitor reading it every
+    // minute pushed out the one somebody is editing.
+    if let Some(at) = drawn.iter().position(|d| d.cfg == *cfg && d.mounts == mounts)
+        && let Some(page) = drawn.remove(at)
+    {
+        let id = page.id;
+        drawn.push_back(page);
+        return id;
+    }
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    while drawn.len() >= DRAWN_MAX {
+        drawn.pop_front();
+    }
+    drawn.push_back(DrawnPage { id, cfg: cfg.clone(), mounts });
+    id
+}
+
+/// Take the drives left as they were drawn out of the form, which reads as
+/// "not submitted": what is there now stays.  A drive a boot could not give
+/// back stays in, because the page says "Save to retry" beside it.
+fn drop_unedited_mounts(fields: &mut HashMap<String, String>, drawn: &[Option<String>]) {
+    for drive0 in 0..crate::cpm::NUM_DRIVES {
+        let key = format!("cpm_mount_{}", (b'a' + drive0) as char);
+        let was = drawn.get(drive0 as usize).and_then(|n| n.as_deref()).unwrap_or("");
+        if fields.get(&key).is_some_and(|now| now == was) && !crate::cpm::image::is_unrestored(drive0) {
+            fields.remove(&key);
+        }
+    }
+}
+
+fn drawn_config(fields: &HashMap<String, String>) -> Option<DrawnPage> {
+    let id: u64 = fields.get("drawn")?.parse().ok()?;
+    let drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    drawn.iter().find(|d| d.id == id).cloned()
+}
+
 fn render_main_page(cfg: &Config, notice: Option<String>, show_port_check: bool) -> String {
     let mut out = String::with_capacity(32 * 1024);
     out.push_str("<!doctype html><html lang=\"en\"><head>");
@@ -2890,6 +3055,7 @@ fn render_main_page(cfg: &Config, notice: Option<String>, show_port_check: bool)
     // submit buttons inside one form is the canonical HTML way to
     // model "same data, different intent."
     out.push_str("<form method=\"post\" action=\"/save\" id=\"cfg-form\">");
+    out.push_str(&format!("<input type=\"hidden\" name=\"drawn\" value=\"{}\">", remember_drawn(cfg)));
     // **What Enter does.**  A browser submits a form from Enter in a text box
     // by "clicking" its *first* submit button in tree order -- so whatever is
     // drawn first decides it.  That was the Server frame's Save and Restart
@@ -4065,6 +4231,17 @@ fn render_more_popups(cfg: &Config) -> String {
     let zsel = |target: f32| -> &'static str {
         if zf.is_some_and(|z| (z - target).abs() < 0.01) { "selected" } else { "" }
     };
+    // A factor the list does not carry is still a valid setting, and is offered
+    // as itself: with nothing selected the browser submits the first option, so
+    // a Save of anything else reset the scale to Auto.
+    let z_custom = match zf {
+        Some(z) if ![0.75, 1.0, 1.25, 1.5, 2.0].iter().any(|t: &f32| (z - t).abs() < 0.01) => format!(
+            "<option value=\"{}\" selected>{:.0}%</option>",
+            html_escape(cfg.gui_zoom.trim()),
+            z * 100.0
+        ),
+        _ => String::new(),
+    };
     // Server More — session cap, idle timeout, gateway advanced.
     out.push_str(&format!(
         "<div class=\"modal\" id=\"more-server\"><div class=\"modal-body wide\">\
@@ -4257,7 +4434,7 @@ fn render_more_popups(cfg: &Config) -> String {
          <option value=\"1.0\" {z100}>100%</option>\
          <option value=\"1.25\" {z125}>125%</option>\
          <option value=\"1.5\" {z150}>150%</option>\
-         <option value=\"2.0\" {z200}>200%</option>\
+         <option value=\"2.0\" {z200}>200%</option>{z_custom}\
          </select></div>\
          <h3>Log File</h3>\
          <div class=\"row\">{logfile}</div>\
@@ -4615,7 +4792,7 @@ fn render_more_popups(cfg: &Config) -> String {
              character and then printing the character they deleted. CP/M 1.x is \
              the opposite: the rubout is its editing key and BS prints a literal \
              ^H. This is the whole answer: set it to match the disk you \
-             this.</span>\
+             boot.</span>\
              <span class=\"label\">Printer output:</span>\
              <select name=\"cpm_printer\">{cpm_printer_options}</select>\
              <span class=\"hint\">Where CP/M printer output goes. Reaches both \
@@ -4918,16 +5095,22 @@ fn addons_check_notice(result: Result<Vec<crate::addons::update::Offer>, String>
     }
 }
 
-/// The `addons_disabled` a save makes: the stored list, with each add-on the
-/// page listed switched by its box.  `None` when the form held no add-on
+/// The `addons_disabled` a save makes: the `stored` list, with each add-on
+/// whose box differs from the list as `drawn` switched by it.  `None` when the form held no add-on
 /// list (a form from before add-ons, or a test's partial one).  Separated by
 /// `/`, which no folder name can hold.
-fn addons_disabled_from_form(fields: &HashMap<String, String>, stored: &str) -> Option<String> {
+fn addons_disabled_from_form(
+    fields: &HashMap<String, String>,
+    drawn: &str,
+    stored: &str,
+) -> Option<String> {
     let listed = fields.get("addons_listed")?;
     let mut list = stored.to_string();
     for id in listed.split('/').map(str::trim).filter(|s| !s.is_empty()) {
         let on = fields.get(&format!("{ADDON_ON_PREFIX}{id}")).is_some_and(|v| is_truthy(v));
-        list = crate::addons::with_switched(&list, id, on);
+        if on == drawn.split(',').any(|off| off.trim() == id) {
+            list = crate::addons::with_switched(&list, id, on);
+        }
     }
     Some(list)
 }
@@ -5795,8 +5978,9 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
 // the gateway which ports are in use (/serial-live) and, when a changed one
 // is, shows warn-serial-restart: Continue submits, Cancel saves nothing.  A
 // port's state is every serial_<port>_ field the form would submit, compared
-// with the same at page load -- the server restarts by the same rule (the
-// port's own settings changed), so the two agree on which port is meant.
+// with the same at page load, and for a Kermit port whether it is the
+// master's to serve.  The server also restarts a port that is behind a change
+// stored earlier, and says which those are.
 (function() {
   var form = document.getElementById('cfg-form');
   if (!form) return;
@@ -5805,6 +5989,10 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
     new FormData(form).forEach(function(v, k) {
       if (k.indexOf('serial_' + p + '_') === 0) parts.push(k + '=' + v);
     });
+    if (parts.indexOf('serial_' + p + '_mode=kermit') >= 0) {
+      var role = form.elements['gateway_role'], host = form.elements['slave_master_host'];
+      parts.push('relayed=' + !!(role && role.value === 'slave' && host && host.value.trim()));
+    }
     return parts.sort().join('&');
   }
   var initial = { a: portState('a'), b: portState('b') };
@@ -5813,7 +6001,6 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
     var btn = e.submitter;
     if (confirmed || !btn || btn.value !== 'save_and_restart_serial') return;
     var changed = ['a', 'b'].filter(function(p) { return portState(p) !== initial[p]; });
-    if (!changed.length) return;
     e.preventDefault();
     function go() {
       confirmed = true;
@@ -5827,11 +6014,13 @@ document.querySelectorAll('.warn-cancel').forEach(function(b) {
     fetch('/serial-live', { cache: 'no-store' })
       .then(function(r) { return r.json(); })
       .then(function(live) {
-        var busy = changed.filter(function(p) { return live[p]; });
+        var busy = ['a', 'b'].filter(function(p) {
+          return live[p] && (changed.indexOf(p) >= 0 || live['behind_' + p]);
+        });
         if (busy.length) ask(busy); else go();
       })
       // Could not tell: warn rather than risk dropping someone unasked.
-      .catch(function() { ask(changed); });
+      .catch(function() { ask(changed.length ? changed : ['a', 'b']); });
   });
 })();
 // Save and Restart restarts the whole server and so drops every connection.
@@ -6021,9 +6210,9 @@ function refreshSerialPorts() {
     document.querySelectorAll('select.serial-port-select').forEach(function(sel) {
       // Preserve the operator's current choice — they may have just
       // picked a value, and a background refresh shouldn't reset it.
-      // Falls back to data-current (the on-page-render value) if the
-      // select hasn't been touched yet.
-      var keep = sel.value || sel.dataset.current || '';
+      // The stored device is always an option (marked \"(saved)\" when it is
+      // not plugged in), so an empty value means \"(none)\" was chosen.
+      var keep = sel.value;
       var html = '<option value=\"\"' + (keep === '' ? ' selected' : '') + '>(none)</option>';
       var inList = false;
       detected.forEach(function(p) {
@@ -6492,8 +6681,9 @@ mod tests {
         );
         assert_eq!(
             code.matches("self.save_and_restart_all()").count(),
-            2,
-            "restarted only from request_save_and_restart and the window"
+            3,
+            "restarted only from request_save_and_restart, the window, and the disk \
+             screen's popup, which says itself that every session ends"
         );
         let ask = &code[code.find("fn request_save_and_restart(").expect("the ask")..];
         let ask = &ask[..ask.find("\n    }\n").expect("its end")];
@@ -6516,7 +6706,9 @@ mod tests {
             "fetch('/serial-live', { cache: 'no-store' })",
             "if (busy.length) ask(busy); else go();",
             "showWarn('warn-serial-restart', null, go);",
-            ".catch(function() { ask(changed); });",
+            ".catch(function() { ask(changed.length ? changed : ['a', 'b']); });",
+            // A port behind an earlier plain Save restarts too.
+            "return live[p] && (changed.indexOf(p) >= 0 || live['behind_' + p]);",
             // Continue runs the modal's own callback, or Continue would only close it.
             "var cb = warnContinueCb[b.dataset.warn];",
         ] {
@@ -6528,13 +6720,14 @@ mod tests {
             let v = &json[at + rest.len()..];
             assert!(v.starts_with("true") || v.starts_with("false"), "{json}");
         }
+        assert!(json.contains("\"behind_a\":") && json.contains("\"behind_b\":"), "{json}");
 
         let src = include_str!("webserver.rs").replace("\r\n", "\n");
         let code = &src[..src.find("#[cfg(test)]").expect("the tests")];
         assert!(code.contains("(\"GET\", \"/serial-live\") => {"), "the live endpoint is gone");
         let arm = &code[code.find("SaveAction::SaveAndRestartSerial => {").expect("the serial arm")..];
         let arm = &arm[..arm.find("SaveAction::SaveAndRestart => {").expect("the next arm")];
-        assert!(arm.contains("crate::serial::ports_changed(&before, &crate::config::get_config());"));
+        assert!(arm.contains("crate::serial::ports_to_restart(&before, &crate::config::get_config());"));
         assert!(arm.contains("for &id in &changed {\n                        crate::serial::restart_serial(id);"));
         assert!(!arm.contains("restart_all"), "a serial Save restarts both ports again");
     }
@@ -7018,6 +7211,64 @@ mod tests {
         assert!(same_origin_ok(&req(&[("origin", "http://whatever")])));
     }
 
+    /// The listener reads its port when the server starts, so only a save that
+    /// restarts may say to reconnect there -- and port 0, which the config
+    /// refuses, is no change at all.
+    #[test]
+    fn test_the_reconnect_line_is_only_for_a_save_that_restarts() {
+        let cfg = Config { web_enabled: true, web_port: 8080, ..Config::default() };
+        let say = |body: &str| web_reconnect_warning(&parse_form(body), &cfg);
+        assert!(say("web_enabled=true&web_port=8099&action=save_and_restart").contains("Reconnect at"));
+        let later = say("web_enabled=true&web_port=8099&action=save");
+        assert!(later.contains("next server restart") && !later.contains("Reconnect"), "{later}");
+        assert!(say("web_port=8080&action=save_and_restart").contains("will stop responding"));
+        assert!(say("web_port=8080&action=save").contains("next server restart"));
+        assert_eq!(say("web_enabled=true&web_port=0&action=save_and_restart"), "");
+    }
+
+    /// A display scale the list does not carry keeps its place: with no option
+    /// selected a browser submits the first, and any Save reset it to Auto.
+    #[test]
+    fn test_a_custom_display_scale_is_offered_as_itself() {
+        let page = |z: &str| {
+            let html = render_more_popups(&Config { gui_zoom: z.into(), ..Config::default() });
+            let at = html.find("<select name=\"gui_zoom\">").expect("the scale select");
+            let end = at + html[at..].find("</select>").expect("its end");
+            html[at..end].to_string()
+        };
+        let custom = page("1.1");
+        assert!(custom.contains("<option value=\"1.1\" selected>110%</option>"), "{custom}");
+        for z in ["auto", "1", "2.0"] {
+            assert_eq!(page(z).matches("selected").count(), 1, "{z}: {}", page(z));
+            assert_eq!(page(z).matches("<option").count(), 6, "{z}");
+        }
+    }
+
+    /// A client that stops reading gives its slot back; one that is merely slow
+    /// keeps going.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_client_that_stops_reading_is_let_go() {
+        use tokio::io::AsyncReadExt;
+        let (mut server, mut client) = tokio::io::duplex(64);
+        let body = vec![b'x'; 1000];
+        let err = send_all(&mut server, &body).await.expect_err("nobody is reading");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let (mut server, mut slow) = tokio::io::duplex(64);
+        let reader = tokio::spawn(async move {
+            let mut got = 0;
+            let mut buf = [0u8; 64];
+            while got < 1000 {
+                tokio::time::sleep(WRITE_STALL / 2).await;
+                got += slow.read(&mut buf).await.unwrap();
+            }
+            got
+        });
+        send_all(&mut server, &body).await.expect("a slow reader is not a stopped one");
+        assert_eq!(reader.await.unwrap(), 1000);
+        let _ = client.read(&mut [0u8; 1]).await;
+    }
+
     /// **A web save refused for a port clash says so, and takes back only the
     /// reconnect sentence.**  The listener settings are kept as they were, so
     /// "Reconnect at the new port" would send the operator to a port nothing
@@ -7046,8 +7297,36 @@ mod tests {
         assert_eq!(live.web_port, base.web_port, "the clashing port was saved");
         assert_eq!(live.max_sessions, 7, "the rest of the page was thrown away");
 
+        // A page drawn before a change elsewhere does not put it back.
+        let old_page = config::get_config();
+        let id = remember_drawn(&old_page);
+        config::update_config_values(&[("max_sessions", "9"), ("weather_location", "Rome")]);
+        let body = format!("{}&weather_location=Oslo&drawn={id}", form(base.web_port, "7"));
+        apply_form_post(body.as_bytes());
+        let live = config::get_config();
+        assert_eq!(live.max_sessions, 9, "put back by an old page");
+        assert_eq!(live.weather_location, "Oslo", "the edit was not saved");
+        assert!(drawn_config(&parse_form("drawn=1")).is_none());
+        // A page read again and again does not push out the one being edited.
+        for _ in 0..DRAWN_MAX + 1 {
+            remember_drawn(&live);
+        }
+        assert!(drawn_config(&parse_form(&format!("drawn={id}"))).is_some(), "forgotten");
+        assert!(render_main_page(&live, None, false).contains("name=\"drawn\" value=\""));
+
+        // A write that fails says so, keeps the clash, and restarts nothing.
+        {
+            let _blocked = config::BlockedConfigFile::new();
+            let body = format!("{}&action=save_and_restart", form(base.telnet_port, "8"));
+            let (notice, action) = apply_form_post(body.as_bytes());
+            assert!(notice.starts_with("NOT saved to the configuration file: "), "{notice}");
+            assert!(notice.contains("kept in memory") && notice.contains("Not saved: port"), "{notice}");
+            assert!(action == SaveAction::Save, "restarted into the old file");
+            assert_eq!(config::get_config().max_sessions, 8);
+        }
+
         // Positive control: a free port is saved and the line is kept.
-        let (notice, _) = apply_form_post(form(8099, "7").as_bytes());
+        let (notice, _) = apply_form_post(format!("{}&action=save_and_restart", form(8099, "7")).as_bytes());
         assert!(notice.contains("Reconnect at the new port"), "{notice}");
         assert!(!notice.contains("Not saved"), "{notice}");
         assert_eq!(config::get_config().web_port, 8099);
@@ -9163,6 +9442,26 @@ mod tests {
     /// role-gated checkboxes, and the same reason it needs a test.
     ///
     /// **It takes the registry lock, and that is not a formality.**
+    /// Only a drive changed on the page is submitted, judged by what its box
+    /// showed: a disk that failed to mount and is picked again is a change.
+    #[test]
+    fn test_a_drive_left_as_drawn_is_not_submitted() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        crate::cpm::image::registry::tests_reset();
+        let mut drawn = vec![None; crate::cpm::NUM_DRIVES as usize];
+        drawn[1] = Some("b.dsk".to_string());
+        drawn[4] = Some("e.dsk".to_string());
+        crate::cpm::image::registry::note_unrestored(4, "e.dsk");
+        let mut f = parse_form(
+            "cpm_mount_a=&cpm_mount_b=b.dsk&cpm_mount_c=again.dsk&cpm_mount_e=e.dsk",
+        );
+        drop_unedited_mounts(&mut f, &drawn);
+        let mut left: Vec<_> = f.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["cpm_mount_c", "cpm_mount_e"]);
+        crate::cpm::image::registry::forget_unrestored(4);
+    }
+
     /// `apply_cpm_mount_form` is not a pure function: a submitted-but-empty
     /// select means "drive folder", so this call really does unmount drive B:
     /// in the process-global table.  This test used to run without the lock on
@@ -9903,11 +10202,16 @@ mod usage_help_tests {
     #[test]
     fn test_the_addons_popup_switches_only_what_it_listed() {
         let mut form: HashMap<String, String> = HashMap::new();
-        assert_eq!(addons_disabled_from_form(&form, "x"), None, "no list, no change");
+        assert_eq!(addons_disabled_from_form(&form, "x", "x"), None, "no list, no change");
         form.insert("addons_listed".into(), "hello/guess".into());
         form.insert(format!("{ADDON_ON_PREFIX}hello"), "true".into());
         // `chess` was off and not on the page; `hello` is ticked, `guess` not.
-        assert_eq!(addons_disabled_from_form(&form, "chess,hello").as_deref(), Some("chess,guess"));
+        assert_eq!(addons_disabled_from_form(&form, "chess,hello", "chess,hello").as_deref(), Some("chess,guess"));
+        // Switched off elsewhere since the page was drawn, and not touched on it.
+        assert_eq!(
+            addons_disabled_from_form(&form, "chess,hello,guess", "chess,hello,zork").as_deref(),
+            Some("chess,zork")
+        );
         let cfg = Config { addons_disabled: "guess".into(), ..Config::default() };
         let a = |id: &str| crate::addons::AddOn {
             dir: std::path::PathBuf::from("/nonexistent"),

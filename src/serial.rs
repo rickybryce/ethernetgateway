@@ -856,6 +856,78 @@ pub fn ports_changed(before: &config::Config, after: &config::Config) -> Vec<Ser
         .collect()
 }
 
+/// What each port is running with -- its settings, and whether its Kermit
+/// server is the master's -- recorded by its manager when it starts and by the
+/// AT commands that save what the modem already has.
+static APPLIED_PORT: [std::sync::Mutex<Option<AppliedPort>>; 2] =
+    [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+
+type AppliedPort = (config::SerialPortConfig, bool);
+
+/// Change what `id` is recorded as running with, if it has been started.
+fn update_applied(id: SerialPortId, f: impl FnOnce(&mut config::SerialPortConfig)) {
+    if let Some((port, _)) =
+        APPLIED_PORT[id.index()].lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        f(port);
+    }
+}
+
+/// `AT&W` and `ATZ` leave the modem and its stored settings the same.
+fn applied_modem_settings(applied: &mut config::SerialPortConfig, stored: &config::SerialPortConfig) {
+    *applied = config::SerialPortConfig {
+        echo: stored.echo,
+        verbose: stored.verbose,
+        quiet: stored.quiet,
+        s_regs: stored.s_regs.clone(),
+        x_code: stored.x_code,
+        dtr_mode: stored.dtr_mode,
+        flow_mode: stored.flow_mode,
+        dcd_mode: stored.dcd_mode,
+        stored_numbers: stored.stored_numbers.clone(),
+        petscii_translate: stored.petscii_translate,
+        ..applied.clone()
+    };
+}
+
+/// Whether a port running with `applied` is out of step with `stored`.  The
+/// gateway PETSCII choice is left out: it is read when a gateway is opened.
+fn port_needs_restart(applied: &config::SerialPortConfig, stored: &config::SerialPortConfig) -> bool {
+    let running = config::SerialPortConfig {
+        gateway_petscii: stored.gateway_petscii.clone(),
+        ..applied.clone()
+    };
+    running != *stored
+}
+
+/// The ports a save has to restart: those it changed, those an earlier plain
+/// Save changed without restarting (so `before` already holds the new values),
+/// and a Kermit port that has to move between this gateway's own server and
+/// the master's.
+pub fn ports_to_restart(before: &config::Config, after: &config::Config) -> Vec<SerialPortId> {
+    let applied = [0, 1].map(|i| APPLIED_PORT[i].lock().unwrap_or_else(|e| e.into_inner()).clone());
+    ports_to_restart_given(&applied, before, after)
+}
+
+fn ports_to_restart_given(
+    applied: &[Option<AppliedPort>; 2],
+    before: &config::Config,
+    after: &config::Config,
+) -> Vec<SerialPortId> {
+    let changed = ports_changed(before, after);
+    SERIAL_PORT_IDS
+        .into_iter()
+        .filter(|&id| {
+            let relayed = kermit_relayed_to_master(after, id);
+            changed.contains(&id)
+                || kermit_relayed_to_master(before, id) != relayed
+                || applied[id.index()].as_ref().is_some_and(|(port, was_relayed)| {
+                    *was_relayed != relayed || port_needs_restart(port, after.port(id))
+                })
+        })
+        .collect()
+}
+
 /// Clears a port's call and traffic flags when its thread ends, however it
 /// ends, so a port that has gone away never reads as busy.
 struct PortLiveGuard {
@@ -1036,6 +1108,11 @@ struct ModemState {
     baud: u32,
     /// Connection preserved after +++ escape for ATO to resume.
     active_connection: Option<ActiveConnection>,
+    /// What a parked call has sent since the `+++`, for `ATO` to show first.
+    parked_rx: std::collections::VecDeque<u8>,
+    /// The parked call ended while a command was being typed: its NO CARRIER
+    /// waits for the line to be finished, as V.250 has a modem do.
+    owes_no_carrier: bool,
     /// S-register values (S0–S26).
     s_regs: [u8; NUM_S_REGS],
     /// ATX result-code level (0-4).  Controls whether CONNECT includes a
@@ -1634,6 +1711,11 @@ fn serial_manager(
         SERIAL_RESTART[idx].store(false, Ordering::SeqCst);
         let cfg = config::get_config();
         let port = cfg.port(id).clone();
+        *APPLIED_PORT[idx].lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((port.clone(), kermit_relayed_to_master(&cfg, id)));
+        // Set where a slave's loop can return on its own because the role or
+        // the master changed; the port is then dispatched again at once.
+        let mut redispatch = false;
         if port.enabled && !port.port.is_empty() {
             if port.mode == "console" {
                 if cfg.gateway_role == "slave" {
@@ -1641,6 +1723,7 @@ fn serial_manager(
                     // master and is bridged on demand (master-initiated),
                     // rather than waiting for a local Serial Gateway pick.
                     console_slave_register_tick(id, port, handle.clone(), shutdown.clone());
+                    redispatch = true;
                 } else {
                     console_manager_tick(id, port, handle.clone(), shutdown.clone());
                 }
@@ -1652,6 +1735,7 @@ fn serial_manager(
                 // is what keeps "files always land on the master" true without
                 // synchronising two directories.
                 kermit_slave_relay_tick(id, port, handle.clone(), shutdown.clone());
+                redispatch = true;
             } else if port.mode == "kermit" {
                 // Kermit-server mode: keep the port open and run a
                 // persistent Kermit server directly on the wire, reopening
@@ -1779,6 +1863,7 @@ fn serial_manager(
                             // value from the last configuration save.
                             // Shadowed, so the stale copy is not in scope here.
                             let port = with_saved_profile(&port, config::get_config().port(id));
+                            update_applied(id, |applied| applied_modem_settings(applied, &port));
                             let lost = serial_thread(
                                 id,
                                 &port,
@@ -1837,7 +1922,10 @@ fn serial_manager(
             break;
         }
         // Wait for a restart signal or shutdown
-        while !SERIAL_RESTART[idx].load(Ordering::SeqCst) && !shutdown.load(Ordering::SeqCst) {
+        while !redispatch
+            && !SERIAL_RESTART[idx].load(Ordering::SeqCst)
+            && !shutdown.load(Ordering::SeqCst)
+        {
             std::thread::sleep(Duration::from_millis(250));
         }
         if shutdown.load(Ordering::SeqCst) {
@@ -2105,7 +2193,13 @@ fn console_slave_register_tick(
             id.label()
         );
         crate::relay::set_slave_link(idx, crate::relay::SlaveLinkState::Down);
+        // Until a host is set (or the port stops being relayed): the manager
+        // then dispatches it again, with no restart needed.
         while !aborted(idx) {
+            let now = config::get_config();
+            if !now.slave_master_host.is_empty() || !console_relayed_to_master(&now, id) {
+                break;
+            }
             std::thread::sleep(Duration::from_millis(250));
         }
         return;
@@ -2371,6 +2465,7 @@ fn kermit_slave_relay_tick(
         }
         let cfg = config::get_config();
         if !kermit_relayed_to_master(&cfg, id) {
+            crate::relay::set_slave_link(idx, crate::relay::SlaveLinkState::Down);
             return; // config changed under us; the manager re-reads and re-dispatches
         }
         let host = cfg.slave_master_host.clone();
@@ -2513,6 +2608,13 @@ fn modem_slave_announce_tick(
         // Only announce while this is still a slave modem port with peer-dial
         // on and a master configured — otherwise stop (config changed).
         let cfg = config::get_config();
+        if cfg.gateway_role == "slave" && cfg.slave_master_host.is_empty() {
+            // No master yet.  Wait for one rather than end: nothing starts
+            // this thread again until the port restarts.
+            crate::relay::set_slave_link(idx, crate::relay::SlaveLinkState::Down);
+            slave_backoff(idx, &shutdown, Duration::from_secs(1));
+            continue;
+        }
         let p = cfg.port(id);
         if cfg.gateway_role != "slave"
             || cfg.slave_master_host.is_empty()
@@ -3723,8 +3825,7 @@ fn run_console_bridge<S>(
             }
         }
 
-        // Drain pending writes from the session.  Non-blocking so a
-        // slow port write can't starve our port reads above.
+        // Drain pending writes from the session, until the channel is empty.
         loop {
             match session_to_port_rx.try_recv() {
                 Ok(bytes) => {
@@ -4098,6 +4199,8 @@ fn serial_thread(
         restart,
         baud: port_cfg.baud,
         active_connection: None,
+        parked_rx: Default::default(),
+        owes_no_carrier: false,
         s_regs: parse_s_regs(&port_cfg.s_regs),
         x_code: port_cfg.x_code,
         dtr_mode: port_cfg.dtr_mode,
@@ -4126,6 +4229,7 @@ fn serial_thread(
     let mut port_lost = false;
     let _live = PortLiveGuard { idx: id.index() };
     while !state.shutdown.load(Ordering::SeqCst) && !restart_flag.load(Ordering::SeqCst) {
+        watch_parked_call(&mut state);
         // A call parked by `+++` is a live connection too -- `ATO` resumes it --
         // so a restart would drop it; see `port_session_live`.
         MODEM_PARKED[id.index()].store(state.active_connection.is_some(), Ordering::SeqCst);
@@ -4461,11 +4565,16 @@ enum AtResult {
 /// chaining stops at the first `Error` or chain-terminator (`D...`,
 /// `A`, `O`, `&Z<n>=...`) — nothing on a real modem runs after a
 /// dial / answer / store-number / out-of-range S-reg, so we match that.
+///
+/// `E`, `V` and `Q` are applied here, as the line is read; `stored` is what an
+/// `ATZ` on the line puts back (echo, verbose, quiet), so that in `ATZE0` the
+/// `E0` comes after it.
 fn parse_at_command(
     cmd: &str,
     echo: &mut bool,
     verbose: &mut bool,
     quiet: &mut bool,
+    mut stored: (bool, bool, bool),
 ) -> Vec<AtResult> {
     // The tokenizer below slices `rest_upper`/`rest_orig` at byte offsets
     // produced by `split_at_subcommand`, which counts ASCII bytes.  Any
@@ -4523,6 +4632,14 @@ fn parse_at_command(
         let mut sub = parse_one_at_subcommand(
             token_upper, token_orig, echo, verbose, quiet,
         );
+        // `&W` is carried out after the whole line is read, so a `Z` behind it
+        // goes back to what it will have stored.
+        if sub.contains(&AtResult::SaveConfig) {
+            stored = (*echo, *verbose, *quiet);
+        }
+        if sub.contains(&AtResult::ResetStored) {
+            (*echo, *verbose, *quiet) = stored;
+        }
         let has_error = sub.iter().any(|r| matches!(r, AtResult::Error));
         results.append(&mut sub);
 
@@ -4538,6 +4655,12 @@ fn parse_at_command(
         results.push(AtResult::Ok);
     }
     results
+}
+
+/// A prefix other makers' commands carry: the letter behind it is theirs.
+/// Asked by the CP/M virtual modem too.
+pub(crate) fn is_foreign_prefix(b: u8) -> bool {
+    matches!(b, b'\\' | b'%' | b'*' | b'-' | b'$' | b':' | b')' | b'@')
 }
 
 /// Decide how many bytes the next subcommand on a chained AT line
@@ -4588,6 +4711,14 @@ fn split_at_subcommand(rest: &str) -> (usize, bool) {
             // alone, never chained ahead of another subcommand.  Stays in
             // command mode (does not go online).
             (rest.len(), false)
+        }
+        b'#' => (rest.len(), false), // `#NAME=value`, the older form of `+`
+        p if is_foreign_prefix(p) && bytes.len() >= 2 && bytes[1].is_ascii_alphabetic() =>
+        {
+            // Another maker's prefixed command (`\Q1`, `%E0`, `-K1`): one
+            // token, as `&` is.  Read as a lone prefix, its letter ran as a
+            // command of ours -- `\Q1` silenced the result codes.
+            (if bytes.len() >= 3 && bytes[2].is_ascii_digit() { 3 } else { 2 }, false)
         }
         b'S' => {
             // S?, S<digits>?, or S<digits>=<digits>.  Stop at the
@@ -4725,14 +4856,14 @@ fn parse_one_at_subcommand(
         "?" => vec![AtResult::Help],
         "O" | "O0" => vec![AtResult::Online],
         "A" => vec![AtResult::NoCarrier],
-        "&F" => {
+        "&F" | "&F0" | "&F1" => {
             *echo = true;
             *verbose = true;
             *quiet = false;
             vec![AtResult::Reset]
         }
         "&W" | "&W0" => vec![AtResult::SaveConfig],
-        "&V" => vec![AtResult::ShowConfig],
+        "&V" | "&V0" => vec![AtResult::ShowConfig],
         "X" | "X0" => vec![AtResult::XSet(0)],
         "X1" => vec![AtResult::XSet(1)],
         "X2" => vec![AtResult::XSet(2)],
@@ -4862,9 +4993,9 @@ fn describe_at_token(token_upper: &str, token_orig: &str) -> String {
         "?" => "show AT command help".to_string(),
         "O" | "O0" => "return to online/data mode".to_string(),
         "A" => "answer (manual-answer test)".to_string(),
-        "&F" => "restore factory defaults".to_string(),
+        "&F" | "&F0" | "&F1" => "restore factory defaults".to_string(),
         "&W" | "&W0" => "save settings to config".to_string(),
-        "&V" => "view active settings & registers".to_string(),
+        "&V" | "&V0" => "view active settings & registers".to_string(),
         "+PETSCII=0" => "PETSCII translation OFF".to_string(),
         "+PETSCII=1" => "PETSCII translation ON".to_string(),
         "DL" => "redial last number".to_string(),
@@ -5022,11 +5153,17 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
             describe_at_command(cmd),
         );
     }
+    let stored = {
+        let cfg = config::get_config();
+        let port = cfg.port(state.port_id);
+        (port.echo, port.verbose, port.quiet)
+    };
     let results = parse_at_command(
         cmd,
         &mut state.echo,
         &mut state.verbose,
         &mut state.quiet,
+        stored,
     );
     // Hayes-style chained command lines (`ATE0Q1V1`) emit exactly one
     // OK at the end of the line — not one per subcommand.  We track
@@ -5076,14 +5213,6 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 clear_active_connection(state);
                 apply_carrier(state, false); // carrier follows the connection
                 state.last_dial = target.clone();
-                if parsed.pre_delay > Duration::ZERO {
-                    std::thread::sleep(parsed.pre_delay);
-                }
-                if parsed.target.is_empty() {
-                    // Empty after stripping modifiers — OK with no dial.
-                    send_result(state, "OK");
-                    return;
-                }
                 handle_dial_with_modifiers(state, &parsed);
                 return; // dial takes over the session
             }
@@ -5096,13 +5225,6 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 apply_carrier(state, false); // carrier follows the connection
                 let target = state.last_dial.clone();
                 let parsed = parse_dial_string(&target, &state.s_regs);
-                if parsed.pre_delay > Duration::ZERO {
-                    std::thread::sleep(parsed.pre_delay);
-                }
-                if parsed.target.is_empty() {
-                    send_result(state, "OK");
-                    return;
-                }
                 handle_dial_with_modifiers(state, &parsed);
                 return;
             }
@@ -5116,18 +5238,17 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 pending_ok = true;
             }
             AtResult::Reset => {
-                // AT&F — reset to gateway-friendly factory defaults
-                state.echo = true;
-                state.verbose = true;
-                state.quiet = false;
+                // AT&F — reset to gateway-friendly factory defaults.  Echo,
+                // verbose and quiet were reset by the parser, in line order.
                 clear_active_connection(state);
-                apply_carrier(state, false); // carrier follows the connection
                 state.s_regs = S_REG_DEFAULTS;
                 state.x_code = DEFAULT_X_CODE;
                 state.dtr_mode = DEFAULT_DTR_MODE;
                 state.flow_mode = DEFAULT_FLOW_MODE;
                 state.dcd_mode = DEFAULT_DCD_MODE;
                 state.petscii_translate = DEFAULT_PETSCII_TRANSLATE;
+                // Last, so the line follows the &C mode just restored.
+                apply_carrier(state, false);
                 pending_ok = true;
             }
             AtResult::ResetStored => {
@@ -5137,9 +5258,7 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 // settings even if both are configured.
                 let cfg = config::get_config();
                 let port = cfg.port(state.port_id);
-                state.echo = port.echo;
-                state.verbose = port.verbose;
-                state.quiet = port.quiet;
+                // Echo, verbose and quiet: the parser's, as for AT&F.
                 state.s_regs = parse_s_regs(&port.s_regs);
                 state.x_code = port.x_code;
                 state.dtr_mode = port.dtr_mode;
@@ -5147,6 +5266,7 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 state.dcd_mode = port.dcd_mode;
                 state.stored_numbers = port.stored_numbers.clone();
                 state.petscii_translate = port.petscii_translate;
+                update_applied(state.port_id, |applied| applied_modem_settings(applied, port));
                 clear_active_connection(state);
                 apply_carrier(state, false); // carrier follows the connection
                 pending_ok = true;
@@ -5194,6 +5314,8 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                     (stored_keys[3].as_str(), state.stored_numbers[3].as_str()),
                     (petscii_key.as_str(), if state.petscii_translate { "true" } else { "false" }),
                 ]);
+                let stored = config::get_config();
+                update_applied(id, |applied| applied_modem_settings(applied, stored.port(id)));
                 pending_ok = true;
             }
             AtResult::XSet(n) => {
@@ -5228,6 +5350,8 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 let key = config::serial_key(state.port_id, "petscii_translate");
                 let val = if state.petscii_translate { "true" } else { "false" };
                 config::update_config_value(&key, val);
+                let on = state.petscii_translate;
+                update_applied(state.port_id, |applied| applied.petscii_translate = on);
                 pending_ok = true;
             }
             AtResult::StoreNumber(slot, value) => {
@@ -5244,13 +5368,6 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
                 clear_active_connection(state);
                 apply_carrier(state, false); // carrier follows the connection
                 state.last_dial = stored;
-                if parsed.pre_delay > Duration::ZERO {
-                    std::thread::sleep(parsed.pre_delay);
-                }
-                if parsed.target.is_empty() {
-                    send_result(state, "OK");
-                    return;
-                }
                 handle_dial_with_modifiers(state, &parsed);
                 return;
             }
@@ -5367,10 +5484,16 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
 
 /// ATO — resume a connection that was suspended with +++.
 fn handle_return_online(state: &mut ModemState) {
+    if parked_call_ended(state) {
+        clear_active_connection(state);
+        apply_carrier(state, false);
+    }
+    state.owes_no_carrier = false; // said here instead
     let Some(conn) = state.active_connection.take() else {
         send_result(state, "NO CARRIER");
         return;
     };
+    take_paired_eol(state);
     send_result(state, "CONNECT");
     set_mode(state, ModemMode::Online);
     apply_carrier(state, true); // assert carrier for the duration of the call
@@ -5434,6 +5557,9 @@ fn handle_return_online(state: &mut ModemState) {
             }
         }
     }
+    if state.active_connection.is_none() {
+        state.parked_rx.clear(); // the rest of a call that ended while it was shown
+    }
 }
 
 /// Tear down a relay call: cleanly EOF the write half (bounded, so the
@@ -5464,6 +5590,88 @@ fn relay_teardown(
     });
 }
 
+/// How much a parked call may send before it is left to wait, as any reader
+/// that stops makes it.
+const PARKED_RX_MAX: usize = 64 * 1024;
+
+/// Whether the call parked by `+++` has been ended by the far end.  Reading is
+/// the only way to see it, so what arrives is kept for `ATO`.
+fn parked_call_ended(state: &mut ModemState) -> bool {
+    use tokio::io::AsyncReadExt;
+    async fn now<R: tokio::io::AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+        tokio::select! {
+            biased;
+            got = r.read(buf) => got,
+            () = std::future::ready(()) => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+    let mut buf = [0u8; 1024];
+    // A session of this gateway, or another port, is held to what may be in
+    // flight to it online: `ATO` is then not followed by a minute of old output
+    // in which a ^C seems dead.
+    let limit = match state.active_connection {
+        Some(ActiveConnection::Duplex { .. }) => session_output_bufsize(state.baud),
+        _ => PARKED_RX_MAX,
+    };
+    let room = limit.saturating_sub(state.parked_rx.len()).min(buf.len());
+    if room == 0 {
+        return false;
+    }
+    let buf = &mut buf[..room];
+    let got = match state.active_connection.as_mut() {
+        None => return false,
+        Some(ActiveConnection::Tcp(tcp)) => {
+            use std::io::Read;
+            let got = tcp.set_nonblocking(true).and_then(|()| tcp.read(buf));
+            if tcp.set_nonblocking(false).is_err() {
+                return true;
+            }
+            got
+        }
+        Some(ActiveConnection::Duplex { read, .. }) => state.handle.block_on(now(read, buf)),
+        Some(ActiveConnection::Relay { read, .. }) => state.handle.block_on(now(read, buf)),
+    };
+    match got {
+        Ok(0) => true,
+        Ok(n) => {
+            state.parked_rx.extend(&buf[..n]);
+            false
+        }
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+/// Hang up a parked call whose far end has gone, as a Hayes modem does when it
+/// loses carrier in command state: the line is free, DCD follows `&C`, and
+/// NO CARRIER is sent unasked.  It used to hold the port busy until an `ATH`.
+fn watch_parked_call(state: &mut ModemState) {
+    if parked_call_ended(state) {
+        glog!("Serial modem (Port {}): the parked call was ended by the far end", state.port_id.label());
+        clear_active_connection(state);
+        apply_carrier(state, false);
+        state.owes_no_carrier = true;
+    }
+    if state.owes_no_carrier && state.cmd_buffer.is_empty() {
+        state.owes_no_carrier = false;
+        send_result(state, "NO CARRIER");
+    }
+}
+
+/// The next of what a parked call sent, into `buf`; `None` once it is spent.
+/// A second's worth at a time, so that keys are looked at in between.
+fn take_parked(state: &mut ModemState, buf: &mut [u8]) -> Option<usize> {
+    let n = buf.len().min(state.parked_rx.len()).min(session_output_bufsize(state.baud));
+    for (slot, byte) in buf.iter_mut().zip(state.parked_rx.drain(..n)) {
+        *slot = byte;
+    }
+    (n > 0).then_some(n)
+}
+
 /// Take and drop `state.active_connection` inside the tokio runtime.  Used
 /// everywhere a preserved connection is discarded off the online path
 /// (hangup, ATZ/AT&F, and the pre-dial clears).
@@ -5476,6 +5684,8 @@ fn relay_teardown(
 /// are reactor-free but dropping them inside `block_on` is harmless and
 /// keeps the "never drop a russh object on the bare thread" invariant simple.
 fn clear_active_connection(state: &mut ModemState) {
+    state.parked_rx.clear();
+    state.owes_no_carrier = false;
     match state.active_connection.take() {
         Some(ActiveConnection::Relay {
             _session,
@@ -5603,13 +5813,18 @@ fn looks_like_phone_dial_string(s: &str) -> bool {
     has_digit && all_phone_chars
 }
 
-/// Dial using a pre-parsed ParsedDial.  Applies the `;` modifier after
-/// connection by hanging up immediately and staying in command mode.
+/// Dial using a pre-parsed ParsedDial: wait out its commas (a key, a restart
+/// or a shutdown cuts that short, as it does the dial itself), then dial.
 fn handle_dial_with_modifiers(state: &mut ModemState, parsed: &ParsedDial) {
-    if parsed.stay_in_command {
-        // `;` — report OK without entering online mode.  We still validate
-        // that the target resolves, matching Hayes behavior where `;`
-        // returns OK even if the call would have failed.
+    take_paired_eol(state);
+    let pause = parsed.pre_delay;
+    if pause > Duration::ZERO && race_dial(state, async move { tokio::time::sleep(pause).await }).is_none() {
+        send_result(state, "NO CARRIER");
+        return;
+    }
+    if parsed.target.is_empty() || parsed.stay_in_command {
+        // Nothing left after the modifiers, or a trailing `;`: answer OK
+        // without dialing.  Over TCP there is no line to hold open.
         send_result(state, "OK");
         return;
     }
@@ -6480,8 +6695,6 @@ fn dial_kermit_server(state: &mut ModemState) {
 
 /// Dial a remote telnet host via blocking TCP.
 fn dial_tcp(state: &mut ModemState, host: &str, port: u16) {
-    use std::net::ToSocketAddrs;
-
     // For the log, in the form a person would type it.  Resolution takes the
     // pair, not this string: an IPv6 host arrives unbracketed (see
     // `dial_host_port`), and `::1:23` is not an address.
@@ -6496,8 +6709,18 @@ fn dial_tcp(state: &mut ModemState, host: &str, port: u16) {
     // a perfectly good address sits later in the list.  The shell
     // `telnet`/`nc` clients try every address, which is why they
     // "just work" where this dial used to fail.
-    let addrs: Vec<std::net::SocketAddr> = match (host, port).to_socket_addrs() {
-        Ok(it) => it.collect(),
+    // Raced like the connect below: a slow resolver must not hold the thread
+    // past a key, a restart or a shutdown.
+    let name = host.to_string();
+    let lookup = async move {
+        tokio::net::lookup_host((name.as_str(), port)).await.map(|it| it.collect::<Vec<_>>())
+    };
+    let Some(looked_up) = race_dial(state, lookup) else {
+        send_result(state, "NO CARRIER");
+        return;
+    };
+    let addrs: Vec<std::net::SocketAddr> = match looked_up {
+        Ok(found) => found,
         Err(e) => {
             glog!(
                 "Serial modem (Port {}): dial {} — DNS resolution failed: {}",
@@ -6670,6 +6893,7 @@ where
     let mut duplex_buf = [0u8; 4096];
     let mut link = PetsciiLink::new();
 
+    state.prev_cmd_byte = 0;
     state.escape.reset(Instant::now());
 
     let restart_flag = &SERIAL_RESTART[state.port_id.index()];
@@ -6750,11 +6974,14 @@ where
         // screen.  A paced write is visible.  So this is a road already taken:
         // it lost on both counts, and the lying comment is what invited it to
         // be taken again.
-        let burst = state.handle.block_on(read_duplex_burst(
-            duplex_read,
-            &mut duplex_buf,
-            Duration::from_millis(10),
-        ));
+        let burst = match take_parked(state, &mut duplex_buf) {
+            Some(len) => DuplexBurst { len, closed: false },
+            None => state.handle.block_on(read_duplex_burst(
+                duplex_read,
+                &mut duplex_buf,
+                Duration::from_millis(10),
+            )),
+        };
         if burst.len > 0 {
             let n = burst.len;
             let translated;
@@ -6984,6 +7211,7 @@ fn online_mode_tcp(state: &mut ModemState, tcp: &mut std::net::TcpStream) -> Onl
     let mut serial_buf = [0u8; 256];
     let mut tcp_buf = [0u8; 4096];
 
+    state.prev_cmd_byte = 0;
     state.escape.reset(Instant::now());
 
     // Only consulted when AT+PETSCII=1 is active, but its state has to live
@@ -7043,7 +7271,11 @@ fn online_mode_tcp(state: &mut ModemState, tcp: &mut std::net::TcpStream) -> Onl
         }
 
         // TCP → serial
-        match tcp.read(&mut tcp_buf) {
+        let got = match take_parked(state, &mut tcp_buf) {
+            Some(n) => Ok(n),
+            None => tcp.read(&mut tcp_buf),
+        };
+        match got {
             Ok(0) => return OnlineExit::Disconnected,
             Ok(n) => {
                 if state.petscii_translate {
@@ -7326,6 +7558,50 @@ fn escape_before_read(state: &mut ModemState, data: &[u8]) -> Option<Vec<u8>> {
     Some(forward)
 }
 
+/// How long the LF of a CR LF may take to follow its CR: four characters at
+/// the port's speed, and not less than this.
+const PAIRED_EOL_WAIT: Duration = Duration::from_millis(100);
+
+/// Take the second half of the CR LF that ended an `ATD`, `ATA` or `ATO`,
+/// before the line is carried out.  Left in the port it became the call's first
+/// byte: the menu took it as the answer to "press BACKSPACE".
+///
+/// **Here, against the CR, and never online**, where a CR or LF is data
+/// however soon after CONNECT it comes.  Anything else read is put back.
+fn take_paired_eol(state: &mut ModemState) {
+    let (prev, cr, lf) = (state.prev_cmd_byte, state.s_regs[3], state.s_regs[4]);
+    if !is_eol_byte(prev, cr, lf) {
+        return;
+    }
+    let four_chars = Duration::from_millis(40_000 / u64::from(state.baud.max(1)));
+    let until = Instant::now() + PAIRED_EOL_WAIT.max(four_chars);
+    let mut byte = [0u8; 1];
+    while Instant::now() < until {
+        match read_port(state, &mut byte) {
+            Ok(1) => {
+                if is_paired_eol(byte[0], prev, cr, lf) {
+                    state.prev_cmd_byte = 0;
+                } else {
+                    state.pending_input.push_front(byte[0]);
+                }
+                return;
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            // Gone: whatever reads the port next says so.
+            _ => return,
+        }
+    }
+}
+
 /// Read from the serial port, serving [`ModemState::pending_input`] first.
 ///
 /// Every read of the port goes through here -- command mode, both online
@@ -7372,6 +7648,12 @@ enum RingOutcome {
 /// and is responsible for sending the `1` (answered) progress.
 fn ring_loop(state: &mut ModemState, progress: &tokio::sync::mpsc::Sender<u8>) -> RingOutcome {
     state.s_regs[1] = 0; // reset ring counter
+    // The last call is over before this one rings: said after it was answered,
+    // its NO CARRIER read as the end of the new one.
+    state.parked_rx.clear();
+    if std::mem::take(&mut state.owes_no_carrier) {
+        send_result(state, "NO CARRIER");
+    }
     let auto_answer = state.s_regs[0];
     let restart_flag = &SERIAL_RESTART[state.port_id.index()];
 
@@ -7406,20 +7688,43 @@ fn ring_loop(state: &mut ModemState, progress: &tokio::sync::mpsc::Sender<u8>) -
             if state.shutdown.load(Ordering::SeqCst) || restart_flag.load(Ordering::SeqCst) {
                 return RingOutcome::Aborted;
             }
+            // The caller gave up: stop ringing now, not at the next RING.
+            if progress.is_closed() {
+                return RingOutcome::Aborted;
+            }
             // Check serial port for ATA (manual answer)
             let mut buf = [0u8; 1];
-            if let Ok(1) = read_port(state, &mut buf) {
+            let got = match read_port(state, &mut buf) {
+                Ok(0) => return RingOutcome::Aborted, // the device is gone
+                Ok(_) => true,
+                Err(e) => match e.kind() {
+                    std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted => false,
+                    _ => return RingOutcome::Aborted,
+                },
+            };
+            if got {
                 let byte = buf[0];
+                let prev = std::mem::replace(&mut state.prev_cmd_byte, byte);
+                let (cr, lf, bs) = (state.s_regs[3], state.s_regs[4], state.s_regs[5]);
                 // Folded once here so the accumulation branch below is a plain
                 // condition: a Commodore's shifted letters become ASCII, and
                 // everything else is untouched.  See `fold_petscii_command_byte`.
                 let folded = fold_petscii_command_byte(byte);
-                if byte == b'\r' || byte == b'\n' {
+                if is_eol_byte(byte, cr, lf) {
+                    if is_paired_eol(byte, prev, cr, lf) {
+                        state.prev_cmd_byte = 0;
+                        continue;
+                    }
                     let cmd = std::mem::take(&mut state.cmd_buffer);
-                    let cmd = cmd.trim().to_ascii_uppercase();
+                    let cmd = skip_to_at(&cmd).unwrap_or("").trim().to_ascii_uppercase();
                     if cmd == "ATA" {
+                        take_paired_eol(state);
                         return RingOutcome::Answered;
                     }
+                } else if is_command_backspace(byte, bs) {
+                    state.cmd_buffer.pop();
                 } else if folded.is_ascii()
                     && folded >= 0x20
                     && state.cmd_buffer.len() < MAX_CMD_LEN
@@ -7980,7 +8285,7 @@ mod tests {
     fn parse(cmd: &str, echo: &mut bool) -> Vec<AtResult> {
         let mut verbose = true;
         let mut quiet = false;
-        parse_at_command(cmd, echo, &mut verbose, &mut quiet)
+        parse_at_command(cmd, echo, &mut verbose, &mut quiet, (true, true, false))
     }
 
     /// A command line carrying a non-ASCII byte (PETSCII line noise, or a
@@ -8054,7 +8359,7 @@ mod tests {
         verbose: &mut bool,
         quiet: &mut bool,
     ) -> Vec<AtResult> {
-        parse_at_command(cmd, echo, verbose, quiet)
+        parse_at_command(cmd, echo, verbose, quiet, (true, true, false))
     }
 
     #[test]
@@ -8105,11 +8410,10 @@ mod tests {
             parse_full("ATZ", &mut echo, &mut verbose, &mut quiet),
             vec![AtResult::ResetStored]
         );
-        // ATZ no longer modifies settings in parse — process_at_command
-        // loads them from config.  Parse should leave them unchanged.
-        assert!(!echo);
-        assert!(!verbose);
-        assert!(quiet);
+        // Echo, verbose and quiet go back to the stored ones as the line is
+        // read, so what follows the Z on it still counts; the rest is
+        // `process_at_command`'s.
+        assert!(echo && verbose && !quiet);
     }
 
     #[test]
@@ -8953,7 +9257,7 @@ mod tests {
     fn test_command_with_debris_parses_as_the_dial_it_is() {
         let mut echo = true;
         let cleaned = skip_to_at("CCatdt ethernetgateway").unwrap();
-        let results = parse_at_command(cleaned, &mut echo, &mut true, &mut false);
+        let results = parse_at_command(cleaned, &mut echo, &mut true, &mut false, (true, true, false));
         assert!(
             matches!(results.first(), Some(AtResult::Dial(t)) if t.eq_ignore_ascii_case("t ethernetgateway")
                 || t.eq_ignore_ascii_case("ethernetgateway")),
@@ -10642,7 +10946,7 @@ mod tests {
         let dial = body("handle_dial");
         assert!(dial.contains("dial_host_port(&resolved)"), "the local dial has its own split again");
         assert!(!dial.contains("rsplit_once"), "the local dial splits at the last colon again");
-        assert!(body("dial_tcp").contains("(host, port).to_socket_addrs()"), "dial_tcp resolves a glued string");
+        assert!(body("dial_tcp").contains("lookup_host((name.as_str(), port))"), "dial_tcp resolves a glued string");
     }
 
     #[test]
@@ -11765,6 +12069,8 @@ mod tests {
             restart: Arc::new(AtomicBool::new(false)),
             baud: 9600,
             active_connection: None,
+        parked_rx: Default::default(),
+        owes_no_carrier: false,
             s_regs: S_REG_DEFAULTS,
             x_code: 4,
             dtr_mode: 0,
@@ -11798,6 +12104,259 @@ mod tests {
         ])));
         state.port = Box::new(MockPort { written, script });
         state
+    }
+
+    /// What follows a reset on the line wins over the reset, through the
+    /// executor: it used to run after the parser and undo the `E0`.
+    #[test]
+    fn test_settings_after_a_reset_survive_it() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for line in ["AT&FE0Q1V0", "AT&F0E0Q1V0", "ATZE0Q1V0", "ATZ0 E0 Q1 V0"] {
+            let (mut state, _) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+            process_at_command(&mut state, line);
+            assert!(!state.echo && state.quiet && !state.verbose, "{line}: undone by the reset");
+        }
+        // And before it, loses to it.
+        for line in ["ATE0Q1&F", "ATE0Q1Z"] {
+            let (mut state, _) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+            process_at_command(&mut state, line);
+            assert!(state.echo && !state.quiet, "{line}: the reset did nothing");
+        }
+        // `&W` stores the E0 before it, so the Z behind it goes back to E0.
+        let (mut echo, mut verbose, mut quiet) = (true, true, false);
+        parse_full("ATE0&WZ", &mut echo, &mut verbose, &mut quiet);
+        assert!(!echo, "AT&W stored what the Z behind it put back");
+    }
+
+    /// Another maker's prefixed command is one token, not a prefix and then a
+    /// command of ours.
+    #[test]
+    fn test_a_foreign_prefix_takes_its_letter_with_it() {
+        let (mut echo, mut verbose, mut quiet) = (true, true, false);
+        for line in ["AT\\Q1", "AT%E0", "AT-V0", "AT\\A3", "AT*Q1", "AT#E0=1"] {
+            let got = parse_full(line, &mut echo, &mut verbose, &mut quiet);
+            assert_eq!(got, vec![AtResult::Ok], "{line}");
+        }
+        assert!(echo && verbose && !quiet, "a foreign command changed ours");
+        // The chain goes on after it.
+        parse_full("AT\\Q1E0", &mut echo, &mut verbose, &mut quiet);
+        assert!(!echo);
+    }
+
+    /// The LF of the CR LF that dialled is not the call's first byte, and
+    /// nothing else is taken for it.
+    #[test]
+    fn test_the_dial_lines_lf_is_not_sent_online() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        let mut run = |prev: u8, chunks: &[(u64, &[u8])]| {
+            state.prev_cmd_byte = prev;
+            state.pending_input.clear();
+            let script = Arc::new(std::sync::Mutex::new(
+                chunks.iter().map(|(ms, b)| (Duration::from_millis(*ms), b.to_vec())).collect(),
+            ));
+            state.port = Box::new(MockPort { written: written.clone(), script });
+            take_paired_eol(&mut state);
+            let mut left = Vec::new();
+            let mut buf = [0u8; 8];
+            while let Ok(n) = read_port(&mut state, &mut buf) {
+                left.extend_from_slice(&buf[..n]);
+            }
+            left
+        };
+        assert_eq!(run(b'\r', &[(0, b"\n"), (0, b"ab")]), b"ab");
+        assert_eq!(run(b'\n', &[(20, b"\r")]), b"");
+        assert_eq!(run(b'\r', &[(0, b"a"), (0, b"\nb")]), b"a\nb", "data was dropped or moved");
+        assert_eq!(run(0, &[(0, b"\n")]), b"\n", "the LF was already spent");
+        assert_eq!(run(b'/', &[(0, b"\n")]), b"\n", "A/ has no line ending");
+        let src = include_str!("serial.rs").replace("\r\n", "\n");
+        let body = |f: &str| {
+            let b = &src[src.find(f).unwrap()..];
+            b[..b.find("\n}\n").unwrap()].to_string()
+        };
+        for f in ["fn handle_dial_with_modifiers(", "fn handle_return_online(", "fn ring_loop("] {
+            assert!(body(f).contains("take_paired_eol(state);"), "{f} sends it");
+        }
+        // Online, a CR or LF is the caller's however soon it comes.
+        for f in ["fn online_mode_duplex<R, W>(", "fn online_mode_tcp("] {
+            let b = body(f);
+            assert!(!b.contains("paired_eol"), "{f} drops call data");
+            assert!(b.contains("state.prev_cmd_byte = 0;"), "{f} leaves the old CR behind");
+        }
+    }
+
+    /// A far end that hangs up on a call parked by `+++` frees the line and
+    /// says NO CARRIER by itself, over TCP and over a bridge; what a call
+    /// that is still up has sent is shown by `ATO`.
+    #[test]
+    fn test_a_parked_call_ended_by_the_far_end_frees_the_line() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Until `done`, or two seconds.
+        let watch = |state: &mut ModemState, done: &dyn Fn(&ModemState) -> bool| {
+            let t = Instant::now();
+            while !done(state) && t.elapsed() < Duration::from_secs(2) {
+                watch_parked_call(state);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(done(state), "nothing was noticed");
+        };
+        let said = |w: &Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&w.lock().unwrap()).into_owned();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        near.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.active_connection = Some(ActiveConnection::Tcp(near));
+        watch_parked_call(&mut state);
+        assert!(state.active_connection.is_some() && said(&written).is_empty(), "a quiet call was dropped");
+        far.write_all(b"later").unwrap();
+        watch(&mut state, &|s| s.parked_rx.len() == 5);
+        assert!(state.active_connection.is_some());
+        // Half a command typed: the line is free at once, the message waits.
+        state.cmd_buffer = "AT".into();
+        drop(far);
+        watch(&mut state, &|s| s.active_connection.is_none());
+        assert_eq!(said(&written), "", "broke into the command line");
+        state.cmd_buffer.clear();
+        watch_parked_call(&mut state);
+        watch_parked_call(&mut state);
+        assert_eq!(said(&written).matches("NO CARRIER").count(), 1, "{:?}", said(&written));
+
+        // A bridge: ATO shows what came first, then finds the far end gone.
+        let (near, mut far) = tokio::io::duplex(64);
+        let (read, write) = tokio::io::split(near);
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.active_connection =
+            Some(ActiveConnection::Duplex { read: Box::new(read), write: Box::new(write) });
+        rt.block_on(async { tokio::io::AsyncWriteExt::write_all(&mut far, b"hello").await.unwrap() });
+        watch(&mut state, &|s| s.parked_rx.len() == 5);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(far);
+        });
+        handle_return_online(&mut state);
+        let all = said(&written);
+        let (c, h) = (all.find("CONNECT").unwrap(), all.find("hello").expect("what it sent is lost"));
+        assert!(c < h && all[h..].contains("NO CARRIER"), "{all:?}");
+        assert_eq!(all.matches("hello").count(), 1);
+
+        // A local call is held to about a second of output.
+        let (near, mut far) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(near);
+        let (mut state, _) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.baud = 300;
+        state.active_connection =
+            Some(ActiveConnection::Duplex { read: Box::new(read), write: Box::new(write) });
+        rt.block_on(async { tokio::io::AsyncWriteExt::write_all(&mut far, &[b'x'; 500]).await.unwrap() });
+        watch(&mut state, &|s| !s.parked_rx.is_empty());
+        watch_parked_call(&mut state);
+        assert_eq!(state.parked_rx.len(), session_output_bufsize(300));
+        // Ended while that was being shown: none of it is left for the next call.
+        state.shutdown.store(true, Ordering::SeqCst);
+        handle_return_online(&mut state);
+        assert!(state.active_connection.is_none());
+        assert!(state.parked_rx.is_empty(), "the next call would be shown it");
+
+        // A call that rings while NO CARRIER is owed: said first, and once.
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.cmd_buffer = "AT".into();
+        state.owes_no_carrier = true;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        assert!(ring_loop(&mut state, &tx) == RingOutcome::Aborted);
+        let all = said(&written);
+        assert!(all.find("NO CARRIER").unwrap() < all.find("RING").unwrap(), "{all:?}");
+        assert!(!state.owes_no_carrier);
+
+        // And the modem loop does watch it.
+        let src = include_str!("serial.rs").replace("\r\n", "\n");
+        assert!(src.contains("        watch_parked_call(&mut state);\n        // A call parked by"));
+    }
+
+    /// A ring stops when the device or the caller goes away, and a mistyped
+    /// `ATA` can be corrected.
+    #[test]
+    fn test_ring_loop_reads_like_command_mode() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ring = |chunks: Vec<Vec<u8>>| {
+            let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+            state.s_regs[0] = 0;
+            let script = chunks.into_iter().map(|c| (Duration::ZERO, c)).collect();
+            state.port = Box::new(MockPort { written, script: Arc::new(std::sync::Mutex::new(script)) });
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
+            (state, tx, rx)
+        };
+        let one = |s: &[u8]| s.iter().map(|b| vec![*b]).collect::<Vec<_>>();
+
+        let (mut state, tx, _rx) = ring(one(b"ATX\x7fA\r"));
+        assert_eq!(ring_loop(&mut state, &tx), RingOutcome::Answered, "a corrected ATA");
+
+        let t = Instant::now();
+        let (mut state, tx, _rx) = ring(vec![vec![]]);
+        assert_eq!(ring_loop(&mut state, &tx), RingOutcome::Aborted, "the device is gone");
+        assert!(t.elapsed() < Duration::from_secs(2), "it rang on");
+
+        let (mut state, tx, rx) = ring(vec![]);
+        let t = Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            drop(rx);
+        });
+        assert_eq!(ring_loop(&mut state, &tx), RingOutcome::Aborted, "the caller is gone");
+        assert!(t.elapsed() < Duration::from_secs(2), "it rang on to the next RING");
+    }
+
+    /// A port an earlier plain Save left behind is restarted by the next one,
+    /// and what `AT&W` stored is not a reason to.
+    #[test]
+    fn test_a_port_behind_its_stored_settings_needs_a_restart() {
+        use SerialPortId::{A, B};
+        let mut cfg = config::Config { gateway_role: "slave".into(), ..Default::default() };
+        cfg.slave_master_host.clear();
+        for p in [&mut cfg.serial_a, &mut cfg.serial_b] {
+            p.enabled = true;
+            p.port = "/dev/null".into();
+        }
+        cfg.serial_b.mode = "kermit".into();
+        let running = [Some((cfg.serial_a.clone(), false)), Some((cfg.serial_b.clone(), false))];
+        // `before` is `after`: the change was stored by an earlier plain Save.
+        let behind = |cfg: &config::Config| ports_to_restart_given(&running, cfg, cfg);
+        assert_eq!(behind(&cfg), []);
+        let mut c = cfg.clone();
+        c.serial_a.gateway_petscii = "petscii".into();
+        assert_eq!(behind(&c), [], "read when it is used; a restart drops the caller");
+        let mut c = cfg.clone();
+        c.serial_a.baud += 1;
+        assert_eq!(behind(&c), [A]);
+        assert_eq!(ports_to_restart_given(&[None, None], &c, &c), [], "nothing is running");
+        let mut c = cfg.clone();
+        c.serial_a.petscii_translate = !c.serial_a.petscii_translate;
+        assert_eq!(behind(&c), [A], "edited outside the modem");
+        let mut c = cfg.clone();
+        c.slave_master_host = "192.0.2.1".into();
+        assert_eq!(behind(&c), [B], "the Kermit port goes on serving here");
+
+        // `AT&W`: the modem has those already.
+        let mut stored = cfg.serial_a.clone();
+        stored.echo = !stored.echo;
+        stored.s_regs = "1,2,3".into();
+        stored.petscii_translate = !stored.petscii_translate;
+        stored.stored_numbers[0] = "host:23".into();
+        let mut applied = cfg.serial_a.clone();
+        assert!(port_needs_restart(&applied, &stored));
+        applied_modem_settings(&mut applied, &stored);
+        assert!(!port_needs_restart(&applied, &stored), "AT&W would restart the port");
+        stored.baud += 1;
+        applied_modem_settings(&mut applied, &stored);
+        assert!(port_needs_restart(&applied, &stored));
+
+        // And the running code records it.
+        let src = include_str!("serial.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("\nmod tests {").unwrap()];
+        assert!(code.contains("Some((port.clone(), kermit_relayed_to_master(&cfg, id)));"));
+        assert_eq!(code.matches("update_applied(").count(), 5, "the fn, a reopened device, AT&W, ATZ, AT+PETSCII");
     }
 
     /// **Any key abandons a dial**, as on a Hayes modem, and the second half of

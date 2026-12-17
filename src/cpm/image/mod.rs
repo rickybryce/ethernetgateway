@@ -359,6 +359,11 @@ pub fn mount_image(cpm_base: &Path, drive0: u8, filename: &str) -> Result<String
     if !is_safe_image_name(filename) {
         return Err(format!("'{filename}' is not a valid image name"));
     }
+    // `cpm_mounts` separates its drives with commas, so such a mount worked
+    // until the next start and was then gone.  Booting one is fine.
+    if filename.contains(',') {
+        return Err(format!("'{filename}' has a comma in its name; rename it to mount it"));
+    }
     registry::check_can_change(drive0)?;
     // An image somebody is running cannot also be mounted.  A booted session
     // holds the whole disk in memory and writes it back over the file when it

@@ -188,6 +188,13 @@ fn sample_disk_offer() -> String {
     )
 }
 
+/// What the editor's own "Enable Kermit server?" question says, shown while
+/// the box is ticked.
+const KERMIT_NO_LOGIN_WARNING: &str =
+    "The Kermit server asks for no username or password, even when Require login is on, and \
+     does not check the address. Anyone who can reach its port can read and write the files \
+     in the transfer folder. Enable it only on a network you trust.";
+
 impl Wizard {
     /// Whether the operator asked for the sample disks on the CP/M screen.
     /// Read by the editor on Finish, once `apply_to` has settled the transfer
@@ -296,7 +303,7 @@ impl Wizard {
             port.enabled = draft.enabled;
             port.port = draft.port.clone();
             if let Ok(b) = draft.baud.trim().parse::<u32>()
-                && b > 0
+                && b >= 300
             {
                 port.baud = b;
             }
@@ -526,8 +533,8 @@ impl Wizard {
             if d.port.is_empty() {
                 return Err(format!("{name} is enabled: choose its device, or untick it."));
             }
-            if !d.baud.trim().parse::<u32>().is_ok_and(|b| b > 0) {
-                return Err(format!("{name}'s baud rate must be a number, such as 9600."));
+            if !d.baud.trim().parse::<u32>().is_ok_and(|b| b >= 300) {
+                return Err(format!("{name}'s baud rate must be a number, 300 or more, such as 9600."));
             }
         }
         if self.serial.iter().all(|d| d.enabled) && self.serial[0].port == self.serial[1].port {
@@ -875,8 +882,7 @@ impl Wizard {
     fn draw_welcome(&mut self, ui: &mut egui::Ui) {
         body(
             ui,
-            "This looks like the first time this gateway has run, so let's set up the \
-             essentials: a login, which servers to start, any serial ports, where transferred \
+            "Let's set up the essentials: a login, which servers to start, any serial ports, where transferred \
              files go, and whether this machine stands alone or is part of a master/slave \
              pair — and, if you like, the weather location and an AI chat key.",
         );
@@ -947,8 +953,8 @@ impl Wizard {
             ui,
             "On: a telnet session must enter the username and password before it reaches the \
              menu, and three bad tries ban that IP for five minutes. Off: telnet sessions go \
-             straight to the menu. The SSH server and the web page always require the \
-             password either way.",
+             straight to the menu, and the web page asks for no password. The SSH server \
+             always requires it.",
         );
         ui.add_space(6.0);
 
@@ -1046,6 +1052,10 @@ impl Wizard {
                  as plain text. Fine on a trusted LAN, which is what this gateway is built \
                  for; don't expose them to the internet. Use SSH for anything else.",
             );
+        }
+        if self.kermit_enabled {
+            ui.add_space(4.0);
+            warn(ui, KERMIT_NO_LOGIN_WARNING);
         }
         if self.no_network_config() {
             ui.add_space(4.0);
