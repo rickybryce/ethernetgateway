@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Modem emulator, serial and CP/M:** when the far end hangs up on a call held
+  by `+++`, the modem says `NO CARRIER` by itself, drops DCD under `&C1` and
+  frees the line, as a Hayes modem does. The port stayed busy until an `ATH`.
+  If the call is still up, `ATO` first shows what came in meanwhile.
+- **CP/M emulator:** BDOS 6 with `E = FFh` returns 0 at once when no key is
+  waiting, as CP/M 2.2 does. It waited for a key, which stopped programs that
+  look for one while doing something else.
+- **Web page Save** writes only what was edited on the page. A page left open
+  put back every setting changed since from telnet, the desktop or `AT&W`.
+- **Transfers:** the files of one batch may come to 64 MB in all. A batch over
+  that is stopped and the files already received are kept.
+- **Desktop window:** the disk screen's "Enable and Restart" also saves the
+  other unsaved changes, which were lost; the setup wizard warns that the
+  Kermit server asks for no login.
 - **Kermit upload (menu):** when one file of a batch fails, the files before
   it are saved. The sender had been told they arrived, and they were thrown
   away. Two files whose names convert to one are both kept, the second

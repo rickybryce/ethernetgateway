@@ -90,6 +90,11 @@ pub(in crate::telnet) struct CpmModem {
     line_overflow: bool,
     /// The live connection while online.
     conn: Option<Box<dyn ModemStream>>,
+    /// What a call held by `+++` has sent since, for `ATO` to show first.
+    held_rx: std::collections::VecDeque<u8>,
+    /// The held call ended while a command was being typed: NO CARRIER waits
+    /// for the line to be finished.
+    owes_no_carrier: bool,
     /// The dial in progress while in [`Mode::Dialing`].
     placing: Option<Placing>,
     /// The next byte may be the second half of the line ending that sent the
@@ -174,6 +179,8 @@ impl CpmModem {
             line: Vec::new(),
             line_overflow: false,
             conn: None,
+            held_rx: Default::default(),
+            owes_no_carrier: false,
             placing: None,
             placing_grace: false,
             echo: true,
@@ -367,6 +374,7 @@ impl CpmModem {
         if !self.enabled {
             return out;
         }
+        self.watch_held_call(&mut out);
         // Ring a pending inbound call (RING to the guest + keep the caller
         // waiting); auto-answer if S0 is set.
         if self.incoming.is_some() && self.mode == Mode::Command {
@@ -512,6 +520,7 @@ impl CpmModem {
                         self.result(out, "ERROR");
                         return;
                     }
+                    self.owes_no_carrier = false;
                     // Dial consumes the rest of the line.
                     self.dial(&body[i..], out).await;
                     return;
@@ -527,6 +536,7 @@ impl CpmModem {
                         self.mode = Mode::Online;
                         self.result(out, "CONNECT");
                     } else {
+                        self.owes_no_carrier = false;
                         self.result(out, "NO CARRIER");
                     }
                     return;
@@ -915,6 +925,11 @@ impl CpmModem {
         if rx_budget == 0 {
             return; // guest ring full — don't read, let the peer stall
         }
+        if !self.held_rx.is_empty() {
+            let n = rx_budget.min(self.held_rx.len());
+            out.extend(self.held_rx.drain(..n));
+            return;
+        }
         let Some(conn) = self.conn.as_mut() else { return };
         let mut buf = [0u8; 1024];
         let cap = rx_budget.min(buf.len());
@@ -937,10 +952,43 @@ impl CpmModem {
         }
     }
 
+    /// Hang up a call held by `+++` whose far end has gone, and say so, as the
+    /// serial modem does (`serial::watch_parked_call`).
+    fn watch_held_call(&mut self, out: &mut Vec<u8>) {
+        const HELD_RX_MAX: usize = 64 * 1024;
+        if self.mode == Mode::Command
+            && let Some(conn) = self.conn.as_mut()
+        {
+            let mut buf = [0u8; 1024];
+            let room = HELD_RX_MAX.saturating_sub(self.held_rx.len()).min(buf.len());
+            if room > 0 {
+                match super::cpm_emu::poll_once(conn.read(&mut buf[..room])) {
+                    None => {}
+                    Some(Ok(n)) if n > 0 => self.held_rx.extend(&buf[..n]),
+                    Some(_) => {
+                        self.hangup(out, false);
+                        self.owes_no_carrier = true;
+                    }
+                }
+            }
+        }
+        // Before a RING whatever is typed: after the answer it would read as
+        // the end of the new call.
+        if self.owes_no_carrier
+            && self.mode == Mode::Command
+            && (self.line.is_empty() || self.incoming.is_some())
+        {
+            self.owes_no_carrier = false;
+            self.result(out, "NO CARRIER");
+        }
+    }
+
     /// Drop the connection and return to command mode.  `carrier_lost` emits
     /// NO CARRIER (peer hangup); a clean local `ATH` emits nothing extra.
     fn hangup(&mut self, out: &mut Vec<u8>, carrier_lost: bool) {
         self.conn = None;
+        self.held_rx.clear();
+        self.owes_no_carrier = false;
         self.relay_keepalive = None; // drop the relay SSH session, if any
         self.mode = Mode::Command;
         self.plus_run = 0;
@@ -2088,6 +2136,43 @@ mod tests {
             .map(|r| r.unwrap_or(0))
             .unwrap_or(0);
         assert_eq!(n, 0, "peer received {:?}", &buf[..n]);
+    }
+
+    /// A held call the far end drops is hung up and reported, once, and what
+    /// it sent before that is shown by `ATO`.
+    #[tokio::test]
+    async fn test_a_held_call_ended_by_the_far_end_frees_the_line() {
+        use tokio::io::AsyncWriteExt;
+        let (mut m, mut near) = online_modem().await;
+        m.service(b"+++".to_vec(), 65536, false).await;
+        assert!(m.service(vec![], 65536, false).await.is_empty() && m.conn.is_some());
+        near.write_all(b"hello").await.unwrap();
+        assert!(m.service(vec![], 65536, false).await.is_empty(), "data shown in command mode");
+        let out = m.service(b"ATO\r".to_vec(), 65536, false).await;
+        assert!(String::from_utf8_lossy(&out).ends_with("hello"), "{:?}", String::from_utf8_lossy(&out));
+
+        tokio::time::sleep(m.escape_guard()).await;
+        m.service(b"+++".to_vec(), 65536, false).await;
+        assert!(m.mode == Mode::Command && m.conn.is_some());
+        m.service(b"AT".to_vec(), 65536, false).await;
+        drop(near);
+        let out = m.service(vec![], 65536, false).await;
+        assert!(m.conn.is_none() && out.is_empty(), "the line is not free, or the typing was broken into");
+        let mut said = m.service(b"\r".to_vec(), 65536, false).await;
+        said.extend(m.service(vec![], 65536, false).await);
+        said.extend(m.service(vec![], 65536, false).await);
+        assert_eq!(String::from_utf8_lossy(&said).matches("NO CARRIER").count(), 1);
+        assert!(m.can_answer());
+
+        // Still owed when the next call rings: said before the RING.
+        m.service(b"AT".to_vec(), 65536, false).await;
+        m.owes_no_carrier = true;
+        let (_near, far) = tokio::io::duplex(64);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(8);
+        m.accept_incoming(CpmIncomingCall { bridge: far, progress: tx });
+        let out = m.service(vec![], 65536, false).await;
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.find("NO CARRIER").unwrap() < out.find("RING").unwrap(), "{out:?}");
     }
 
     /// A broken run is not lost: the held characters are flushed in order,

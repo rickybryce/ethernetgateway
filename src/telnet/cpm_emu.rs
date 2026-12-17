@@ -525,7 +525,7 @@ enum LineRead {
 /// needs to close a job that has gone quiet **while it waits for a key**.
 ///
 /// The run loop checks the spool's idle close once per pass, but a pass that
-/// ends in a blocking read -- BDOS 1, BDOS 6 `E=FFh`, BDOS 10, BIOS CONIN --
+/// ends in a blocking read -- BDOS 1, BDOS 10, BIOS CONIN --
 /// does not come back until the operator types.  A program that prints a
 /// report and then sits at a menu is exactly the case that check was written
 /// for, and its document was held until the next keystroke.
@@ -674,6 +674,39 @@ pub(in crate::telnet) fn pending_csi_arrow(pending: &mut VecDeque<u8>) -> Option
     pending.pop_front(); // '['
     pending.pop_front(); // final (A..D)
     Some(code)
+}
+
+/// What an `ESC` at the front of the pending input begins.
+#[derive(Debug, PartialEq)]
+enum PendingCsi {
+    /// Not an ANSI key sequence, or a plain arrow ([`pending_csi_arrow`]).
+    Deliver,
+    /// The start of one; the rest may be on its way.
+    Partial,
+    /// A whole one no CP/M program knows (F5, Home...), this many bytes long.
+    Unknown(usize),
+}
+
+fn pending_csi(pending: &VecDeque<u8>) -> PendingCsi {
+    if pending.front() != Some(&0x1B) {
+        return PendingCsi::Deliver;
+    }
+    match pending.get(1) {
+        None => return PendingCsi::Partial,
+        Some(b'[') => {}
+        Some(_) => return PendingCsi::Deliver,
+    }
+    for (i, &b) in pending.iter().enumerate().skip(2).take(16) {
+        match b {
+            0x20..=0x3F => {}
+            0x40..=0x7E if i == 2 && cpm_term::csi_arrow_to_adm3a(b).is_some() => {
+                return PendingCsi::Deliver;
+            }
+            0x40..=0x7E => return PendingCsi::Unknown(i + 1),
+            _ => return PendingCsi::Deliver,
+        }
+    }
+    if pending.len() < 18 { PendingCsi::Partial } else { PendingCsi::Deliver }
 }
 
 /// One PETSCII key on its way to a program running under the emulator.
@@ -1959,6 +1992,10 @@ impl TelnetSession {
         // "nothing available" — a comms program's idle loop.  Paces the loop
         // without touching throughput; see [`idle_nap`] for why and how much.
         let mut idle_polls: u32 = 0;
+        // Since when a program has only looked for a key with BDOS 6, for the
+        // session's idle timeout; and since when half a key sequence waits.
+        let mut key_wait: Option<tokio::time::Instant> = None;
+        let mut csi_since: Option<tokio::time::Instant> = None;
         // Ring depth before this pass serviced the modem, so the pacing below can
         // tell "bytes arrived" from "bytes are sitting unread".
         let mut rx_before_service: usize = 0;
@@ -1968,6 +2005,7 @@ impl TelnetSession {
             // Defaults to "this pass did real work", so an unrecognised call is
             // never throttled by mistake — only calls proven idle are.
             let mut idle_poll = false;
+            let mut looked_for_key = false;
             // A job that has gone quiet is finished.  Checked here as well as on
             // the way out because a program can print a report and then carry on
             // running for an hour — a spreadsheet, a BBS — and its operator
@@ -2044,17 +2082,36 @@ impl TelnetSession {
                             cpm.bdos_return(0);
                         }
                         6 => {
-                            // Direct console I/O: E=0xFF non-blocking read (no
-                            // echo), E=0xFE status, else output E.
+                            // Direct console I/O: E=0xFF a key if one is
+                            // waiting, else 0 (no echo), as CP/M 2.2 does;
+                            // E=0xFE status, else output E.
                             let e = cpm.arg_e();
+                            let mut no_key = pending_input.is_empty();
+                            if e == 0xFF && self.terminal_type != TerminalType::Petscii {
+                                // A key sequence is handed over whole or not at
+                                // all, as `cpmemu_conin` does from the wire.
+                                match pending_csi(&pending_input) {
+                                    PendingCsi::Partial => {
+                                        let since = csi_since.get_or_insert_with(tokio::time::Instant::now);
+                                        no_key = since.elapsed() < std::time::Duration::from_millis(50);
+                                    }
+                                    PendingCsi::Unknown(n) => {
+                                        pending_input.drain(..n);
+                                        no_key = true;
+                                        csi_since = None;
+                                    }
+                                    PendingCsi::Deliver => csi_since = None,
+                                }
+                            }
                             match e {
-                                // Direct console input.  A single `E=0xFF` call
-                                // reads a key, blocking until one arrives — the
-                                // common CP/M idiom for a keypress / Y-N prompt
-                                // (a program that wants to poll uses the E=0xFE
-                                // status call or BDOS 11 CONST, both non-blocking
-                                // below).  Break-out + disconnect handled as for
-                                // BDOS 1.
+                                // It waited for a key until 1.1.3, which stopped
+                                // every program that looks for one while doing
+                                // something else.
+                                0xFF if no_key => {
+                                    idle_poll = true;
+                                    looked_for_key = true;
+                                    cpm.bdos_return(0);
+                                }
                                 0xFF => match self
                                     .cpmemu_conin(
                                         &mut pending_input,
@@ -2063,7 +2120,10 @@ impl TelnetSession {
                                     )
                                     .await?
                                 {
-                                    ConIn::Byte(b) => cpm.bdos_return(b),
+                                    ConIn::Byte(b) => {
+                                        csi_since = None;
+                                        cpm.bdos_return(b);
+                                    }
                                     ConIn::BreakOut => {
                                         self.cpmemu_break_notice().await?;
                                         return Ok(true);
@@ -2335,13 +2395,23 @@ impl TelnetSession {
             let rx_arrived = cpm.modem_rx_len() > rx_before_service;
             if pending_input.len() > pending_before || rx_arrived {
                 idle_polls = 0;
+                key_wait = None;
             } else if idle_poll {
                 idle_polls = idle_polls.saturating_add(1);
+                // Waiting for a key, as the read this call used to be was.
+                if looked_for_key {
+                    let since = *key_wait.get_or_insert_with(tokio::time::Instant::now);
+                    if !self.idle_timeout.is_zero() && since.elapsed() >= self.idle_timeout {
+                        glog!("CP/M: session idle timeout while a program waited for a key");
+                        return Ok(false);
+                    }
+                }
                 if let Some(nap) = idle_nap(idle_polls) {
                     tokio::time::sleep(nap).await;
                 }
             } else {
                 idle_polls = 0;
+                key_wait = None;
             }
             // And pace a guest reading a port nothing answers.  A separate
             // count from `idle_polls` because it is a different kind of idle
@@ -3350,6 +3420,58 @@ mod repl_tests {
     // blanket one.
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
+    async fn test_bdos_6_returns_at_once_when_no_key_is_waiting() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        let (base, mut fs) = scratch_fs("bdos6");
+        let (mut sess, mut peer) = make_test_session_with_peer(TerminalType::Ascii);
+        let mut cpm = Cpm::new();
+        let mut modem = CpmModem::new(false);
+        // MVI C,6 / MVI E,FFh / CALL 5 / ADI 26h / MOV E,A / MVI D,0 /
+        // MVI C,26 / CALL 5 / RST 0 -- the answer is left in the DMA address.
+        let poll: [u8; 18] = [
+            0x0E, 6, 0x1E, 0xFF, 0xCD, 5, 0, 0xC6, 0x26, 0x5F, 0x16, 0, 0x0E, 26, 0xCD, 5, 0, 0xC7,
+        ];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sess.cpmemu_run_program(&mut cpm, &mut modem, &poll, "", &mut fs),
+        )
+        .await
+        .expect("it waited for a key")
+        .unwrap();
+        assert_eq!(fs.dma(), 0x26, "no key must read as 0");
+
+        // Polled until a key comes: F5 is nothing, then `A` is returned.
+        // loop: MVI C,6 / MVI E,FFh / CALL 5 / ORA A / JZ loop, then as above.
+        use tokio::io::AsyncWriteExt;
+        let wait: [u8; 22] = [
+            0x0E, 6, 0x1E, 0xFF, 0xCD, 5, 0, 0xB7, 0xCA, 0, 1, 0xC6, 0x26, 0x5F, 0x16, 0, 0x0E, 26,
+            0xCD, 5, 0, 0xC7,
+        ];
+        peer.write_all(b"\x1b[15~A").await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sess.cpmemu_run_program(&mut cpm, &mut modem, &wait, "", &mut fs),
+        )
+        .await
+        .expect("the key never arrived")
+        .unwrap();
+        assert_eq!(fs.dma(), 0x26 + u16::from(b'A'));
+        // And with nobody there the session's idle timeout ends it.
+        sess.idle_timeout = std::time::Duration::from_millis(200);
+        let stayed = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sess.cpmemu_run_program(&mut cpm, &mut modem, &wait, "", &mut fs),
+        )
+        .await
+        .expect("no idle timeout")
+        .unwrap();
+        assert!(!stayed);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // The registry lock is a test-serialisation mutex; see above.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
     async fn test_each_program_starts_with_the_default_dma() {
         // `CpmFs::new` registers a session in the process-global image
         // registry, which makes drives look busy to every other test.
@@ -3641,6 +3763,21 @@ mod repl_tests {
     /// `pending_csi_arrow` runs on buffered input, so it has to cope with a
     /// sequence that is only partly present — the ESC has already been popped
     /// by the caller and the rest may not have arrived yet.
+    #[test]
+    fn test_pending_csi_tells_whole_sequences_from_the_start_of_one() {
+        let of = |b: &[u8]| pending_csi(&b.iter().copied().collect());
+        assert_eq!(of(b"\x1b[15~x"), PendingCsi::Unknown(5), "F5 reached the program in pieces");
+        assert_eq!(of(b"\x1b[H"), PendingCsi::Unknown(3));
+        assert_eq!(of(b"\x1b[1;5C"), PendingCsi::Unknown(6));
+        for partial in [&b"\x1b"[..], b"\x1b[", b"\x1b[1", b"\x1b[15"] {
+            assert_eq!(of(partial), PendingCsi::Partial, "{partial:?}");
+        }
+        for deliver in [&b""[..], b"a", b"\x1b[A", b"\x1bx", b"\x1b\x1b", b"\x1b[1\r"] {
+            assert_eq!(of(deliver), PendingCsi::Deliver, "{deliver:?}");
+        }
+        assert_eq!(of(&[&b"\x1b["[..], &[b'1'; 40]].concat()), PendingCsi::Deliver, "never ends");
+    }
+
     #[test]
     fn test_pending_csi_arrow_reassembles_only_complete_arrows() {
         use crate::telnet::cpm_term;

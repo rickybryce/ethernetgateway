@@ -7913,6 +7913,7 @@ impl eframe::App for App {
 
         // Read before the closure borrows `self`.
         let secured = self.cfg.security_enabled;
+        let unsaved = self.has_unsaved_edits();
         let mut vdm_offer_open = self.vdm_web_offer_open;
         let mut vdm_close = false;
         let mut vdm_commit = false;
@@ -7934,6 +7935,9 @@ impl eframe::App for App {
             ui.label(
                 egui::RichText::new("Enabling it restarts the gateway.").strong().color(AMBER),
             );
+            if unsaved {
+                ui.label("Your other unsaved changes in this window are saved too.");
+            }
             ui.add_space(4.0);
             ui.label(
                 "The listener only binds when the server starts, so the setting \
@@ -7989,35 +7993,20 @@ impl eframe::App for App {
                 }
             });
         });
-        // Decided by the writer, under the config lock (see the Kermit popup).
-        let vdm_clash = vdm_commit
-            .then(|| config::update_config_value("web_enabled", "true"))
-            .flatten();
-        if let Some(clash) = vdm_clash {
-            logger::log(format!(
-                "Web server NOT enabled, and nothing restarted: {clash}. Change one of the \
-                 two ports first."
-            ));
-        } else if vdm_commit {
-            // **Only the two keys this dialog asked about.**  The obvious
-            // `save_and_restart_all()` would persist every unsaved edit in the
-            // window -- a half-typed telnet port, a transfer directory being
-            // edited -- and then apply them all in a restart the operator
-            // agreed to for the web server alone.  The Kermit-server popup a
-            // few lines up already does the narrow thing; this now matches it.
+        if vdm_commit {
+            // Everything in the window, as Save and Restart does: the restart
+            // rebuilds it from the file, so an edit left out was lost.  The
+            // marker has the new window open the page.
             self.cfg.web_enabled = true;
-            self.last_synced_cfg.web_enabled = true;
-            // Written before the restart, because the restart takes this window
-            // with it: the server unwinds, `gui::run` returns and `main` builds
-            // a fresh `App`.  That one spends the marker and opens the page, so
-            // the operator does not have to find the button again.
-            config::update_config_value("open_screen_after_restart", "true");
-            logger::log("Web server enabled — restarting to bind the listener...".into());
-            // Restart without persisting the rest: `restart` before `shutdown`,
-            // the order `save_and_restart_all` documents, so the main loop sees
-            // the intent when it checks after the join.
-            self.restart.store(true, Ordering::SeqCst);
-            self.shutdown.store(true, Ordering::SeqCst);
+            self.cfg.open_screen_after_restart = true;
+            if self.refuse_port_clash() || !self.save_and_restart_all() {
+                self.cfg.web_enabled = config::get_config().web_enabled;
+                self.cfg.open_screen_after_restart = false;
+                config::update_config_value("open_screen_after_restart", "false");
+                // Read back by a save that only failed at the file; left set,
+                // the window counted as unsaved from then on.
+                self.last_synced_cfg.open_screen_after_restart = false;
+            }
         }
         if vdm_close {
             vdm_offer_open = false;
@@ -8462,6 +8451,7 @@ mod tests {
     #[test]
     fn test_a_failed_save_restarts_nothing_and_mounts_are_stored() {
         let _lock = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _disks = crate::cpm::image::registry::tests_lock(); // it empties the drives
         let _log = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = config::swap_config_for_test(None);
         let dir = std::env::temp_dir().join(format!("egw_guimount_{}", std::process::id()));

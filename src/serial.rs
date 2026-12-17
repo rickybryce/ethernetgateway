@@ -1108,6 +1108,11 @@ struct ModemState {
     baud: u32,
     /// Connection preserved after +++ escape for ATO to resume.
     active_connection: Option<ActiveConnection>,
+    /// What a parked call has sent since the `+++`, for `ATO` to show first.
+    parked_rx: std::collections::VecDeque<u8>,
+    /// The parked call ended while a command was being typed: its NO CARRIER
+    /// waits for the line to be finished, as V.250 has a modem do.
+    owes_no_carrier: bool,
     /// S-register values (S0–S26).
     s_regs: [u8; NUM_S_REGS],
     /// ATX result-code level (0-4).  Controls whether CONNECT includes a
@@ -1858,6 +1863,7 @@ fn serial_manager(
                             // value from the last configuration save.
                             // Shadowed, so the stale copy is not in scope here.
                             let port = with_saved_profile(&port, config::get_config().port(id));
+                            update_applied(id, |applied| applied_modem_settings(applied, &port));
                             let lost = serial_thread(
                                 id,
                                 &port,
@@ -4193,6 +4199,8 @@ fn serial_thread(
         restart,
         baud: port_cfg.baud,
         active_connection: None,
+        parked_rx: Default::default(),
+        owes_no_carrier: false,
         s_regs: parse_s_regs(&port_cfg.s_regs),
         x_code: port_cfg.x_code,
         dtr_mode: port_cfg.dtr_mode,
@@ -4221,6 +4229,7 @@ fn serial_thread(
     let mut port_lost = false;
     let _live = PortLiveGuard { idx: id.index() };
     while !state.shutdown.load(Ordering::SeqCst) && !restart_flag.load(Ordering::SeqCst) {
+        watch_parked_call(&mut state);
         // A call parked by `+++` is a live connection too -- `ATO` resumes it --
         // so a restart would drop it; see `port_session_live`.
         MODEM_PARKED[id.index()].store(state.active_connection.is_some(), Ordering::SeqCst);
@@ -5475,6 +5484,11 @@ fn process_at_command(state: &mut ModemState, cmd: &str) {
 
 /// ATO — resume a connection that was suspended with +++.
 fn handle_return_online(state: &mut ModemState) {
+    if parked_call_ended(state) {
+        clear_active_connection(state);
+        apply_carrier(state, false);
+    }
+    state.owes_no_carrier = false; // said here instead
     let Some(conn) = state.active_connection.take() else {
         send_result(state, "NO CARRIER");
         return;
@@ -5543,6 +5557,9 @@ fn handle_return_online(state: &mut ModemState) {
             }
         }
     }
+    if state.active_connection.is_none() {
+        state.parked_rx.clear(); // the rest of a call that ended while it was shown
+    }
 }
 
 /// Tear down a relay call: cleanly EOF the write half (bounded, so the
@@ -5573,6 +5590,88 @@ fn relay_teardown(
     });
 }
 
+/// How much a parked call may send before it is left to wait, as any reader
+/// that stops makes it.
+const PARKED_RX_MAX: usize = 64 * 1024;
+
+/// Whether the call parked by `+++` has been ended by the far end.  Reading is
+/// the only way to see it, so what arrives is kept for `ATO`.
+fn parked_call_ended(state: &mut ModemState) -> bool {
+    use tokio::io::AsyncReadExt;
+    async fn now<R: tokio::io::AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+        tokio::select! {
+            biased;
+            got = r.read(buf) => got,
+            () = std::future::ready(()) => Err(std::io::ErrorKind::WouldBlock.into()),
+        }
+    }
+    let mut buf = [0u8; 1024];
+    // A session of this gateway, or another port, is held to what may be in
+    // flight to it online: `ATO` is then not followed by a minute of old output
+    // in which a ^C seems dead.
+    let limit = match state.active_connection {
+        Some(ActiveConnection::Duplex { .. }) => session_output_bufsize(state.baud),
+        _ => PARKED_RX_MAX,
+    };
+    let room = limit.saturating_sub(state.parked_rx.len()).min(buf.len());
+    if room == 0 {
+        return false;
+    }
+    let buf = &mut buf[..room];
+    let got = match state.active_connection.as_mut() {
+        None => return false,
+        Some(ActiveConnection::Tcp(tcp)) => {
+            use std::io::Read;
+            let got = tcp.set_nonblocking(true).and_then(|()| tcp.read(buf));
+            if tcp.set_nonblocking(false).is_err() {
+                return true;
+            }
+            got
+        }
+        Some(ActiveConnection::Duplex { read, .. }) => state.handle.block_on(now(read, buf)),
+        Some(ActiveConnection::Relay { read, .. }) => state.handle.block_on(now(read, buf)),
+    };
+    match got {
+        Ok(0) => true,
+        Ok(n) => {
+            state.parked_rx.extend(&buf[..n]);
+            false
+        }
+        Err(e) => !matches!(
+            e.kind(),
+            std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted
+        ),
+    }
+}
+
+/// Hang up a parked call whose far end has gone, as a Hayes modem does when it
+/// loses carrier in command state: the line is free, DCD follows `&C`, and
+/// NO CARRIER is sent unasked.  It used to hold the port busy until an `ATH`.
+fn watch_parked_call(state: &mut ModemState) {
+    if parked_call_ended(state) {
+        glog!("Serial modem (Port {}): the parked call was ended by the far end", state.port_id.label());
+        clear_active_connection(state);
+        apply_carrier(state, false);
+        state.owes_no_carrier = true;
+    }
+    if state.owes_no_carrier && state.cmd_buffer.is_empty() {
+        state.owes_no_carrier = false;
+        send_result(state, "NO CARRIER");
+    }
+}
+
+/// The next of what a parked call sent, into `buf`; `None` once it is spent.
+/// A second's worth at a time, so that keys are looked at in between.
+fn take_parked(state: &mut ModemState, buf: &mut [u8]) -> Option<usize> {
+    let n = buf.len().min(state.parked_rx.len()).min(session_output_bufsize(state.baud));
+    for (slot, byte) in buf.iter_mut().zip(state.parked_rx.drain(..n)) {
+        *slot = byte;
+    }
+    (n > 0).then_some(n)
+}
+
 /// Take and drop `state.active_connection` inside the tokio runtime.  Used
 /// everywhere a preserved connection is discarded off the online path
 /// (hangup, ATZ/AT&F, and the pre-dial clears).
@@ -5585,6 +5684,8 @@ fn relay_teardown(
 /// are reactor-free but dropping them inside `block_on` is harmless and
 /// keeps the "never drop a russh object on the bare thread" invariant simple.
 fn clear_active_connection(state: &mut ModemState) {
+    state.parked_rx.clear();
+    state.owes_no_carrier = false;
     match state.active_connection.take() {
         Some(ActiveConnection::Relay {
             _session,
@@ -6873,11 +6974,14 @@ where
         // screen.  A paced write is visible.  So this is a road already taken:
         // it lost on both counts, and the lying comment is what invited it to
         // be taken again.
-        let burst = state.handle.block_on(read_duplex_burst(
-            duplex_read,
-            &mut duplex_buf,
-            Duration::from_millis(10),
-        ));
+        let burst = match take_parked(state, &mut duplex_buf) {
+            Some(len) => DuplexBurst { len, closed: false },
+            None => state.handle.block_on(read_duplex_burst(
+                duplex_read,
+                &mut duplex_buf,
+                Duration::from_millis(10),
+            )),
+        };
         if burst.len > 0 {
             let n = burst.len;
             let translated;
@@ -7167,7 +7271,11 @@ fn online_mode_tcp(state: &mut ModemState, tcp: &mut std::net::TcpStream) -> Onl
         }
 
         // TCP → serial
-        match tcp.read(&mut tcp_buf) {
+        let got = match take_parked(state, &mut tcp_buf) {
+            Some(n) => Ok(n),
+            None => tcp.read(&mut tcp_buf),
+        };
+        match got {
             Ok(0) => return OnlineExit::Disconnected,
             Ok(n) => {
                 if state.petscii_translate {
@@ -7540,6 +7648,12 @@ enum RingOutcome {
 /// and is responsible for sending the `1` (answered) progress.
 fn ring_loop(state: &mut ModemState, progress: &tokio::sync::mpsc::Sender<u8>) -> RingOutcome {
     state.s_regs[1] = 0; // reset ring counter
+    // The last call is over before this one rings: said after it was answered,
+    // its NO CARRIER read as the end of the new one.
+    state.parked_rx.clear();
+    if std::mem::take(&mut state.owes_no_carrier) {
+        send_result(state, "NO CARRIER");
+    }
     let auto_answer = state.s_regs[0];
     let restart_flag = &SERIAL_RESTART[state.port_id.index()];
 
@@ -11955,6 +12069,8 @@ mod tests {
             restart: Arc::new(AtomicBool::new(false)),
             baud: 9600,
             active_connection: None,
+        parked_rx: Default::default(),
+        owes_no_carrier: false,
             s_regs: S_REG_DEFAULTS,
             x_code: 4,
             dtr_mode: 0,
@@ -12069,6 +12185,96 @@ mod tests {
         }
     }
 
+    /// A far end that hangs up on a call parked by `+++` frees the line and
+    /// says NO CARRIER by itself, over TCP and over a bridge; what a call
+    /// that is still up has sent is shown by `ATO`.
+    #[test]
+    fn test_a_parked_call_ended_by_the_far_end_frees_the_line() {
+        use std::io::Write;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        // Until `done`, or two seconds.
+        let watch = |state: &mut ModemState, done: &dyn Fn(&ModemState) -> bool| {
+            let t = Instant::now();
+            while !done(state) && t.elapsed() < Duration::from_secs(2) {
+                watch_parked_call(state);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(done(state), "nothing was noticed");
+        };
+        let said = |w: &Arc<std::sync::Mutex<Vec<u8>>>| String::from_utf8_lossy(&w.lock().unwrap()).into_owned();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        near.set_read_timeout(Some(Duration::from_millis(10))).unwrap();
+        let (mut far, _) = listener.accept().unwrap();
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.active_connection = Some(ActiveConnection::Tcp(near));
+        watch_parked_call(&mut state);
+        assert!(state.active_connection.is_some() && said(&written).is_empty(), "a quiet call was dropped");
+        far.write_all(b"later").unwrap();
+        watch(&mut state, &|s| s.parked_rx.len() == 5);
+        assert!(state.active_connection.is_some());
+        // Half a command typed: the line is free at once, the message waits.
+        state.cmd_buffer = "AT".into();
+        drop(far);
+        watch(&mut state, &|s| s.active_connection.is_none());
+        assert_eq!(said(&written), "", "broke into the command line");
+        state.cmd_buffer.clear();
+        watch_parked_call(&mut state);
+        watch_parked_call(&mut state);
+        assert_eq!(said(&written).matches("NO CARRIER").count(), 1, "{:?}", said(&written));
+
+        // A bridge: ATO shows what came first, then finds the far end gone.
+        let (near, mut far) = tokio::io::duplex(64);
+        let (read, write) = tokio::io::split(near);
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.active_connection =
+            Some(ActiveConnection::Duplex { read: Box::new(read), write: Box::new(write) });
+        rt.block_on(async { tokio::io::AsyncWriteExt::write_all(&mut far, b"hello").await.unwrap() });
+        watch(&mut state, &|s| s.parked_rx.len() == 5);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            drop(far);
+        });
+        handle_return_online(&mut state);
+        let all = said(&written);
+        let (c, h) = (all.find("CONNECT").unwrap(), all.find("hello").expect("what it sent is lost"));
+        assert!(c < h && all[h..].contains("NO CARRIER"), "{all:?}");
+        assert_eq!(all.matches("hello").count(), 1);
+
+        // A local call is held to about a second of output.
+        let (near, mut far) = tokio::io::duplex(1024);
+        let (read, write) = tokio::io::split(near);
+        let (mut state, _) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.baud = 300;
+        state.active_connection =
+            Some(ActiveConnection::Duplex { read: Box::new(read), write: Box::new(write) });
+        rt.block_on(async { tokio::io::AsyncWriteExt::write_all(&mut far, &[b'x'; 500]).await.unwrap() });
+        watch(&mut state, &|s| !s.parked_rx.is_empty());
+        watch_parked_call(&mut state);
+        assert_eq!(state.parked_rx.len(), session_output_bufsize(300));
+        // Ended while that was being shown: none of it is left for the next call.
+        state.shutdown.store(true, Ordering::SeqCst);
+        handle_return_online(&mut state);
+        assert!(state.active_connection.is_none());
+        assert!(state.parked_rx.is_empty(), "the next call would be shown it");
+
+        // A call that rings while NO CARRIER is owed: said first, and once.
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        state.cmd_buffer = "AT".into();
+        state.owes_no_carrier = true;
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        assert!(ring_loop(&mut state, &tx) == RingOutcome::Aborted);
+        let all = said(&written);
+        assert!(all.find("NO CARRIER").unwrap() < all.find("RING").unwrap(), "{all:?}");
+        assert!(!state.owes_no_carrier);
+
+        // And the modem loop does watch it.
+        let src = include_str!("serial.rs").replace("\r\n", "\n");
+        assert!(src.contains("        watch_parked_call(&mut state);\n        // A call parked by"));
+    }
+
     /// A ring stops when the device or the caller goes away, and a mistyped
     /// `ATA` can be corrected.
     #[test]
@@ -12150,7 +12356,7 @@ mod tests {
         let src = include_str!("serial.rs").replace("\r\n", "\n");
         let code = &src[..src.find("\nmod tests {").unwrap()];
         assert!(code.contains("Some((port.clone(), kermit_relayed_to_master(&cfg, id)));"));
-        assert_eq!(code.matches("update_applied(").count(), 4, "the fn, AT&W, ATZ, AT+PETSCII");
+        assert_eq!(code.matches("update_applied(").count(), 5, "the fn, a reopened device, AT&W, ATZ, AT+PETSCII");
     }
 
     /// **Any key abandons a dial**, as on a Hayes modem, and the second half of

@@ -1140,6 +1140,8 @@
                     <li>Setting <code>S12 = 0</code>, or <code>S2 &gt; 127</code>, disables escape detection entirely.</li>
                     <li>Exactly three escape characters are required &mdash; fewer or more pass through as data.</li>
                     <li>Any non-escape byte sent in the middle cancels the sequence (it's treated as data).</li>
+                    <li>If the far end hangs up while you are in command mode, the modem sends <code>NO CARRIER</code> by itself, drops DCD under <code>&amp;C1</code>, and frees the line. <code>ATO</code> then has no call to resume.</li>
+                    <li>If the call is still up, <code>ATO</code> first shows what the far end sent meanwhile: up to 64&nbsp;KB from another machine, about one second's worth from the gateway's own menu or the other port. Beyond that the modem stops reading, and a hang-up is then noticed only at <code>ATO</code>.</li>
                 </ul>
                 <pre><code><span class="output-text">(online, exchanging data)</span>
    ...wait ~1 second of silence...
@@ -1230,7 +1232,7 @@ ATDS0                       <span class="output-text">CONNECT 9600</span></code>
                 <pre><code>+++                      <span class="output-text">OK   (still connected)</span>
 ATO                      <span class="output-text">CONNECT 9600   (back online)</span>
 <span class="output-text">...or...</span>
-ATH                      <span class="output-text">NO CARRIER   (hung up)</span></code></pre>
+ATH                      <span class="output-text">OK   (hung up)</span></code></pre>
 
                 <div class="cat">Tune behaviour with S-registers</div>
                 <pre><code>ATS0=2                   <span class="output-text">OK   (auto-answer after 2 rings)</span>

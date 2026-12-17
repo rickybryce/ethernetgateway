@@ -3403,6 +3403,18 @@ pub fn merge_edits(edited: &Config, base: &Config, live: &Config) -> Config {
     out
 }
 
+/// The `pairs` that would change `base`: what a form drawn from `base` was
+/// edited to say.  The rest only repeat what it was drawn with.
+pub fn pairs_changing(base: &Config, pairs: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut edited = base.clone();
+    for (key, value) in &pairs {
+        apply_config_key(&mut edited, key, value);
+    }
+    let was: HashMap<String, String> = written_pairs(base).into_iter().collect();
+    let now: HashMap<String, String> = written_pairs(&edited).into_iter().collect();
+    pairs.into_iter().filter(|(k, _)| was.get(k).is_none_or(|w| now.get(k) != Some(w))).collect()
+}
+
 /// Every `key = value` the config file would hold for `cfg`, in file order.
 fn written_pairs(cfg: &Config) -> Vec<(String, String)> {
     render_config(cfg)
@@ -6321,12 +6333,12 @@ mod tests {
         // The pre-check reads the text boxes, as the save does.
         before(body(&gui, "fn refuse_port_clash("), "self.sync_numeric_fields();", "config::new_port_clash(");
         assert!(gui.contains("match config::update_config_value(\"kermit_server_enabled\", \"true\") {"));
-        assert!(gui.contains(".then(|| config::update_config_value(\"web_enabled\", \"true\"))"));
+        assert!(gui.contains("self.cfg.open_screen_after_restart = true;\n            if self.refuse_port_clash() || !self.save_and_restart_all() {"));
 
         let web = include_str!("webserver.rs").replace('\r', "");
         let web = &web[web.find("fn apply_form_post(").unwrap()..];
         let web = &web[..web.find("\n}\n").unwrap()];
-        assert!(web.contains("let (clash, unwritten) = config::update_config_values_reporting(&pairs);\n    let mut refused = String::new();\n    if let Some(clash) = clash {"));
+        assert!(web.contains("let (clash, unwritten) = config::update_config_values_reporting(&pairs);\n    if let Some(clash) = clash {"));
 
         let tn = include_str!("telnet/config_ui.rs").replace('\r', "");
         assert!(body(&tn, "async fn config_save_listener(").contains("config::update_config_value(&k, &v)"));

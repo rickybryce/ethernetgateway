@@ -1392,7 +1392,7 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
             SaveAction::Save,
         );
     };
-    let fields = parse_form(text);
+    let mut fields = parse_form(text);
     if fields.is_empty() {
         return (
             "Save ignored: empty or malformed form submission.".to_string(),
@@ -1401,7 +1401,23 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     }
     let action = SaveAction::from_form(fields.get("action").map(String::as_str));
     let old_cfg = config::get_config();
-    let (mut updates, mut notice) = collect_form_updates(&fields, &old_cfg);
+    // Only what was edited on the page is saved.  It submits every field, so a
+    // page left open put back each setting changed since from telnet, the
+    // desktop or `AT&W`.  A page this run did not draw is taken as it stands.
+    let drawn = drawn_config(&fields);
+    let shown = drawn.as_ref().map_or(&old_cfg, |d| &d.cfg);
+    let (mut updates, mut notice) = collect_form_updates(&fields, shown);
+    if let Some(drawn) = &drawn {
+        updates = config::pairs_changing(&drawn.cfg, updates);
+        // One setting, many boxes: only the boxes that were changed.
+        if let Some((_, list)) = updates.iter_mut().find(|(k, _)| k == "addons_disabled")
+            && let Some(v) =
+                addons_disabled_from_form(&fields, &drawn.cfg.addons_disabled, &old_cfg.addons_disabled)
+        {
+            *list = v;
+        }
+        drop_unedited_mounts(&mut fields, &drawn.mounts);
+    }
 
     // "Default port" resets the CP/M virtual-modem port whatever the select
     // was showing, so it works as a one-click recovery rather than needing the
@@ -1583,13 +1599,12 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     // because it decides under the config lock -- the same answer telnet and
     // the desktop editor report.
     let (clash, unwritten) = config::update_config_values_reporting(&pairs);
-    let mut refused = String::new();
     if let Some(clash) = clash {
         // Nothing about the web listener changed, so its "reconnect at the
         // new port" must not stand: acted on, it loses the page.  Always the
         // tail of a sentence ("saved." or "not changed.") and so preceded by
         // its one space.
-        let reconnect = web_reconnect_warning(&fields, &old_cfg);
+        let reconnect = web_reconnect_warning(&fields, shown);
         if !reconnect.is_empty() {
             notice = notice.replacen(&format!(" {reconnect}"), "", 1);
         }
@@ -1598,16 +1613,22 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
              web, Kermit and FTP server settings were left as they were."
         );
         notice = format!("{notice} {msg}");
-        refused = format!(" {msg}");
     }
 
     if let Some(why) = unwritten {
         // Held in memory, but gone at the next start.  And not restarted into: the
         // restart is the one thing sure to lose it.
         logger::log(format!("Web: configuration NOT saved: {why}"));
+        // What else happened still did: a clash, a refused mount, a new disk.
+        // Not the reconnect line: nothing restarts.
+        let mut rest = notice.strip_prefix("Configuration saved.").unwrap_or(&notice).to_string();
+        let reconnect = web_reconnect_warning(&fields, shown);
+        if !reconnect.is_empty() {
+            rest = rest.replacen(&format!(" {reconnect}"), "", 1);
+        }
         let msg = format!(
             "NOT saved to the configuration file: {why}. The changes are kept in memory until \
-             the gateway stops; nothing was restarted.{refused}"
+             the gateway stops; nothing was restarted.{rest}"
         );
         return (msg, SaveAction::Save);
     }
@@ -1884,7 +1905,7 @@ fn collect_form_updates(
     // It **overrides** the select rather than merging with it: both controls
     // are submitted on every save and the select always carries something, so
     // there is no merge to do -- and a person who typed a filename meant it.
-    if let Some(v) = addons_disabled_from_form(fields, &old_cfg.addons_disabled) {
+    if let Some(v) = addons_disabled_from_form(fields, &old_cfg.addons_disabled, &old_cfg.addons_disabled) {
         updates.push(("addons_disabled".to_string(), v));
     }
 
@@ -2949,6 +2970,69 @@ const DEFAULT_SUBMIT: &str = "<button type=\"submit\" name=\"action\" value=\"sa
      style=\"position:absolute;left:-10000px;width:1px;height:1px;overflow:hidden\">\
      Save and Restart</button>";
 
+/// The settings the last pages were drawn from, by the number each carries, so
+/// a save can tell an edit from a value that only came back.  Kept here and not
+/// in the page: some of them are secrets.
+static DRAWN: std::sync::Mutex<std::collections::VecDeque<DrawnPage>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[derive(Clone)]
+struct DrawnPage {
+    id: u64,
+    cfg: Config,
+    /// What the sixteen drive boxes showed.  Not `cpm_mounts`: a disk that
+    /// could not be mounted is in that and not in its box.
+    mounts: Vec<Option<String>>,
+}
+
+/// How many of those are kept.
+const DRAWN_MAX: usize = 64;
+
+fn remember_drawn(cfg: &Config) -> u64 {
+    // Counts from the clock, so a page from before a restart matches nothing.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let start = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1, |d| d.as_micros() as u64);
+    let _ = NEXT.compare_exchange(0, start, Ordering::SeqCst, Ordering::SeqCst);
+    let mounts = crate::cpm::image::drive_image_names();
+    let mut drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    // The same page again takes no new place, or a monitor reading it every
+    // minute pushed out the one somebody is editing.
+    if let Some(at) = drawn.iter().position(|d| d.cfg == *cfg && d.mounts == mounts)
+        && let Some(page) = drawn.remove(at)
+    {
+        let id = page.id;
+        drawn.push_back(page);
+        return id;
+    }
+    let id = NEXT.fetch_add(1, Ordering::SeqCst);
+    while drawn.len() >= DRAWN_MAX {
+        drawn.pop_front();
+    }
+    drawn.push_back(DrawnPage { id, cfg: cfg.clone(), mounts });
+    id
+}
+
+/// Take the drives left as they were drawn out of the form, which reads as
+/// "not submitted": what is there now stays.  A drive a boot could not give
+/// back stays in, because the page says "Save to retry" beside it.
+fn drop_unedited_mounts(fields: &mut HashMap<String, String>, drawn: &[Option<String>]) {
+    for drive0 in 0..crate::cpm::NUM_DRIVES {
+        let key = format!("cpm_mount_{}", (b'a' + drive0) as char);
+        let was = drawn.get(drive0 as usize).and_then(|n| n.as_deref()).unwrap_or("");
+        if fields.get(&key).is_some_and(|now| now == was) && !crate::cpm::image::is_unrestored(drive0) {
+            fields.remove(&key);
+        }
+    }
+}
+
+fn drawn_config(fields: &HashMap<String, String>) -> Option<DrawnPage> {
+    let id: u64 = fields.get("drawn")?.parse().ok()?;
+    let drawn = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+    drawn.iter().find(|d| d.id == id).cloned()
+}
+
 fn render_main_page(cfg: &Config, notice: Option<String>, show_port_check: bool) -> String {
     let mut out = String::with_capacity(32 * 1024);
     out.push_str("<!doctype html><html lang=\"en\"><head>");
@@ -2971,6 +3055,7 @@ fn render_main_page(cfg: &Config, notice: Option<String>, show_port_check: bool)
     // submit buttons inside one form is the canonical HTML way to
     // model "same data, different intent."
     out.push_str("<form method=\"post\" action=\"/save\" id=\"cfg-form\">");
+    out.push_str(&format!("<input type=\"hidden\" name=\"drawn\" value=\"{}\">", remember_drawn(cfg)));
     // **What Enter does.**  A browser submits a form from Enter in a text box
     // by "clicking" its *first* submit button in tree order -- so whatever is
     // drawn first decides it.  That was the Server frame's Save and Restart
@@ -5010,16 +5095,22 @@ fn addons_check_notice(result: Result<Vec<crate::addons::update::Offer>, String>
     }
 }
 
-/// The `addons_disabled` a save makes: the stored list, with each add-on the
-/// page listed switched by its box.  `None` when the form held no add-on
+/// The `addons_disabled` a save makes: the `stored` list, with each add-on
+/// whose box differs from the list as `drawn` switched by it.  `None` when the form held no add-on
 /// list (a form from before add-ons, or a test's partial one).  Separated by
 /// `/`, which no folder name can hold.
-fn addons_disabled_from_form(fields: &HashMap<String, String>, stored: &str) -> Option<String> {
+fn addons_disabled_from_form(
+    fields: &HashMap<String, String>,
+    drawn: &str,
+    stored: &str,
+) -> Option<String> {
     let listed = fields.get("addons_listed")?;
     let mut list = stored.to_string();
     for id in listed.split('/').map(str::trim).filter(|s| !s.is_empty()) {
         let on = fields.get(&format!("{ADDON_ON_PREFIX}{id}")).is_some_and(|v| is_truthy(v));
-        list = crate::addons::with_switched(&list, id, on);
+        if on == drawn.split(',').any(|off| off.trim() == id) {
+            list = crate::addons::with_switched(&list, id, on);
+        }
     }
     Some(list)
 }
@@ -6590,8 +6681,9 @@ mod tests {
         );
         assert_eq!(
             code.matches("self.save_and_restart_all()").count(),
-            2,
-            "restarted only from request_save_and_restart and the window"
+            3,
+            "restarted only from request_save_and_restart, the window, and the disk \
+             screen's popup, which says itself that every session ends"
         );
         let ask = &code[code.find("fn request_save_and_restart(").expect("the ask")..];
         let ask = &ask[..ask.find("\n    }\n").expect("its end")];
@@ -7204,6 +7296,23 @@ mod tests {
         let live = config::get_config();
         assert_eq!(live.web_port, base.web_port, "the clashing port was saved");
         assert_eq!(live.max_sessions, 7, "the rest of the page was thrown away");
+
+        // A page drawn before a change elsewhere does not put it back.
+        let old_page = config::get_config();
+        let id = remember_drawn(&old_page);
+        config::update_config_values(&[("max_sessions", "9"), ("weather_location", "Rome")]);
+        let body = format!("{}&weather_location=Oslo&drawn={id}", form(base.web_port, "7"));
+        apply_form_post(body.as_bytes());
+        let live = config::get_config();
+        assert_eq!(live.max_sessions, 9, "put back by an old page");
+        assert_eq!(live.weather_location, "Oslo", "the edit was not saved");
+        assert!(drawn_config(&parse_form("drawn=1")).is_none());
+        // A page read again and again does not push out the one being edited.
+        for _ in 0..DRAWN_MAX + 1 {
+            remember_drawn(&live);
+        }
+        assert!(drawn_config(&parse_form(&format!("drawn={id}"))).is_some(), "forgotten");
+        assert!(render_main_page(&live, None, false).contains("name=\"drawn\" value=\""));
 
         // A write that fails says so, keeps the clash, and restarts nothing.
         {
@@ -9333,6 +9442,26 @@ mod tests {
     /// role-gated checkboxes, and the same reason it needs a test.
     ///
     /// **It takes the registry lock, and that is not a formality.**
+    /// Only a drive changed on the page is submitted, judged by what its box
+    /// showed: a disk that failed to mount and is picked again is a change.
+    #[test]
+    fn test_a_drive_left_as_drawn_is_not_submitted() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        crate::cpm::image::registry::tests_reset();
+        let mut drawn = vec![None; crate::cpm::NUM_DRIVES as usize];
+        drawn[1] = Some("b.dsk".to_string());
+        drawn[4] = Some("e.dsk".to_string());
+        crate::cpm::image::registry::note_unrestored(4, "e.dsk");
+        let mut f = parse_form(
+            "cpm_mount_a=&cpm_mount_b=b.dsk&cpm_mount_c=again.dsk&cpm_mount_e=e.dsk",
+        );
+        drop_unedited_mounts(&mut f, &drawn);
+        let mut left: Vec<_> = f.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, ["cpm_mount_c", "cpm_mount_e"]);
+        crate::cpm::image::registry::forget_unrestored(4);
+    }
+
     /// `apply_cpm_mount_form` is not a pure function: a submitted-but-empty
     /// select means "drive folder", so this call really does unmount drive B:
     /// in the process-global table.  This test used to run without the lock on
@@ -10073,11 +10202,16 @@ mod usage_help_tests {
     #[test]
     fn test_the_addons_popup_switches_only_what_it_listed() {
         let mut form: HashMap<String, String> = HashMap::new();
-        assert_eq!(addons_disabled_from_form(&form, "x"), None, "no list, no change");
+        assert_eq!(addons_disabled_from_form(&form, "x", "x"), None, "no list, no change");
         form.insert("addons_listed".into(), "hello/guess".into());
         form.insert(format!("{ADDON_ON_PREFIX}hello"), "true".into());
         // `chess` was off and not on the page; `hello` is ticked, `guess` not.
-        assert_eq!(addons_disabled_from_form(&form, "chess,hello").as_deref(), Some("chess,guess"));
+        assert_eq!(addons_disabled_from_form(&form, "chess,hello", "chess,hello").as_deref(), Some("chess,guess"));
+        // Switched off elsewhere since the page was drawn, and not touched on it.
+        assert_eq!(
+            addons_disabled_from_form(&form, "chess,hello,guess", "chess,hello,zork").as_deref(),
+            Some("chess,zork")
+        );
         let cfg = Config { addons_disabled: "guess".into(), ..Config::default() };
         let a = |id: &str| crate::addons::AddOn {
             dir: std::path::PathBuf::from("/nonexistent"),
