@@ -1551,6 +1551,20 @@ and default settings while your real configuration sits next door.  (An AppImage
 pins <code>$HOME</code> for you when no terminal is attached; a plain binary
 started from a <code>.desktop</code> file has nothing to pin it.)</p>
 
+<p>The Linux download includes that template and the logo it names,
+<code>ethernetgateway.png</code>, in the same folder as the program (from a
+source build, the logo is <code>web/ethernetgatewaylogo.png</code>).
+<strong>For the right taskbar icon, put a second copy of the edited file in
+<code>~/.local/share/applications/ethernetgateway.desktop</code></strong>, with
+<code>Icon=</code> set to the logo&rsquo;s full path.  A Wayland taskbar, Raspberry Pi OS&rsquo;s
+included, never takes an icon from the program itself: it looks up the
+window&rsquo;s app ID, <code>ethernetgateway</code>, as
+<code>ethernetgateway.desktop</code> in the applications folders, and the
+autostart folder is not one of them.  Without that copy the taskbar shows a
+generic icon, or another program&rsquo;s whose name happens to look similar.
+Keep the file name and the template&rsquo;s <code>StartupWMClass=</code> as they
+are.</p>
+
 <p>
 If you would rather it start before anyone logs in &mdash; a headless box on a
 shelf, with no desktop session to wait for &mdash; give it a <em>user</em> unit

@@ -43,6 +43,17 @@ const GREEN: Color32 = Color32::from_rgb(0x33, 0xff, 0x33);
 const WIZARD_MARGIN: i8 = 14;
 
 const RED_ALERT: Color32 = Color32::from_rgb(0xff, 0x5a, 0x4a);
+
+/// The window's Wayland app ID (the X11 `WM_CLASS` on X11). A Wayland taskbar
+/// never shows an icon the program supplies: it finds `APP_ID.desktop` and uses
+/// that entry's `Icon=`. With no app ID at all, the Raspberry Pi panel showed
+/// another program's icon instead: EtherApe's ape, presumably for the "Ether"
+/// the two names share (seen on a Pi with EtherApe installed, 2026-12-18).
+/// Must equal the desktop entries' file name and `StartupWMClass=`
+/// (`contrib/desktop/ethernetgateway.desktop` and the AppImage's in
+/// `release.yml`); a test holds them together.
+const APP_ID: &str = "ethernetgateway";
+
 const CONSOLE_TEXT: Color32 = Color32::from_rgb(0x33, 0xcc, 0x33);
 const SCRIPTURE: Color32 = Color32::from_rgb(0xc0, 0xaa, 0x60);  // lighter amber for verse
 const CONSOLE_BG: Color32 = Color32::from_rgb(0x08, 0x12, 0x28); // deeper blue for console
@@ -144,6 +155,7 @@ pub fn run(
         // ignored by the compositor (harmless — geometry just isn't restored).
         let mut viewport = egui::ViewportBuilder::default()
             .with_title(format!("Ethernet Gateway v{}", env!("CARGO_PKG_VERSION")))
+            .with_app_id(APP_ID)
             .with_min_inner_size([640.0, 480.0]);
         viewport = match parse_window_geometry(&cfg.gui_window_geometry) {
             Some((x, y, w, h)) => {
@@ -356,6 +368,7 @@ pub fn show_startup_failure(
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(format!("Ethernet Gateway v{} — cannot start", env!("CARGO_PKG_VERSION")))
+            .with_app_id(APP_ID)
             .with_inner_size([760.0, 420.0])
             .with_min_inner_size([480.0, 300.0]),
         ..Default::default()
@@ -8283,6 +8296,73 @@ fn desktop_open_addon(a: &crate::addons::AddOn) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **Every window carries the app ID, and every desktop entry we ship names
+    /// it.** A Wayland taskbar takes the icon from `APP_ID.desktop`, never from
+    /// the program; with no app ID the Raspberry Pi panel showed EtherApe's ape
+    /// for our window. A viewport built without `with_app_id`, or an entry whose
+    /// `StartupWMClass=` drifts from `APP_ID`, brings that back with every
+    /// test still green -- so both are pinned here.
+    #[test]
+    fn test_every_window_and_desktop_entry_carries_the_app_id() {
+        let src = include_str!("gui.rs").replace("\r\n", "\n");
+        // Only the code above this test module: the test's own text names both
+        // patterns and would count itself.
+        let code = &src[..src.find("\nmod tests {").expect("gui.rs has no tests module")];
+        let windows = code.matches("ViewportBuilder::default()").count();
+        assert!(windows >= 2, "expected the main and the cannot-start windows, found {windows}");
+        // Each builder chain, up to the end of its statement, must set the ID.
+        for (at, _) in code.match_indices("ViewportBuilder::default()") {
+            let chain = &code[at..];
+            let end = chain.find(';').unwrap_or(chain.len());
+            assert!(
+                chain[..end].contains(".with_app_id(APP_ID)"),
+                "a window is built without .with_app_id(APP_ID): {}",
+                &chain[..end.min(200)]
+            );
+        }
+
+        assert_eq!(APP_ID, "ethernetgateway", "the docs and desktop entries name this ID");
+        let entries = [
+            ("contrib/desktop/ethernetgateway.desktop",
+             include_str!("../contrib/desktop/ethernetgateway.desktop").replace("\r\n", "\n")),
+            (".github/workflows/release.yml",
+             include_str!("../.github/workflows/release.yml").replace("\r\n", "\n")),
+        ];
+        for (name, text) in &entries {
+            let classes: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter_map(|l| l.strip_prefix("StartupWMClass="))
+                .collect();
+            assert_eq!(classes, [APP_ID], "{name}: StartupWMClass= must be exactly {APP_ID:?}");
+        }
+        // The AppImage's entry is written as `AppDir/APP_ID.desktop`.
+        let release = &entries[1].1;
+        assert!(
+            release.contains(&format!("cat > AppDir/{APP_ID}.desktop")),
+            "release.yml no longer writes AppDir/{APP_ID}.desktop"
+        );
+        // The Linux tarball ships the template under the same name, and the
+        // logo under the name the template's Icon= gives it: a download whose
+        // entry points at a file the download lacks shows no logo.
+        assert!(
+            release.contains(&format!(
+                "cp contrib/desktop/{APP_ID}.desktop \"dist/${{NAME}}/\""
+            )),
+            "the Linux tarball no longer ships contrib/desktop/{APP_ID}.desktop"
+        );
+        let icon = entries[0]
+            .1
+            .lines()
+            .find_map(|l| l.strip_prefix("Icon="))
+            .expect("the template has no Icon=");
+        let icon_file = icon.rsplit('/').next().unwrap();
+        assert!(
+            release.contains(&format!("\"dist/${{NAME}}/{icon_file}\"")),
+            "the template's Icon= names {icon_file}, which the Linux tarball does not ship"
+        );
+    }
 
     /// **The handover ask writes no config.**  It is drawn by a second copy
     /// that may be about to back off, and every config write here rewrites

@@ -1,9 +1,14 @@
 # Start the gateway when the desktop session starts -- the arrangement most
 # people will want, and the one restart/shutdown needs.
 #
-# Copy to ~/.config/autostart/ethernetgateway.desktop, edit Exec= and Path=,
-# then log out and back in (or reboot).  On Raspberry Pi OS and most desktops
-# this is the same list the "Startup Applications" tool edits.
+# Copy to ~/.config/autostart/ethernetgateway.desktop, edit Exec=, Icon= and
+# Path=, then log out and back in (or reboot).  On Raspberry Pi OS and most
+# desktops this is the same list the "Startup Applications" tool edits.
+#
+# The paths below assume the Linux download unpacked into ~/ethernetgateway:
+# this file, the program and ethernetgateway.png all sit in that one folder.
+# Built from source instead, the program is target/release/ethernetgateway and
+# the logo web/ethernetgatewaylogo.png.  Every path must be a full one.
 #
 # This is NOT a service: nothing runs it until a graphical session exists, so
 # on a machine reached remotely you want the desktop to log in automatically.
@@ -13,12 +18,23 @@
 #
 # Started this way the gateway runs as you, with your password and no
 # NoNewPrivileges, so the second menu can restart and shut down the computer.
+#
+# For the taskbar icon, also copy the edited file to
+# ~/.local/share/applications/ethernetgateway.desktop.  A Wayland taskbar
+# (Raspberry Pi OS included) never takes an icon from the program itself: it
+# looks up the window's app ID, `ethernetgateway`, as ethernetgateway.desktop
+# in the applications folders -- the autostart folder does not count.  Without
+# that copy the taskbar shows a generic icon, or another program's.  Keep the
+# file name and StartupWMClass= as they are.  (An AppImage has its own entry
+# inside, which an AppImage integration tool installs for you.)
 
 [Desktop Entry]
 Type=Application
 Name=Ethernet Gateway
 Comment=Telnet/SSH gateway and Hayes AT modem emulator for retro terminals
-Exec=/home/YOURNAME/ethernetgateway/target/release/ethernetgateway
+Exec=/home/YOURNAME/ethernetgateway/ethernetgateway
+Icon=/home/YOURNAME/ethernetgateway/ethernetgateway.png
+StartupWMClass=ethernetgateway
 Terminal=false
 Categories=Network;Utility;
 

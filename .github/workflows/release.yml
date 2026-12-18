@@ -135,6 +135,16 @@ jobs:
           # No `|| true`: a missing one stops the release.
           cp EGT8080/EGT8080.COM "dist/${NAME}/"
           cp EGT8080/EGT80.COM   "dist/${NAME}/"
+          # Linux only: the desktop entry and the logo it names. A Wayland
+          # taskbar takes the icon from `ethernetgateway.desktop` (the GUI's
+          # app ID, `APP_ID` in gui.rs), never from the program, so a binary
+          # with nothing to point `Icon=` at gets a generic icon -- or, seen on
+          # a Pi with EtherApe installed, EtherApe's. Same logo as the AppImage.
+          case "${{ matrix.target }}" in
+            *-linux-*)
+              cp contrib/desktop/ethernetgateway.desktop "dist/${NAME}/"
+              cp web/ethernetgatewaylogo.png "dist/${NAME}/ethernetgateway.png" ;;
+          esac
           tar -czf "dist/${NAME}.tar.gz" -C dist "${NAME}"
           echo "ARTIFACT=dist/${NAME}.tar.gz" >> "$GITHUB_ENV"
 
@@ -226,6 +236,7 @@ jobs:
           Comment=Telnet/SSH gateway and Hayes AT modem emulator for retro terminals
           Exec=ethernetgateway
           Icon=ethernetgateway
+          StartupWMClass=ethernetgateway
           Categories=Network;Utility;
           Terminal=false
           EOF

@@ -216,6 +216,12 @@ Started this way it runs as you, so the second menu can restart and shut down
 the computer. **Set `Path=`** to the directory you want the data in: everything
 the gateway creates lives in `ethernetgateway-data` one level below its working
 directory, and a desktop entry without `Path=` leaves that undefined.
+The Linux download includes this file and the logo it names,
+`ethernetgateway.png`. For the right **taskbar icon**, also copy the edited file to
+`~/.local/share/applications/ethernetgateway.desktop`: a Wayland taskbar such as
+Raspberry Pi OS's finds the icon through the window's app ID, `ethernetgateway`,
+in the applications folders, never the autostart folder. Without that copy the
+taskbar shows a generic icon, or another program's.
 
 **As a service**, for a machine with no desktop session to wait for: a hardened
 systemd unit is provided at
