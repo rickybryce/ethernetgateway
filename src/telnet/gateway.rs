@@ -7,13 +7,14 @@
 
 use super::*;
 
-/// Events surfaced by the outgoing Telnet Gateway's local-side reader.
+/// Events surfaced by the local-side reader of the gateways, the add-on run
+/// and the serial RING wait.
 ///
-/// Unlike [`read_byte_iac_filtered`] (which drops every IAC sequence
-/// silently), this reader surfaces `SB NAWS <w><h> IAC SE` as a structured
-/// resize event so the gateway can forward it to the remote server while
-/// a session is already live.  All other IAC framing — 2-byte commands,
-/// option negotiations, non-NAWS subnegotiations — is still consumed.
+/// Beside data, it surfaces `SB NAWS <w><h> IAC SE` as a resize event (so a
+/// gateway can forward it while a session is live) and `IAC WILL/WONT/DO/DONT
+/// <option>` as an `Option` event, which the reader's owner answers with
+/// [`bridge_option_reply`].  Other IAC framing -- 2-byte commands and
+/// non-NAWS subnegotiations -- is consumed.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::telnet) enum GatewayInboundEvent {
     /// A plain data byte from the local user.  `IAC IAC` is unescaped.

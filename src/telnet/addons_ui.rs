@@ -53,6 +53,9 @@ async fn read_caller_keys(
     mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     telnet: bool,
     is_petscii: bool,
+    // Raw input: the add-on gets keys as sent, so an NVT caller's Enter is
+    // folded here.  Line input does its own CR/LF pairing and is left alone.
+    raw_input: bool,
     keys: tokio::sync::mpsc::Sender<u8>,
     state: tokio::sync::watch::Sender<CallerState>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
@@ -63,6 +66,14 @@ async fn read_caller_keys(
 ) -> (Box<dyn tokio::io::AsyncRead + Unpin + Send>, InboundTelnet, NegState) {
     let mut inbound = InboundTelnet::default();
     let mut esc = EscHold::new();
+    // Raw input: an NVT caller's Enter is CR LF or CR NUL, one key, folded
+    // to the CR here (see `normalize_gateway_input`).  A raw caller's bytes
+    // -- SSH, serial, or telnet once BINARY is agreed -- are passed as typed,
+    // as the SSH Gateway does: there `0D 0A` is data.  Here because this task
+    // sees the caller's option changes in order with its keys.
+    let fold_for = |neg: &NegState| raw_input && telnet && !neg.1[OPT_BINARY as usize];
+    let mut fold_cr = fold_for(&neg);
+    let mut last_cr = false;
     'read: loop {
         // A placeholder while nothing is held; that branch is disabled.
         esc.grace(tokio::time::Instant::now());
@@ -88,6 +99,13 @@ async fn read_caller_keys(
                     // first.
                     let out: &[u8] = if release { &[0x1B, b] } else { &[b] };
                     for &k in out {
+                        let k = if !fold_cr {
+                            k
+                        } else if let Some(k) = normalize_gateway_input(k, &mut last_cr) {
+                            k
+                        } else {
+                            continue;
+                        };
                         // Straight in while there is room, which there is but
                         // for a paste of thousands of keys during a long
                         // write.  Then this waits rather than drop keys -- a
@@ -113,6 +131,7 @@ async fn read_caller_keys(
                         let _ = state.send(CallerState::Gone);
                         break;
                     }
+                    fold_cr = fold_for(&neg);
                 }
                 Ok(GatewayInboundEvent::Eof) | Err(_) => {
                     let _ = state.send(CallerState::Gone);
@@ -1002,7 +1021,7 @@ impl TelnetSession {
         // leaves the session's record as it was).
         let neg = (self.neg_sent_will.clone(), self.neg_sent_do.clone());
         let keys = tokio::spawn(read_caller_keys(
-            caller, local_telnet, is_petscii, key_tx, state_tx, stop_rx, self.writer.clone(), neg,
+            caller, local_telnet, is_petscii, m.input == Input::Raw, key_tx, state_tx, stop_rx, self.writer.clone(), neg,
         ));
         let writer = &self.writer;
         let mut ansi_state = GatewayOutState::new(filter);
@@ -1065,11 +1084,10 @@ impl TelnetSession {
                     let mut to_addon: Vec<u8> = Vec::new();
                     let mut echo: Vec<u8> = Vec::new();
                     match m.input {
-                        Input::Raw => {
-                            if let Some(b) = normalize_gateway_input(b, &mut in_last_cr) {
-                                gateway_input_for_remote(b, filter, erase_char, &mut to_addon);
-                            }
-                        }
+                        // An NVT caller's CR LF is already one CR (see
+                        // `read_caller_keys`); a raw caller's bytes are data.
+                        // (Line input, below, pairs CR LF itself.)
+                        Input::Raw => gateway_input_for_remote(b, filter, erase_char, &mut to_addon),
                         Input::Line => {
                             // An escape sequence is a key, not text: an arrow
                             // key's `ESC [ A` used to put `[A` in the line.
@@ -1275,5 +1293,51 @@ mod tests {
         crlf(b"a\nb\r\nc\r", &mut cr, &mut out);
         crlf(b"\nd", &mut cr, &mut out);
         assert_eq!(out, b"a\r\nb\r\nc\r\nd", "an existing CRLF doubled, or a split one was missed");
+    }
+
+    /// The keys an add-on receives from a caller who sent `wire`.
+    async fn keys_for(wire: &[u8], telnet: bool) -> Vec<u8> {
+        keys_in(wire, telnet, true).await
+    }
+
+    async fn keys_in(wire: &[u8], telnet: bool, raw_input: bool) -> Vec<u8> {
+        let reader: Box<dyn tokio::io::AsyncRead + Unpin + Send> = Box::new(std::io::Cursor::new(wire.to_vec()));
+        let writer: super::SharedWriter = std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(tokio::io::sink())));
+        let (key_tx, mut key_rx) = tokio::sync::mpsc::channel(super::ADDON_KEYS_MAX);
+        let (state_tx, _state_rx) = tokio::sync::watch::channel(super::CallerState::Here);
+        let (_stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let neg = (Box::new([false; 256]), Box::new([false; 256]));
+        super::read_caller_keys(reader, telnet, false, raw_input, key_tx, state_tx, stop_rx, writer, neg).await;
+        let mut got = Vec::new();
+        while let Ok(k) = key_rx.try_recv() {
+            got.push(k);
+        }
+        got
+    }
+
+    /// **An NVT caller's Enter is one CR; a raw caller's bytes are data.**
+    /// CR LF and CR NUL used to be folded for every caller, so an SSH or
+    /// serial caller (or a telnet one in BINARY) lost the byte after each CR
+    /// of an upload to a Raw-input add-on -- the same on every retry.  The
+    /// fold follows BINARY as the caller agrees and ends it.
+    #[tokio::test]
+    async fn test_only_an_nvt_callers_enter_is_folded() {
+        const IAC: u8 = 0xFF;
+        let typed = b"a\r\nb\r\x00c\rd";
+        assert_eq!(keys_for(typed, true).await, b"a\rb\rc\rd", "NVT: CR LF and CR NUL are one Enter");
+        assert_eq!(keys_for(typed, false).await, typed, "raw caller: every byte, as typed");
+        let mut wire = b"a\r\n".to_vec();
+        wire.extend([IAC, 251, 0]); // WILL BINARY
+        wire.extend(b"\r\n\x00");
+        wire.extend([IAC, 252, 0]); // WONT BINARY
+        wire.extend(b"\r\n");
+        assert_eq!(keys_for(&wire, true).await, b"a\r\r\n\x00\r", "the fold does not follow BINARY");
+        // Line input pairs CR LF itself: the reader leaves it alone, or an
+        // NVT caller's CR NUL then a bare-LF Enter became one Enter.
+        assert_eq!(keys_in(b"a\r\x00\n", true, false).await, b"a\r\x00\n", "Line input folded twice");
+        // And the run loop folds nowhere else: once, in the reader.
+        let src = include_str!("addons_ui.rs").replace("\r\n", "\n");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
+        assert_eq!(prod.matches("normalize_gateway_input(").count(), 1, "a second fold of the caller's keys");
     }
 }

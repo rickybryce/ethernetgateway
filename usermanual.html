@@ -7330,7 +7330,10 @@ gateway's own variables reach it except <code>PATH</code>, <code>HOME</code>,
   keys past that are ignored.  Arrow keys and other special keys are not passed
   on in this mode.  A Commodore's letters arrive in ordinary ASCII case.</li>
   <li><strong>Raw input</strong> sends each key as pressed: Enter arrives as
-  <code>\r</code> and Backspace as DEL (<code>0x7F</code>); a Commodore's
+  <code>\r</code> (a telnet client's <code>CR LF</code> or <code>CR NUL</code>
+  is folded to it; over SSH, serial, or telnet with <code>BINARY</code> agreed,
+  a <code>CR LF</code> arrives as both bytes, as the terminal sent it)
+  and Backspace as DEL (<code>0x7F</code>); a Commodore's
   cursor keys arrive as ANSI sequences, a single back-arrow as ESC, and its
   letters in ordinary ASCII case.  The add-on echoes what it wants shown.  Over a pipe there is no terminal on the add-on's
   side, so a program that needs one (<code>curses</code>, full-screen editors)

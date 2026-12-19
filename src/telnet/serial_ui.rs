@@ -5,6 +5,7 @@
 //! Split out of `telnet/mod.rs`; behaviour unchanged.
 
 use super::*;
+use super::gateway::{read_gateway_event, GatewayInboundEvent};
 
 /// Column (0-based) where a second key begins on the port settings screen.
 ///
@@ -2003,15 +2004,26 @@ impl TelnetSession {
                         _ => break, // channel closed
                     }
                 }
-                byte = read_byte_iac_filtered(reader, local_telnet, &mut inbound) => {
-                    match byte {
-                        Ok(Some(b)) if is_esc_key(b, is_petscii)
+                event = read_gateway_event(reader, local_telnet, &mut inbound) => {
+                    match event {
+                        Ok(GatewayInboundEvent::Data(b)) if is_esc_key(b, is_petscii)
                             || b == b'q' || b == b'Q' =>
                         {
                             break;
                         }
-                        Ok(None) | Err(_) => break,
-                        _ => {} // ignore other keys
+                        // A caller's option request is answered, not dropped
+                        // (RFC 1143), with the bridges' policy: this screen,
+                        // like them, holds the session's reader and writer
+                        // split, so the session's own prompt handler can't run.
+                        Ok(GatewayInboundEvent::Option(cmd, opt)) => {
+                            if let Some(reply) = bridge_option_reply(cmd, opt, &mut self.neg_sent_will, &mut self.neg_sent_do)
+                                && send_option_reply(writer, &reply).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(GatewayInboundEvent::Eof) | Err(_) => break,
+                        _ => {} // other keys, a window size: ignored
                     }
                 }
                 _ = &mut timeout => {

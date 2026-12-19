@@ -239,6 +239,7 @@ pub(crate) async fn send_option_reply(writer: &SharedWriter, reply: &[u8]) -> st
 /// Read a single byte, filtering out telnet IAC protocol sequences (all of
 /// them, NAWS included).  `IAC IAC` is a data 0xFF.  Without `filter_iac`
 /// every byte is data.  Cancel-safe given the same `inbound` each call.
+#[cfg(test)]
 pub(crate) async fn read_byte_iac_filtered(
     reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
     filter_iac: bool,

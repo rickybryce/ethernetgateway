@@ -9848,12 +9848,14 @@ fn test_the_telnet_bridge_follows_the_callers_binary() {
 }
 
 /// **Every bridge answers, and the SSH Gateway's fold follows BINARY live.**
+/// So does the serial RING wait screen, which reads the caller the same way.
 /// Driving the bridges needs a remote for each, so the wiring is pinned in
 /// the source, bounded to each bridge.
 #[test]
 fn test_every_bridge_answers_option_requests() {
     let gw = include_str!("gateway.rs").replace("\r\n", "\n");
     let addons = include_str!("addons_ui.rs").replace("\r\n", "\n");
+    let serial_ui = include_str!("serial_ui.rs").replace("\r\n", "\n");
     let body = |src: &str, sig: &str| -> String {
         let at = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
         let rest = &src[at + sig.len()..];
@@ -9870,6 +9872,8 @@ fn test_every_bridge_answers_option_requests() {
         (&gw, "async fn gateway_telnet_bridge("),
         (&gw, "async fn run_serial_console_loop("),
         (&addons, "async fn read_caller_keys("),
+        // Not a bridge, but the caller waits there with the session split.
+        (&serial_ui, "async fn modem_ring_emulator("),
     ] {
         let f = body(src, sig);
         assert!(f.contains("GatewayInboundEvent::Option(cmd, opt)"), "{sig}: options not taken");

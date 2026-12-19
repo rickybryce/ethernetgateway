@@ -52,6 +52,54 @@ const SERIAL_READ_TIMEOUT: Duration = Duration::from_millis(100);
 /// was — that structural change is what closed the remaining gap to the
 /// menu-launched / `ATDT KERMIT` server.)
 const BRIDGE_READ_TIMEOUT: Duration = Duration::from_millis(10);
+
+/// `write_all` for a port whose timeout is [`BRIDGE_READ_TIMEOUT`].
+///
+/// serialport has one timeout for reads and writes, and its POSIX `write`
+/// first waits that long for the port to report itself writable, returning
+/// `TimedOut` if it does not.  Linux reports a tty writable only when fewer
+/// than 256 bytes are queued, so with more than that waiting at a slow baud
+/// rate (a paste, a 1 KB block, a Kermit long packet), or while the device
+/// holds CTS or sends XOFF, a 10 ms wait times out and the port is not dead
+/// at all.  `write_all` took that for an error and the bridge closed.
+///
+/// So a time-out here is "not yet": keep offering the rest, as the kernel
+/// takes it, until it is all written, a real error comes, or `stop()` says
+/// the bridge is ending.  `stop` is asked at each time-out, with how long the
+/// port has gone without taking a byte.  No pacing and no chunking of our
+/// own: what is written, and in what pieces, is what the kernel accepts, as
+/// with a plain `write_all`.  (`stop` is asked between writes: a driver with
+/// little write room can block inside one, as it always could.)
+///
+/// `Ok(0)` counts as a time-out: Windows reports a timed-out write that way.
+fn write_all_patient<W: Write + ?Sized>(
+    port: &mut W,
+    mut buf: &[u8],
+    mut stop: impl FnMut(Duration) -> bool,
+) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    let mut progress = Instant::now();
+    while !buf.is_empty() {
+        let e = match port.write(buf) {
+            Ok(0) => std::io::Error::from(ErrorKind::TimedOut),
+            Ok(n) => {
+                buf = &buf[n..];
+                progress = Instant::now();
+                continue;
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => e,
+            Err(e) => return Err(e),
+        };
+        if stop(progress.elapsed()) {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// How long the console bridge waits on a port that takes nothing while the
+/// session's keys are backed up behind it (see `run_console_bridge`).
+const CONSOLE_WRITE_STALL: Duration = Duration::from_secs(60);
 /// Hard cap on the TCP-connect timeout to protect the dedicated serial
 /// thread from blocking arbitrarily long if the user raises S7.
 const MAX_CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -3839,7 +3887,20 @@ fn run_console_bridge<S>(
                     // not copy.
                     let folded = fold_backspace(&bytes, &erase_setting);
                     let out = folded.as_deref().unwrap_or(&bytes);
-                    if let Err(e) = port.write_all(out) {
+                    // The session gone is seen as the channel closing -- unless
+                    // the channel is full: then the async pump is parked in
+                    // its `send` and never reads the session's EOF.  A device
+                    // holding CTS (or XOFF) for good would keep the port, and
+                    // in time the session, for ever; so with keys backed up,
+                    // a port that takes nothing for `CONSOLE_WRITE_STALL` is
+                    // given up.  A paused device with no keys waiting is not.
+                    let ending = |stuck: Duration| {
+                        shutdown.load(Ordering::SeqCst)
+                            || restart_flag.load(Ordering::SeqCst)
+                            || session_to_port_rx.is_closed()
+                            || (stuck >= CONSOLE_WRITE_STALL && session_to_port_rx.capacity() == 0)
+                    };
+                    if let Err(e) = write_all_patient(&mut *port, out, ending) {
                         glog!("{} (Port {}): write error: {}", subsystem, id.label(), e);
                         break 'outer;
                     }
@@ -4150,7 +4211,12 @@ fn run_kermit_bridge_inline<S>(
         match result {
             Ok(Ok(0)) => break, // server closed its write half — session over
             Ok(Ok(n)) => {
-                if let Err(e) = port.write_all(&duplex_buf[..n]) {
+                // Each write here is followed by a flush (tcdrain), so the
+                // next starts on an empty queue; this is for the long packet
+                // larger than the tty takes at once.
+                let ending =
+                    |_| shutdown.load(Ordering::SeqCst) || restart_flag.load(Ordering::SeqCst);
+                if let Err(e) = write_all_patient(&mut *port, &duplex_buf[..n], ending) {
                     glog!("{} (Port {}): write error: {}", subsystem, id.label(), e);
                     break;
                 }
@@ -8022,6 +8088,144 @@ fn send_result(state: &mut ModemState, msg: &str) -> bool {
 mod tests {
     use super::*;
     use crate::petscii::{translate_ascii_to_petscii_byte, PetsciiPunctState};
+
+    /// A tty as serialport's `write` presents it: each call takes the next
+    /// scripted step -- `Ok(n)` accepts up to n bytes, `Err(kind)` is that
+    /// error (`TimedOut` being the 10 ms POLLOUT wait running out, here 5 ms)
+    /// -- and the script then repeats its last step.  Panics past 100 000
+    /// calls, so a writer that never stops fails rather than hangs.
+    struct ScriptedTty {
+        steps: Vec<Result<usize, std::io::ErrorKind>>,
+        at: usize,
+        got: Vec<u8>,
+    }
+
+    impl ScriptedTty {
+        fn new(steps: Vec<Result<usize, std::io::ErrorKind>>) -> Self {
+            ScriptedTty { steps, at: 0, got: Vec::new() }
+        }
+    }
+
+    impl Write for ScriptedTty {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            assert!(self.at < 100_000, "still writing after 100 000 calls: stop() ignored?");
+            let step = self.steps[self.at.min(self.steps.len() - 1)];
+            self.at += 1;
+            match step {
+                Ok(n) => {
+                    let n = n.min(buf.len());
+                    self.got.extend_from_slice(&buf[..n]);
+                    Ok(n)
+                }
+                Err(kind) => {
+                    if kind == std::io::ErrorKind::TimedOut {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(kind.into())
+                }
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// **A busy transmitter is not a dead port.**  With more than 256 bytes
+    /// queued the tty is not writable within the bridge's 10 ms, and
+    /// `write_all` gave up on the first `TimedOut`, closing the Serial
+    /// Gateway (or a slave's Kermit port) mid-paste or mid-packet.  The
+    /// patient write takes whatever the kernel accepts, between time-outs,
+    /// until the whole chunk is out -- and still ends on a real error or
+    /// when the bridge is ending.
+    #[test]
+    fn test_a_busy_port_is_written_in_full_not_dropped() {
+        use std::io::ErrorKind::{Interrupted, TimedOut, WouldBlock};
+        let data: Vec<u8> = (0..1024u32).map(|i| (i * 13 + 5) as u8).collect();
+
+        // 300 bytes fit, then the queue is over 256: time-outs between
+        // short writes, as at 9600 baud; a signal and a would-block, and a
+        // write that takes nothing (Windows' time-out), among them.
+        let mut steps = vec![Ok(300), Err(Interrupted), Err(WouldBlock), Ok(0)];
+        for _ in 0..12 {
+            steps.extend([Err(TimedOut), Err(TimedOut), Ok(64)]);
+        }
+        let mut tty = ScriptedTty::new(steps);
+        write_all_patient(&mut tty, &data, |_| false).expect("a busy port is not an error");
+        assert_eq!(tty.got, data, "every byte, in order, once");
+
+        // Control: the plain write_all this replaced fails on the same port.
+        let mut tty = ScriptedTty::new(vec![Ok(300), Err(TimedOut), Ok(64)]);
+        assert!(tty.write_all(&data).is_err(), "control: write_all gives up on TimedOut");
+
+        // Held off for good (CTS down, XOFF): only `stop` ends the wait.
+        let mut tty = ScriptedTty::new(vec![Ok(10), Err(TimedOut)]);
+        let mut asked = 0;
+        let r = write_all_patient(&mut tty, &data, |_| {
+            asked += 1;
+            asked == 50
+        });
+        assert_eq!(r.unwrap_err().kind(), TimedOut, "ended by stop");
+        assert_eq!(asked, 50, "stop is asked at each time-out, and obeyed");
+
+        // `stop` is told how long nothing has been taken, and progress
+        // restarts that clock: a slow port taking a byte every 4 time-outs
+        // (~20 ms) is never 40 ms stuck; one that takes nothing soon is.
+        let stuck_40ms = |stuck: Duration| stuck >= Duration::from_millis(40);
+        let mut slow = vec![Ok(0)];
+        for _ in 0..100 {
+            slow.extend([Err(TimedOut), Err(TimedOut), Err(TimedOut), Err(TimedOut), Ok(1)]);
+        }
+        let mut tty = ScriptedTty::new(slow);
+        write_all_patient(&mut tty, &data[..50], stuck_40ms).expect("a slow port is not stuck");
+        assert_eq!(tty.got, &data[..50]);
+        let mut tty = ScriptedTty::new(vec![Ok(10), Err(TimedOut)]);
+        let start = std::time::Instant::now();
+        assert!(write_all_patient(&mut tty, &data, stuck_40ms).is_err(), "a stuck port waited for ever");
+        assert!(start.elapsed() >= Duration::from_millis(40), "gave up before it was stuck");
+
+        // A real error ends it at once, without asking.
+        struct Gone;
+        impl Write for Gone {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from_raw_os_error(5)) // EIO: unplugged
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let r = write_all_patient(&mut Gone, &data, |_| panic!("stop asked on a real error"));
+        assert_eq!(r.unwrap_err().raw_os_error(), Some(5));
+    }
+
+    /// The console bridge gives up a stuck port only with the session's keys
+    /// backed up behind it: the one case where the session going away cannot
+    /// be seen (the pump is parked in its `send`).  Pinned in the source,
+    /// bounded to `run_console_bridge`.
+    #[test]
+    fn test_the_console_bridge_gives_up_a_stuck_port_only_when_keys_are_backed_up() {
+        let src = include_str!("serial.rs");
+        let start = src.find("fn run_console_bridge<").unwrap();
+        let body = &src[start..start + src[start + 1..].find("\nfn ").unwrap() + 1];
+        assert!(
+            body.contains("|| (stuck >= CONSOLE_WRITE_STALL && session_to_port_rx.capacity() == 0)"),
+            "the stall limit is gone or no longer needs the keys backed up"
+        );
+        assert!(body.contains("|| session_to_port_rx.is_closed()"), "the session going away is not seen");
+    }
+
+    /// Both bridge pumps that poll at [`BRIDGE_READ_TIMEOUT`] write to the
+    /// port through [`write_all_patient`], never a bare `write_all`.
+    #[test]
+    fn test_bridge_pumps_write_patiently() {
+        let src = include_str!("serial.rs");
+        for name in ["fn run_console_bridge<", "fn run_kermit_bridge_inline<"] {
+            let start = src.find(name).unwrap_or_else(|| panic!("{name} not found"));
+            let body = &src[start..];
+            let body = &body[..body[1..].find("\nfn ").map_or(body.len(), |e| e + 1)];
+            assert!(body.contains("write_all_patient(&mut *port"), "{name}: no patient write");
+            assert!(!body.contains("port.write_all("), "{name}: a bare port.write_all is back");
+        }
+    }
 
     /// Reads like russh's `ChannelStream`: one queued message per read,
     /// `Pending` when none is queued, end-of-stream once closed and drained.
