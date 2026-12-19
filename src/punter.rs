@@ -488,6 +488,48 @@ async fn accept_code(
     timeout_secs: u64,
     verbose: bool,
 ) -> Result<Option<Code>, String> {
+    Ok(
+        match accept_code_or_copy(reader, is_tcp, is_petscii, state, allowed, None, timeout_secs, verbose)
+            .await?
+        {
+            Some(Accepted::Code(c)) => Some(c),
+            _ => None,
+        },
+    )
+}
+
+/// What [`accept_code_or_copy`] found.
+#[derive(Debug, PartialEq, Eq)]
+enum Accepted {
+    Code(Code),
+    /// The whole of the `copy` block, which the sender has sent again.
+    Copy,
+}
+
+/// The longest tail of `seen` that is a start of `block`.
+fn copy_progress(seen: &[u8], block: &[u8]) -> usize {
+    (1..=seen.len().min(block.len()))
+        .rev()
+        .find(|&k| seen[seen.len() - k..] == block[..k])
+        .unwrap_or(0)
+}
+
+/// [`accept_code`], also watching for a copy of `copy` (a block already
+/// accepted) arriving whole, anywhere in the wait.  A code inside a copy that
+/// is still matching past its first three bytes is block data, not a code.
+#[allow(clippy::too_many_arguments)]
+async fn accept_code_or_copy(
+    reader: &mut (impl AsyncRead + Unpin),
+    is_tcp: bool,
+    is_petscii: bool,
+    state: &mut ReadState,
+    allowed: &[Code],
+    copy: Option<&[u8]>,
+    timeout_secs: u64,
+    verbose: bool,
+) -> Result<Option<Accepted>, String> {
+    // The bytes of this wait, for `copy`: at most two blocks' worth.
+    let mut seen: Vec<u8> = Vec::new();
     let deadline =
         tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     let mut window = [0u8; 3];
@@ -557,14 +599,30 @@ async fn accept_code(
         if filled < 3 {
             filled += 1;
         }
+        let mut in_copy = false;
+        if let Some(block) = copy.filter(|b| !b.is_empty()) {
+            if seen.len() >= 2 * block.len().max(1) {
+                seen.drain(..block.len());
+            }
+            seen.push(byte);
+            let k = copy_progress(&seen, block);
+            if k == block.len() {
+                if verbose {
+                    glog!("PUNTER rx: a copy of the block already accepted ({} bytes)", k);
+                }
+                return Ok(Some(Accepted::Copy));
+            }
+            in_copy = k > 3;
+        }
         if filled == 3
+            && !in_copy
             && let Some(c) = Code::from_window(&window)
             && allowed.contains(&c)
         {
             if verbose {
                 glog!("PUNTER rx code: {:?}", c);
             }
-            return Ok(Some(c));
+            return Ok(Some(Accepted::Code(c)));
         }
     }
 }
@@ -783,7 +841,7 @@ async fn receive_phase(
                 // End-off: send GOO (acks the final block), wait ACK, send
                 // S/B, then the SYN handshake.  Mirrors `rechand` rc6/rc8.
                 end_off_receiver(
-                    reader, writer, is_tcp, is_petscii, verbose, state, t, last_phase,
+                    reader, writer, is_tcp, is_petscii, verbose, state, t, last_phase, &blk,
                 )
                 .await;
                 return Ok(out);
@@ -989,6 +1047,18 @@ fn type_from_payload(payload: &[u8]) -> PunterFileType {
 /// receiver's later SYN/S-B exchanges land in a closed pipe with no harm.
 /// `verbose` enables a per-stage warning so operators can still see when
 /// the handshake didn't fully complete.
+///
+/// **The final block can come twice.**  When it arrived late, `read_block`
+/// had already re-sent S/B, and that S/B reaches the sender after the block:
+/// CCGMS's `transmit_block` takes it as "resend", answers ACK, waits for S/B
+/// and sends the block again.  Its ACK is the one the end-off waits for, so
+/// our S/B draws the copy, which used to land in the SYN wait: every S/B
+/// re-sent there drew another, both stages ran out (about 40 s), and after
+/// the type block the next phase never got back in step (measured on .64
+/// with the 6502's behaviour modelled: the upload failed).  So the SYN wait
+/// also watches for `final_blk` arriving whole, and answers it as the
+/// receiver answers any good block: GOO, from the top.  Bounded by
+/// `max_bad_rounds`, like the data phase's duplicates.
 #[allow(clippy::too_many_arguments)]
 async fn end_off_receiver(
     reader: &mut (impl AsyncRead + Unpin),
@@ -999,6 +1069,7 @@ async fn end_off_receiver(
     state: &mut ReadState,
     t: &Tunables,
     last_phase: bool,
+    final_blk: &[u8],
 ) {
     // Everything here is best-effort: the final data block was already ack'd,
     // so the file is complete.  A peer that tears down (EOF / closed pipe,
@@ -1014,33 +1085,52 @@ async fn end_off_receiver(
     let probe = t.block_timeout.min(t.retry_interval.max(1));
     let attempts = t.block_timeout.div_ceil(probe.max(1)).max(1);
     let _ = async {
-        // Acknowledge the final block and re-handshake.
-        let mut got_ack = false;
-        for _ in 0..attempts {
-            send_code(writer, Code::Goo, is_tcp, verbose).await?;
-            if let Some(Code::Ack) =
-                accept_code(reader, is_tcp, is_petscii, state, &[Code::Ack], probe, verbose).await?
-            {
-                got_ack = true;
-                break;
-            }
-        }
-        if verbose && !got_ack {
-            glog!("PUNTER recv: end-off ACK not received (peer may have torn down)");
-        }
-        send_code(writer, Code::Sb, is_tcp, verbose).await?;
-
-        // Wait for the sender's SYN (resend S/B on timeout), then answer SYN
-        // and wait for the sender's S/B (resend SYN on timeout).
+        let mut copies: u32 = 0;
         let mut got_syn = false;
-        for _ in 0..attempts {
-            match accept_code(reader, is_tcp, is_petscii, state, &[Code::Syn], probe, verbose).await? {
-                Some(Code::Syn) => {
-                    got_syn = true;
+        'goo: loop {
+            // Acknowledge the final block and re-handshake.
+            let mut got_ack = false;
+            for _ in 0..attempts {
+                send_code(writer, Code::Goo, is_tcp, verbose).await?;
+                if let Some(Code::Ack) =
+                    accept_code(reader, is_tcp, is_petscii, state, &[Code::Ack], probe, verbose).await?
+                {
+                    got_ack = true;
                     break;
                 }
-                _ => send_code(writer, Code::Sb, is_tcp, verbose).await?,
             }
+            if verbose && !got_ack {
+                glog!("PUNTER recv: end-off ACK not received (peer may have torn down)");
+            }
+            send_code(writer, Code::Sb, is_tcp, verbose).await?;
+
+            // Wait for the sender's SYN (resend S/B on timeout) -- or the
+            // final block again (see above) -- then answer SYN and wait for
+            // the sender's S/B (resend SYN on timeout).
+            for _ in 0..attempts {
+                match accept_code_or_copy(
+                    reader, is_tcp, is_petscii, state, &[Code::Syn], Some(final_blk), probe, verbose,
+                )
+                .await?
+                {
+                    Some(Accepted::Code(Code::Syn)) => {
+                        got_syn = true;
+                        break 'goo;
+                    }
+                    Some(Accepted::Copy) => {
+                        copies += 1;
+                        if copies > t.max_bad_rounds {
+                            break 'goo;
+                        }
+                        if verbose {
+                            glog!("PUNTER recv: the final block came again; acknowledging it again");
+                        }
+                        continue 'goo;
+                    }
+                    _ => send_code(writer, Code::Sb, is_tcp, verbose).await?,
+                }
+            }
+            break;
         }
         if verbose && !got_syn {
             glog!("PUNTER recv: end-off SYN not received (peer may have torn down)");
@@ -2122,7 +2212,7 @@ mod tests {
         // the timing alone passed with every error ignored and the handshake
         // carried on into the closed pipe.
         let start = std::time::Instant::now();
-        end_off_receiver(&mut rd, &mut wr, false, false, false, &mut state, &t, true).await;
+        end_off_receiver(&mut rd, &mut wr, false, false, false, &mut state, &t, true, &[]).await;
         assert!(
             start.elapsed() < std::time::Duration::from_millis(500),
             "a torn-down peer kept end-off waiting {:?}",
@@ -2153,12 +2243,37 @@ mod tests {
         let (mut wr, _drain) = duplex(4096);
         let mut state = ReadState::default();
         let start = std::time::Instant::now();
-        end_off_receiver(&mut rd, &mut wr, false, false, false, &mut state, &t, true).await;
+        end_off_receiver(&mut rd, &mut wr, false, false, false, &mut state, &t, true, &[]).await;
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_secs(6),
             "end_off_receiver took {elapsed:?}; expected ~3 block timeouts"
         );
+    }
+
+    /// The end-off's SYN wait tells a resent final block from a SYN: a copy
+    /// arriving whole is `Copy`, even with "SYN" among its bytes (block data
+    /// is binary) and wherever in the wait it starts; a SYN is a SYN.
+    #[tokio::test]
+    async fn the_syn_wait_tells_a_copy_from_a_syn() {
+        let blk = build_block(9, 0xFFFF, b"..SYN..syn..");
+        async fn wait(wire: Vec<u8>, blk: &[u8]) -> Option<Accepted> {
+            let mut rd: &[u8] = &wire;
+            let mut state = ReadState::default();
+            accept_code_or_copy(&mut rd, false, false, &mut state, &[Code::Syn], Some(blk), 1, false)
+                .await
+                .unwrap()
+        }
+        assert_eq!(wait(blk.clone(), &blk).await, Some(Accepted::Copy), "a copy");
+        let mut late = b"ACKACK".to_vec();
+        late.extend_from_slice(&blk);
+        assert_eq!(wait(late, &blk).await, Some(Accepted::Copy), "a copy after stray ACKs");
+        assert_eq!(wait(b"SYN".to_vec(), &blk).await, Some(Accepted::Code(Code::Syn)), "a SYN");
+        let mut cut = blk[..blk.len() - 1].to_vec();
+        cut.extend_from_slice(b"SYN");
+        assert_eq!(wait(cut, &blk).await, Some(Accepted::Code(Code::Syn)), "a broken copy, then SYN");
+        assert_eq!(accept_code(&mut &blk[..], false, false, &mut ReadState::default(), &[Code::Syn], 1, false)
+            .await.unwrap(), Some(Code::Syn), "control: without the copy, the block's SYN is taken");
     }
 
     #[test]
@@ -2765,8 +2880,8 @@ mod reference_interop {
 
     async fn ref_send(s: &mut TcpStream, data: &[u8], ftype: u8, fault: Option<Fault>) {
         // Faults only apply to the data phase, not the single type block.
-        ref_send_phase(s, &build_type_blocks(ftype), true, None, None).await;
-        ref_send_phase(s, &build_data_blocks(data), false, fault, None).await;
+        ref_send_phase(s, &build_type_blocks(ftype), true, None, None, 0).await;
+        ref_send_phase(s, &build_data_blocks(data), false, fault, None, 0).await;
     }
 
     async fn ref_send_phase(
@@ -2780,16 +2895,21 @@ mod reference_interop {
         // in-flight block that races the receiver's S/B resend and arrives as
         // an apparent "next" block.  Exercises the receiver's index dedup.
         dup_once_at: Option<usize>,
+        // The final block arrived late, after the receiver had re-sent S/B:
+        // that stray S/B is waiting for the sender when it finishes the block,
+        // and (as CCGMS's `transmit_block`) it resends.  This many times.
+        mut strays_after_final: u32,
     ) {
         let mut idx = 0usize;
         let mut started = false;
         let mut faults_done = 0u32;
         let mut dup_done = false;
+        let mut stray = false;
         loop {
             if spec && !started {
                 put(s, GOO).await;
             }
-            let code = get_code(s, &[GOO, BAD, SB]).await;
+            let code = if std::mem::take(&mut stray) { SB } else { get_code(s, &[GOO, BAD, SB]).await };
             if code == GOO {
                 if started {
                     if blocks[idx][6] == 0xFF {
@@ -2828,6 +2948,10 @@ mod reference_interop {
                 }
             }
             put_bytes(s, &blk).await;
+            if blk[6] == 0xFF && strays_after_final > 0 {
+                strays_after_final -= 1;
+                stray = true;
+            }
         }
     }
 
@@ -2934,8 +3058,8 @@ mod reference_interop {
             // 1 once (position 0 is the header block, so position 1 is the
             // first full data block; its successor at position 2 is the same
             // size, so the duplicate frames cleanly).
-            ref_send_phase(&mut sock, &build_type_blocks(ftype_byte), true, None, None).await;
-            ref_send_phase(&mut sock, &build_data_blocks(&data), false, None, Some(1)).await;
+            ref_send_phase(&mut sock, &build_type_blocks(ftype_byte), true, None, None, 0).await;
+            ref_send_phase(&mut sock, &build_data_blocks(&data), false, None, Some(1), 0).await;
         });
 
         reference.await.unwrap();
@@ -2972,8 +3096,8 @@ mod reference_interop {
             });
             let reference = tokio::spawn(async move {
                 let mut sock = TcpStream::connect(addr).await.unwrap();
-                ref_send_phase(&mut sock, &build_type_blocks(ftype_byte), true, None, None).await;
-                ref_send_phase(&mut sock, &build_data_blocks(&data), false, None, Some(dup_at)).await;
+                ref_send_phase(&mut sock, &build_type_blocks(ftype_byte), true, None, None, 0).await;
+                ref_send_phase(&mut sock, &build_data_blocks(&data), false, None, Some(dup_at), 0).await;
             });
             reference.await.unwrap();
             let (got, _) = with_timeout(gateway)
@@ -2981,6 +3105,45 @@ mod reference_interop {
                 .unwrap()
                 .unwrap_or_else(|e| panic!("duplicate at position {dup_at}: {e}"));
             assert_eq!(got, expect, "duplicate at position {dup_at}");
+        }
+    }
+
+    /// **A final block sent twice is acknowledged again, not taken for the
+    /// end-off.**  It arrives late, after the receiver re-sent S/B; that S/B
+    /// makes the sender resend it, and the resend's ACK and copy used to be
+    /// read as the end-off's ACK and junk in the SYN wait: about 40 s of hang
+    /// after the data, and after the type block a failed upload (measured on
+    /// .64 against the CCGMS sender with `transmit_block` modelled).  Here the
+    /// type block and the final block each come twice -- and three times.
+    #[tokio::test]
+    async fn gateway_acknowledges_a_final_block_sent_again() {
+        let data: Vec<u8> = (0..(super::MAX_PAYLOAD + 52)).map(|i| (i * 7 + 3) as u8).collect();
+        for strays in [1u32, 2] {
+            let expect = data.clone();
+            let data = data.clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let gateway = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let (mut rd, mut wr) = sock.into_split();
+                punter_receive(&mut rd, &mut wr, false, false, false).await
+            });
+            let reference = tokio::spawn(async move {
+                let mut sock = TcpStream::connect(addr).await.unwrap();
+                let prg = PunterFileType::Prg.to_byte();
+                ref_send_phase(&mut sock, &build_type_blocks(prg), true, None, None, strays).await;
+                ref_send_phase(&mut sock, &build_data_blocks(&data), false, None, None, strays).await;
+            });
+            let start = std::time::Instant::now();
+            with_timeout(reference).await.unwrap();
+            let (got, ft) = with_timeout(gateway)
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{strays} extra copies: {e}"));
+            assert_eq!(got, expect, "{strays} extra copies");
+            assert_eq!(ft, PunterFileType::Prg, "{strays} extra copies");
+            // No stage ran out: each is a block_timeout (20 s) at the defaults.
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{strays}: {:?}", start.elapsed());
         }
     }
 
