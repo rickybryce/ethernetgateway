@@ -15,6 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SSH Gateway:** a caller over SSH, serial, or telnet with BINARY agreed has
   its bytes sent as typed, as the Telnet Gateway already does. The CR LF / CR
   NUL fold meant for a telnet Enter cost an upload the byte after every CR.
+- **Gateways and add-ons answer telnet negotiation.** Inside a gateway or an
+  add-on, a telnet client's option requests went unanswered, against RFC 1143.
+  BINARY is now agreed whenever it is asked (C-Kermit asks as a transfer
+  starts), and the gateway then passes that caller's bytes on raw (the SSH
+  Gateway stops folding its CR LF; the Telnet Gateway asks the remote for
+  BINARY too). Other options are refused, and a request for what is already
+  agreed gets no reply, so no client can loop it.
 - **Web browser:** a title, label, button or drop-down choice written across
   lines is shown (it came out empty), and a text box's default keeps all its
   lines. Label and button text is bounded, so a page built to make it huge

@@ -1186,16 +1186,16 @@ IAC DO   NAWS     <span class="output-text">"tell me your window size"</span></c
                 <div class="callout callout-info">
                     <strong>Why ask for BINARY, and why only sometimes for our side.</strong>
                     Without it the link is an NVT, where a <code>CR</code> must be followed by
-                    <code>LF</code> or <code>NUL</code>. An SSH or serial caller's Enter is a
+                    <code>LF</code> or <code>NUL</code>. A raw caller's (SSH, serial, or a telnet client that agreed BINARY) Enter is a
                     bare <code>CR</code> and its uploads carry raw bytes, so for those callers
                     the gateway asks to send binary and the bytes are then exactly what the
-                    protocol says. A telnet caller's own client keeps the NVT rule &mdash; its
+                    protocol says. Any other telnet caller's own client keeps the NVT rule &mdash; its
                     Enter is <code>CR LF</code> or <code>CR NUL</code>, which a binary remote
                     would read as two keys &mdash; so its side stays NVT, as it always was.
                     <strong>No byte is ever added or removed</strong>: a remote that refuses
                     gets the same bytes as before &mdash; unless you turn on
-                    <code>telnet_gateway_cr_nul</code> (off by default), which sends an SSH
-                    or serial caller's <code>CR</code> as <code>CR NUL</code> to a strict
+                    <code>telnet_gateway_cr_nul</code> (off by default), which sends a raw
+                    caller's <code>CR</code> as <code>CR NUL</code> to a strict
                     telnet server that refuses BINARY (a <code>CR LF</code> already keeps
                     the rule and is left alone). (Stuffing <code>CR NUL</code> and stripping
                     it were tried and taken out in review: either one breaks a transfer on

@@ -21,6 +21,8 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct InboundTelnet {
     state: InboundState,
+    /// The WILL/WONT/DO/DONT whose option byte is next.
+    cmd: u8,
     opt: u8,
     body: Vec<u8>,
 }
@@ -59,6 +61,10 @@ pub(in crate::telnet) enum SessionIac {
 pub(crate) enum Inbound {
     Data(u8),
     Naws(u16, u16),
+    /// `IAC WILL/WONT/DO/DONT <option>`: the command and the option.  A
+    /// bridge answers it with [`bridge_option_reply`]; it used to be consumed
+    /// unanswered, which RFC 1143 does not allow.
+    Option(u8, u8),
     /// Part of a telnet command, consumed.
     Nothing,
 }
@@ -84,7 +90,10 @@ impl InboundTelnet {
                         return Inbound::Data(IAC);
                     }
                     SB => S::SbOption,
-                    WILL..=DONT => S::Option,
+                    WILL..=DONT => {
+                        self.cmd = b;
+                        S::Option
+                    }
                     // 2-byte command (NOP, DM, BRK, IP, AO, AYT, EC, EL, GA).
                     _ => S::Data,
                 };
@@ -92,7 +101,7 @@ impl InboundTelnet {
             }
             S::Option => {
                 self.state = S::Data;
-                Inbound::Nothing
+                Inbound::Option(self.cmd, b)
             }
             S::SbOption => {
                 self.opt = b;
@@ -174,6 +183,57 @@ impl InboundTelnet {
         }
         Ok(Some(self.feed(buf[0])))
     }
+}
+
+/// What a bridge answers to the caller's `IAC <cmd> <opt>` mid-bridge, per
+/// RFC 1143, updating the session's record of what is agreed (`will`: we
+/// send it; `do_`: the caller sends it -- the session's `neg_sent_will` /
+/// `neg_sent_do`).  `None` is no reply: the request only confirms what is
+/// already agreed, or asks to end what was never on.  Replying to those would
+/// loop with a peer that answers every reply.
+///
+/// The bridge's policy, narrower than the session's own: **BINARY** is agreed
+/// both ways (the gateways pass 8-bit data; the SSH Gateway also stops folding
+/// CR LF for a caller sending BINARY), **NAWS** is accepted (the bridges read
+/// its window size), a **TIMING-MARK** is answered as the mark it is, and
+/// anything else not already agreed is refused.  Ending an option is always
+/// agreed to (RFC 854: a party may always disable).  TTYPE and STATUS, which
+/// the session agrees to at its prompts, are refused here: each needs a
+/// subnegotiation a bridge does not hold.
+pub(crate) fn bridge_option_reply(cmd: u8, opt: u8, will: &mut [bool; 256], do_: &mut [bool; 256]) -> Option<[u8; 3]> {
+    let i = opt as usize;
+    match cmd {
+        WILL if do_[i] => None,
+        WILL if opt == OPT_BINARY || opt == OPT_NAWS => {
+            do_[i] = true;
+            Some([IAC, DO, opt])
+        }
+        WILL => Some([IAC, DONT, opt]),
+        DO if opt == OPT_TIMING_MARK => Some([IAC, WILL, opt]),
+        DO if will[i] => None,
+        DO if opt == OPT_BINARY => {
+            will[i] = true;
+            Some([IAC, WILL, opt])
+        }
+        DO => Some([IAC, WONT, opt]),
+        WONT if do_[i] => {
+            do_[i] = false;
+            Some([IAC, DONT, opt])
+        }
+        DONT if will[i] => {
+            will[i] = false;
+            Some([IAC, WONT, opt])
+        }
+        _ => None,
+    }
+}
+
+/// Send a [`bridge_option_reply`] to the caller: protocol bytes, so written
+/// as they are (no IAC doubling), whole under the writer's lock.
+pub(crate) async fn send_option_reply(writer: &SharedWriter, reply: &[u8]) -> std::io::Result<()> {
+    let mut w = writer.lock().await;
+    w.write_all(reply).await?;
+    w.flush().await
 }
 
 /// Read a single byte, filtering out telnet IAC protocol sequences (all of

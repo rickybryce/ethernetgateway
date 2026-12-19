@@ -48,6 +48,7 @@ enum CallerState {
 /// read far apart, never inside the 500 ms that makes them a pair, and the
 /// only way out was to hang up.  Here they are timed as they arrive, and
 /// `Left` is raised at once; the run gives up the write it is in.
+#[allow(clippy::too_many_arguments)]
 async fn read_caller_keys(
     mut reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     telnet: bool,
@@ -55,7 +56,11 @@ async fn read_caller_keys(
     keys: tokio::sync::mpsc::Sender<u8>,
     state: tokio::sync::watch::Sender<CallerState>,
     mut stop: tokio::sync::oneshot::Receiver<()>,
-) -> (Box<dyn tokio::io::AsyncRead + Unpin + Send>, InboundTelnet) {
+    // To answer the caller's option requests (see `bridge_option_reply`):
+    // the session's writer, and its record of what is agreed, handed back.
+    writer: SharedWriter,
+    mut neg: NegState,
+) -> (Box<dyn tokio::io::AsyncRead + Unpin + Send>, InboundTelnet, NegState) {
     let mut inbound = InboundTelnet::default();
     let mut esc = EscHold::new();
     'read: loop {
@@ -101,6 +106,14 @@ async fn read_caller_keys(
                 }
                 // A pipe has no window to resize.
                 Ok(GatewayInboundEvent::NawsResize(..)) => {}
+                Ok(GatewayInboundEvent::Option(cmd, opt)) => {
+                    if let Some(reply) = bridge_option_reply(cmd, opt, &mut neg.0, &mut neg.1)
+                        && send_option_reply(&writer, &reply).await.is_err()
+                    {
+                        let _ = state.send(CallerState::Gone);
+                        break;
+                    }
+                }
                 Ok(GatewayInboundEvent::Eof) | Err(_) => {
                     let _ = state.send(CallerState::Gone);
                     break;
@@ -113,8 +126,12 @@ async fn read_caller_keys(
             }
         }
     }
-    (reader, inbound)
+    (reader, inbound, neg)
 }
+
+/// The session's telnet option record (`neg_sent_will`, `neg_sent_do`), lent
+/// to the key-reader task for a run.
+type NegState = (Box<[bool; 256]>, Box<[bool; 256]>);
 
 /// How a write to the caller during a run turned out.
 #[derive(Debug, PartialEq, Eq)]
@@ -485,6 +502,11 @@ impl TelnetSession {
                             }
                         }
                         Ok(GatewayInboundEvent::NawsResize(..)) => {}
+                        Ok(GatewayInboundEvent::Option(cmd, opt)) => {
+                            if let Some(reply) = bridge_option_reply(cmd, opt, &mut self.neg_sent_will, &mut self.neg_sent_do) {
+                                let _ = send_option_reply(&self.writer, &reply).await;
+                            }
+                        }
                         // The window is the gateway's, not the caller's: a
                         // caller who hangs up leaves it open.
                         Ok(GatewayInboundEvent::Eof) | Err(_) => return Ok(()),
@@ -976,7 +998,12 @@ impl TelnetSession {
         let (state_tx, mut state_rx) = tokio::sync::watch::channel(CallerState::Here);
         let mut leave_w = state_rx.clone();
         let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let keys = tokio::spawn(read_caller_keys(caller, local_telnet, is_petscii, key_tx, state_tx, stop_rx));
+        // A copy, written back when the task returns (a task that failed
+        // leaves the session's record as it was).
+        let neg = (self.neg_sent_will.clone(), self.neg_sent_do.clone());
+        let keys = tokio::spawn(read_caller_keys(
+            caller, local_telnet, is_petscii, key_tx, state_tx, stop_rx, self.writer.clone(), neg,
+        ));
         let writer = &self.writer;
         let mut ansi_state = GatewayOutState::new(filter);
         let mut hold_deadline: Option<tokio::time::Instant> = None;
@@ -1172,8 +1199,9 @@ impl TelnetSession {
         // outcome for a connection whose state is unknown.
         let _ = stop_tx.send(());
         match keys.await {
-            Ok((reader, mut inbound)) => {
+            Ok((reader, mut inbound, neg)) => {
                 self.reader = reader;
+                (self.neg_sent_will, self.neg_sent_do) = neg;
                 // A telnet command the caller was half-way through must not
                 // be read as the key that answers "Press any key" below.
                 inbound.finish(&mut *self.reader).await;

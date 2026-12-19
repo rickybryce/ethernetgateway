@@ -20,6 +20,9 @@ pub(in crate::telnet) enum GatewayInboundEvent {
     Data(u8),
     /// The local client sent `IAC SB NAWS <cols16><rows16> IAC SE`.
     NawsResize(u16, u16),
+    /// The local client sent `IAC <cmd> <opt>`: answer it with
+    /// [`bridge_option_reply`] (RFC 1143 wants an answer, not silence).
+    Option(u8, u8),
     /// Connection closed.
     Eof,
 }
@@ -47,6 +50,7 @@ pub(in crate::telnet) async fn read_gateway_event(
             None => return Ok(GatewayInboundEvent::Eof),
             Some(Inbound::Data(b)) => return Ok(GatewayInboundEvent::Data(b)),
             Some(Inbound::Naws(w, h)) => return Ok(GatewayInboundEvent::NawsResize(w, h)),
+            Some(Inbound::Option(cmd, opt)) => return Ok(GatewayInboundEvent::Option(cmd, opt)),
             Some(Inbound::Nothing) => {}
         }
     }
@@ -736,6 +740,21 @@ impl GatewayTelnetIac {
         }
     }
 
+    /// The caller turned BINARY on (or off) mid-bridge, so its bytes are raw
+    /// (or NVT text) from now on: our side follows.  Asked of the peer at once
+    /// if the connect-time ask has already gone; else `ask_binary` includes
+    /// our side, or not, when it goes.
+    pub(in crate::telnet) fn caller_binary(&mut self, on: bool, replies: &mut Vec<u8>) {
+        self.binary_ours = on;
+        if self.telnet_peer && self.binary_asked {
+            if on {
+                self.request_local_enable(OPT_BINARY, replies);
+            } else {
+                self.request_local_disable(OPT_BINARY, replies);
+            }
+        }
+    }
+
     /// Whether what we send the peer is binary (RFC 856 agreed our way).
     pub(in crate::telnet) fn sends_binary(&self) -> bool {
         self.us_state[OPT_BINARY as usize] == OptState::Yes
@@ -1248,7 +1267,8 @@ pub(in crate::telnet) fn gateway_input_for_remote(
     out.push(if b == erase_char && erase_char != 0x7F { 0x7F } else { b });
 }
 
-/// The NVT CR rule (RFC 854) for an SSH or serial caller's bytes, when the
+/// The NVT CR rule (RFC 854) for a raw caller's bytes (SSH, serial, or telnet
+/// with BINARY agreed), when the
 /// operator turns on `telnet_gateway_cr_nul`: a CR must be followed by LF or
 /// NUL, so a CR followed by anything else -- or by nothing -- gets a NUL.
 /// A CR already followed by LF or NUL is left alone: stuffing it would turn a
@@ -2024,7 +2044,7 @@ impl TelnetSession {
         // `0D 00` are data: folding them cost an upload (`rz` on the remote)
         // the byte after every CR, identically on every retry.  The Telnet
         // Gateway made the same call on 2026-11-30.
-        let fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];
+        let mut fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];
         // The double-ESC rule: see `EscHold`.
         let mut esc = EscHold::new();
 
@@ -2088,9 +2108,23 @@ impl TelnetSession {
                     // make it a key: the user is leaving.
                     break;
                 }
-                byte = read_byte_iac_filtered(reader, local_telnet, &mut inbound) => {
-                    match byte {
-                        Ok(Some(b)) => {
+                event = read_gateway_event(reader, local_telnet, &mut inbound) => {
+                    match event {
+                        Ok(GatewayInboundEvent::Option(cmd, opt)) => {
+                            if let Some(reply) = bridge_option_reply(cmd, opt, &mut self.neg_sent_will, &mut self.neg_sent_do)
+                                && send_option_reply(writer, &reply).await.is_err()
+                            {
+                                break;
+                            }
+                            // A caller that agrees (or ends) BINARY mid-bridge
+                            // -- C-Kermit does at the start of a transfer --
+                            // changes what its CR LF means from that byte on.
+                            fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];
+                        }
+                        // The PTY size is set at connect; a resize is not
+                        // forwarded (as before).
+                        Ok(GatewayInboundEvent::NawsResize(..)) => {}
+                        Ok(GatewayInboundEvent::Data(b)) => {
                             // ESC is forwarded like any other byte -- see
                             // `EscHold`.  Only a *consecutive* pair inside
                             // `GW_ESC_PAIR` leaves, and that pair's second
@@ -2451,14 +2485,18 @@ impl TelnetSession {
             gateway_window(term_type, client, ovr_cols, ovr_rows)
         };
         let (cols, rows) = resolve_window((self.window_width, self.window_height));
+        // Whether the caller's bytes are raw.  Can turn true mid-bridge, when
+        // a telnet client agrees BINARY with us (see the `Option` arm below).
+        let mut caller_raw = !local_telnet || self.neg_sent_do[OPT_BINARY as usize];
         let (mut iac, initial_offers) = GatewayTelnetIac::new(
             !raw && cfg.telnet_gateway_negotiate,
             terminal_name,
             cols,
             rows,
-            // Our side binary only for a caller whose bytes are raw; a
+            // Our side binary only for a caller whose bytes are raw -- SSH,
+            // serial, or a telnet client that agreed BINARY with us; any other
             // telnet caller's stay on the NVT link they always had.
-            !local_telnet,
+            caller_raw,
         );
         if !raw && !initial_offers.is_empty() {
             if remote_writer.write_all(&initial_offers).await.is_err() {
@@ -2480,7 +2518,7 @@ impl TelnetSession {
         // The operator's CR NUL setting, for a caller whose bytes are raw
         // (a telnet caller's own client keeps the NVT rule).  Applied while
         // the remote speaks telnet and our side is not binary -- see `CrNul`.
-        let cr_nul = cfg.telnet_gateway_cr_nul && !local_telnet;
+        let cr_nul = cfg.telnet_gateway_cr_nul;
         let mut crnul = CrNul::new();
         let mut stuffed: Vec<u8> = Vec::new();
 
@@ -2594,7 +2632,7 @@ impl TelnetSession {
                             }
                             let write_ok = if raw {
                                 remote_writer.write_all(&keys).await.is_ok()
-                            } else if cr_nul && iac.telnet_peer && !iac.sends_binary() {
+                            } else if cr_nul && caller_raw && iac.telnet_peer && !iac.sends_binary() {
                                 stuffed.clear();
                                 crnul.encode(&keys, tokio::time::Instant::now(), &mut stuffed);
                                 write_telnet_data(&mut remote_writer, &stuffed).await.is_ok()
@@ -2630,6 +2668,28 @@ impl TelnetSession {
                             // In raw mode we swallow the resize — the
                             // destination isn't speaking telnet so there's
                             // nowhere to forward it to.
+                        }
+                        Ok(GatewayInboundEvent::Option(cmd, opt)) => {
+                            if let Some(reply) = bridge_option_reply(cmd, opt, &mut self.neg_sent_will, &mut self.neg_sent_do)
+                                && send_option_reply(writer, &reply).await.is_err()
+                            {
+                                break;
+                            }
+                            // A caller that has just agreed BINARY sends raw
+                            // bytes from now on: our side to the remote goes
+                            // binary too, as for an SSH or serial caller, and
+                            // the CR NUL rule (`cr_nul`) applies to it.  One
+                            // that ends it is back on NVT text, and so are we.
+                            let now_raw = !local_telnet || self.neg_sent_do[OPT_BINARY as usize];
+                            if now_raw != caller_raw {
+                                caller_raw = now_raw;
+                                let mut ask = Vec::new();
+                                iac.caller_binary(now_raw, &mut ask);
+                                if !raw && !ask.is_empty() {
+                                    if remote_writer.write_all(&ask).await.is_err() { break; }
+                                    if remote_writer.flush().await.is_err() { break; }
+                                }
+                            }
                         }
                         Ok(GatewayInboundEvent::Eof) => break,
                         Err(_) => break,
@@ -3479,6 +3539,13 @@ impl TelnetSession {
                         Ok(GatewayInboundEvent::NawsResize(_, _)) => {
                             // No way to tell the wire about a window
                             // resize; ignore.
+                        }
+                        Ok(GatewayInboundEvent::Option(cmd, opt)) => {
+                            if let Some(reply) = bridge_option_reply(cmd, opt, &mut self.neg_sent_will, &mut self.neg_sent_do)
+                                && send_option_reply(writer, &reply).await.is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(GatewayInboundEvent::Eof) => break,
                         Err(_) => break,

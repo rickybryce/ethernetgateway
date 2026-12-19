@@ -8992,8 +8992,10 @@ fn test_cr_nul_keeps_the_nvt_rule_without_doubling_cr_lf() {
     // binary, writing what the encoder produced, with a timer for the NUL;
     // raw mode decided before any of it.
     let src = include_str!("gateway.rs");
-    assert!(src.contains("let cr_nul = cfg.telnet_gateway_cr_nul && !local_telnet;"));
-    let branch = src.find("} else if cr_nul && iac.telnet_peer && !iac.sends_binary() {").expect("the branch");
+    // A raw caller: SSH, serial, or telnet with BINARY agreed (`caller_raw`,
+    // which can turn true mid-bridge); an NVT caller's own client keeps the rule.
+    assert!(src.contains("let cr_nul = cfg.telnet_gateway_cr_nul;"));
+    let branch = src.find("} else if cr_nul && caller_raw && iac.telnet_peer && !iac.sends_binary() {").expect("the branch");
     let body = &src[branch..branch + 400];
     assert!(body.contains("crnul.encode(&keys"), "{body}");
     assert!(body.contains("write_telnet_data(&mut remote_writer, &stuffed)"), "{body}");
@@ -9016,7 +9018,8 @@ fn test_the_telnet_bridge_asks_for_binary_after_reading() {
     // `(\r\n` -- this exact line failed only on windows-latest.
     let new = src.find("GatewayTelnetIac::new(").expect("the bridge builds a parser");
     let args = &src[new..new + 600];
-    assert!(args.contains("!local_telnet,"), "{args}");
+    assert!(args.contains("caller_raw,"), "{args}");
+    assert!(src.contains("let mut caller_raw = !local_telnet || self.neg_sent_do[OPT_BINARY as usize];"));
     assert_eq!(src.matches("GatewayTelnetIac::new(").count(), 1);
 }
 
@@ -9761,12 +9764,128 @@ async fn test_gateway_event_drops_2byte_iac() {
     assert_eq!(ev, GatewayInboundEvent::Data(b'X'));
 }
 
+/// A negotiation is surfaced, for the bridge to answer, and the data after it
+/// still arrives.  It used to be consumed unanswered.
 #[tokio::test]
-async fn test_gateway_event_drops_negotiation() {
+async fn test_gateway_event_surfaces_negotiation() {
     let mut data: &[u8] = &[IAC, WILL, OPT_ECHO, b'Y'];
-    let ev = read_gateway_event(&mut data, true, &mut InboundTelnet::default()).await.unwrap();
+    let mut inbound = InboundTelnet::default();
+    let ev = read_gateway_event(&mut data, true, &mut inbound).await.unwrap();
+    assert_eq!(ev, GatewayInboundEvent::Option(WILL, OPT_ECHO));
+    let ev = read_gateway_event(&mut data, true, &mut inbound).await.unwrap();
     assert_eq!(ev, GatewayInboundEvent::Data(b'Y'));
 }
+
+/// **A bridge answers the caller's option requests as RFC 1143 asks.**
+/// BINARY is agreed both ways, NAWS accepted, a TIMING-MARK answered every
+/// time, anything else refused; a request for what is already agreed, or to
+/// end what was never on, gets no reply (a reply there loops with a peer that
+/// answers every reply); ending an agreed option is agreed to.
+#[test]
+fn test_a_bridge_answers_option_requests() {
+    let mut will = Box::new([false; 256]);
+    let mut do_ = Box::new([false; 256]);
+    let ask = |cmd, opt, will: &mut [bool; 256], do_: &mut [bool; 256]| bridge_option_reply(cmd, opt, will, do_);
+    // BINARY, both ways, once.
+    assert_eq!(ask(WILL, OPT_BINARY, &mut will, &mut do_), Some([IAC, DO, OPT_BINARY]));
+    assert!(do_[OPT_BINARY as usize]);
+    assert_eq!(ask(WILL, OPT_BINARY, &mut will, &mut do_), None, "an agreed WILL is answered again");
+    assert_eq!(ask(DO, OPT_BINARY, &mut will, &mut do_), Some([IAC, WILL, OPT_BINARY]));
+    assert!(will[OPT_BINARY as usize]);
+    assert_eq!(ask(DO, OPT_BINARY, &mut will, &mut do_), None);
+    // Ended: agreed to, once.
+    assert_eq!(ask(WONT, OPT_BINARY, &mut will, &mut do_), Some([IAC, DONT, OPT_BINARY]));
+    assert!(!do_[OPT_BINARY as usize]);
+    assert_eq!(ask(WONT, OPT_BINARY, &mut will, &mut do_), None, "ending what is off was answered");
+    assert_eq!(ask(DONT, OPT_BINARY, &mut will, &mut do_), Some([IAC, WONT, OPT_BINARY]));
+    assert_eq!(ask(DONT, OPT_BINARY, &mut will, &mut do_), None);
+    // NAWS accepted; TTYPE, STATUS, LINEMODE refused, state untouched.
+    assert_eq!(ask(WILL, OPT_NAWS, &mut will, &mut do_), Some([IAC, DO, OPT_NAWS]));
+    for opt in [OPT_TTYPE, OPT_STATUS, 34u8] {
+        assert_eq!(ask(WILL, opt, &mut will, &mut do_), Some([IAC, DONT, opt]), "WILL {opt}");
+        assert_eq!(ask(DO, opt, &mut will, &mut do_), Some([IAC, WONT, opt]), "DO {opt}");
+        assert!(!will[opt as usize] && !do_[opt as usize]);
+    }
+    // TIMING-MARK: the WILL is the mark, every time, and nothing is recorded.
+    assert_eq!(ask(DO, OPT_TIMING_MARK, &mut will, &mut do_), Some([IAC, WILL, OPT_TIMING_MARK]));
+    assert_eq!(ask(DO, OPT_TIMING_MARK, &mut will, &mut do_), Some([IAC, WILL, OPT_TIMING_MARK]));
+    // What the session already agreed at its prompts (ECHO, SGA) is confirmed
+    // silently, and ending it is agreed to.
+    will[OPT_ECHO as usize] = true;
+    assert_eq!(ask(DO, OPT_ECHO, &mut will, &mut do_), None);
+    assert_eq!(ask(DONT, OPT_ECHO, &mut will, &mut do_), Some([IAC, WONT, OPT_ECHO]));
+}
+
+/// **The Telnet Gateway's side follows a caller that turns BINARY on or off
+/// mid-bridge**: asked of the remote at once once the connect-time ask has
+/// gone, folded into that ask while it has not.
+#[test]
+fn test_the_telnet_bridge_follows_the_callers_binary() {
+    // A telnet peer, asked at connect for its side only (an NVT caller).
+    let (mut iac, _) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24, false);
+    let mut out = Vec::new();
+    iac.feed(IAC, &mut Vec::new(), &mut out);
+    iac.feed(WILL, &mut Vec::new(), &mut out);
+    iac.feed(OPT_ECHO, &mut Vec::new(), &mut out);
+    out.clear();
+    iac.ask_binary(&mut out);
+    assert_eq!(out, vec![IAC, DO, OPT_BINARY], "our side asked for an NVT caller");
+    out.clear();
+    iac.caller_binary(true, &mut out);
+    assert_eq!(out, vec![IAC, WILL, OPT_BINARY], "not asked at once");
+    for b in [IAC, DO, OPT_BINARY] {
+        iac.feed(b, &mut Vec::new(), &mut out);
+    }
+    assert!(iac.sends_binary());
+    out.clear();
+    iac.caller_binary(false, &mut out);
+    assert_eq!(out, vec![IAC, WONT, OPT_BINARY], "not withdrawn");
+    // Before the ask: nothing now, and the ask carries our side.
+    let (mut iac, _) = GatewayTelnetIac::new(false, "ANSI".into(), 80, 24, false);
+    let mut out = Vec::new();
+    iac.caller_binary(true, &mut out);
+    assert!(out.is_empty(), "asked a peer not known to speak telnet: {out:?}");
+}
+
+/// **Every bridge answers, and the SSH Gateway's fold follows BINARY live.**
+/// Driving the bridges needs a remote for each, so the wiring is pinned in
+/// the source, bounded to each bridge.
+#[test]
+fn test_every_bridge_answers_option_requests() {
+    let gw = include_str!("gateway.rs").replace("\r\n", "\n");
+    let addons = include_str!("addons_ui.rs").replace("\r\n", "\n");
+    let body = |src: &str, sig: &str| -> String {
+        let at = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+        let rest = &src[at + sig.len()..];
+        let end = ["\n    pub(", "\n    async fn ", "\n    fn ", "\nfn ", "\nasync fn ", "\npub", "\nimpl "]
+            .iter()
+            .filter_map(|m| rest.find(m))
+            .min()
+            .unwrap_or(rest.len());
+        rest[..end].to_string()
+    };
+    let answers = "bridge_option_reply(cmd, opt, ";
+    for (src, sig) in [
+        (&gw, "async fn gateway_ssh(&mut self)"),
+        (&gw, "async fn gateway_telnet_bridge("),
+        (&gw, "async fn run_serial_console_loop("),
+        (&addons, "async fn read_caller_keys("),
+    ] {
+        let f = body(src, sig);
+        assert!(f.contains("GatewayInboundEvent::Option(cmd, opt)"), "{sig}: options not taken");
+        assert!(f.contains(answers), "{sig}: options not answered");
+    }
+    assert!(!body(&gw, "async fn gateway_ssh(&mut self)").contains("read_byte_iac_filtered("), "the SSH bridge drops options again");
+    let ssh = body(&gw, "async fn gateway_ssh(&mut self)");
+    let opt = ssh.find("GatewayInboundEvent::Option(cmd, opt)").unwrap();
+    let arm = &ssh[opt..opt + ssh[opt..].find("GatewayInboundEvent::NawsResize").expect("the next arm")];
+    assert!(arm.contains("fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];"), "the fold does not follow BINARY: {arm}");
+    let tel = body(&gw, "async fn gateway_telnet_bridge(");
+    assert!(tel.contains("iac.caller_binary(now_raw, &mut ask);"), "a caller's BINARY is not passed on to the remote");
+    // The add-on run hands the agreed state back to the session.
+    assert!(addons.contains("(self.neg_sent_will, self.neg_sent_do) = neg;"));
+}
+
 
 #[tokio::test]
 async fn test_gateway_event_surfaces_naws() {
@@ -9878,8 +9997,13 @@ async fn test_gateway_local_io_is_raw_unless_the_session_speaks_telnet() {
     // Control: on telnet the same wire is one negotiation, one data 0xFF, 'A'.
     let mut data = wire;
     let mut got = Vec::new();
-    while let Ok(GatewayInboundEvent::Data(b)) = read_gateway_event(&mut data, true, &mut InboundTelnet::default()).await {
-        got.push(b);
+    let mut inbound = InboundTelnet::default();
+    loop {
+        match read_gateway_event(&mut data, true, &mut inbound).await {
+            Ok(GatewayInboundEvent::Data(b)) => got.push(b),
+            Ok(GatewayInboundEvent::Option(cmd, opt)) => assert_eq!((cmd, opt), (WILL, OPT_ECHO)),
+            _ => break,
+        }
     }
     assert_eq!(got, vec![0xFF, b'A']);
 
@@ -9905,8 +10029,9 @@ async fn test_gateway_local_io_is_raw_unless_the_session_speaks_telnet() {
     ] {
         assert!(!src.contains(fixed), "gateway.rs writes or reads the local user with `{fixed}`");
     }
-    assert_eq!(src.matches("read_byte_iac_filtered(reader, local_telnet, &mut inbound)").count(), 1);
-    assert_eq!(src.matches("read_gateway_event(reader, local_telnet, &mut inbound)").count(), 2);
+    // The SSH bridge reads events too now, so it can answer negotiations.
+    assert_eq!(src.matches("read_byte_iac_filtered(reader, local_telnet, &mut inbound)").count(), 0);
+    assert_eq!(src.matches("read_gateway_event(reader, local_telnet, &mut inbound)").count(), 3);
     assert_eq!(src.matches(", local_telnet).await").count(), 7, "a local write lost its flag");
 }
 
@@ -19575,7 +19700,7 @@ fn test_the_ssh_gateway_folds_cr_only_for_an_nvt_caller() {
     let at = src.find("async fn gateway_ssh(&mut self)").expect("gateway_ssh");
     let rest = &src[at..];
     let f = &rest[..rest[1..].find("\n    pub(").map(|n| n + 1).unwrap_or(rest.len())];
-    assert!(f.contains("let fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];"), "the gate");
+    assert!(f.contains("let mut fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];"), "the gate");
     assert_eq!(f.matches("normalize_gateway_input(").count(), 1, "a second, ungated fold");
     let i = f.find("normalize_gateway_input(").unwrap();
     assert!(f[..i].ends_with("} else if let Some(k) = "), "the fold is not behind `if !fold_cr`");

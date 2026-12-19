@@ -47,7 +47,7 @@ pub(in crate::telnet) use gateway::{GatewayTelnetIac, GatewayIacState, OptState,
     normalize_gateway_input, gateway_default_window,
     gateway_input_for_remote, is_gateway_leave_key, CrNul, GW_CR_NUL_WAIT};
 mod io;
-pub(crate) use io::{Inbound, InboundTelnet, read_byte_iac_filtered, write_local_data, write_telnet_data};
+pub(crate) use io::{Inbound, InboundTelnet, bridge_option_reply, read_byte_iac_filtered, send_option_reply, write_local_data, write_telnet_data};
 
 /// Is this the ordinary end of a session rather than a fault?
 ///

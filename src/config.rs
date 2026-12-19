@@ -206,7 +206,8 @@ const DEFAULT_TELNET_GATEWAY_NEGOTIATE: bool = false;
 /// which is the last-resort escape hatch for destinations that clearly
 /// aren't telnet at all.
 const DEFAULT_TELNET_GATEWAY_RAW: bool = false;
-/// Default for sending an SSH or serial caller's CR as CR NUL through the
+/// Default for sending a raw caller's CR (SSH, serial, or telnet with BINARY
+/// agreed) as CR NUL through the
 /// Telnet Gateway when the remote has not agreed BINARY.  Off: a remote that
 /// negotiates but does not take the NUL off would get it in every upload, so
 /// it is for a strict server that needs the NVT rule kept.
@@ -1016,10 +1017,11 @@ pub struct Config {
     /// BBS software).  Supersedes `telnet_gateway_negotiate` — when raw
     /// is on, there is no negotiation to do.
     pub telnet_gateway_raw: bool,
-    /// When true, the Telnet Gateway sends an SSH or serial caller's CR as
-    /// `CR NUL` while the remote has not agreed BINARY -- the NVT rule
-    /// (RFC 854), for a strict server.  A telnet caller's bytes are never
-    /// changed: its own client keeps the rule.  Inert in raw mode.
+    /// When true, the Telnet Gateway sends a raw caller's CR (SSH, serial, or
+    /// telnet with BINARY agreed) as `CR NUL` while the remote has not agreed
+    /// BINARY -- the NVT rule (RFC 854), for a strict server.  An NVT telnet
+    /// caller's bytes are never changed: its own client keeps the rule.
+    /// Inert in raw mode.
     pub telnet_gateway_cr_nul: bool,
     /// Byte-level trace, for diagnosing input corruption and
     /// terminal-translation issues.  Read fresh by each session, so toggling
@@ -3612,11 +3614,12 @@ fn render_config(cfg: &Config) -> String {
     content.push('\n');
 
     content.push_str("\
-# Outgoing Telnet Gateway: send an SSH or serial caller's CR as CR NUL
-# while the remote has not agreed BINARY.  That is the NVT rule (RFC 854)
-# for a strict telnet server.  Off by default: a server that negotiates but
-# does not take the NUL off would find it in every upload.  A telnet
-# caller's bytes are never changed.  No effect in raw mode.
+# Outgoing Telnet Gateway: send a raw caller's CR (SSH, serial, or telnet
+# with BINARY agreed) as CR NUL while the remote has not agreed BINARY.
+# That is the NVT rule (RFC 854) for a strict telnet server.  Off by
+# default: a server that negotiates but does not take the NUL off would
+# find it in every upload.  An NVT telnet caller's bytes are never
+# changed.  No effect in raw mode.
 ");
     write_kv(&mut content, "telnet_gateway_cr_nul", cfg.telnet_gateway_cr_nul);
     content.push('\n');
