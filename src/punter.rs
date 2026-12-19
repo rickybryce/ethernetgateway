@@ -514,9 +514,45 @@ fn copy_progress(seen: &[u8], block: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// [`accept_code`], also watching for a copy of `copy` (a block already
-/// accepted) arriving whole, anywhere in the wait.  A code inside a copy that
-/// is still matching past its first three bytes is block data, not a code.
+/// Watching for a copy of a block already accepted, across as many waits as
+/// the caller makes: a copy can take longer than one wait to arrive (a final
+/// block of 262 bytes is about 9 s at 300 baud, the wait 5 s), so the bytes
+/// seen are the caller's, not one wait's.
+struct CopyWatch<'a> {
+    block: &'a [u8],
+    /// At most two blocks' worth of the latest bytes.
+    seen: Vec<u8>,
+    /// Bytes fed in all: tells the caller whether any came during a wait.
+    fed: u64,
+}
+
+impl<'a> CopyWatch<'a> {
+    /// `None` for an empty block, which nothing could be a copy of.
+    fn new(block: &'a [u8]) -> Option<Self> {
+        (!block.is_empty()).then(|| CopyWatch { block, seen: Vec::new(), fed: 0 })
+    }
+
+    /// Take one byte; how much of a copy the latest bytes now are.
+    fn feed(&mut self, b: u8) -> usize {
+        if self.seen.len() >= 2 * self.block.len() {
+            self.seen.drain(..self.block.len());
+        }
+        self.seen.push(b);
+        self.fed += 1;
+        copy_progress(&self.seen, self.block)
+    }
+
+    /// The latest bytes are the start of a copy still arriving.
+    fn mid_copy(&self) -> bool {
+        copy_progress(&self.seen, self.block) > 0
+    }
+}
+
+/// [`accept_code`], also watching for a copy of `copy`'s block (one already
+/// accepted) arriving whole, in this wait or across several.  Bytes that are
+/// part of a copy are block data: neither a code (from its third byte on)
+/// nor an ESC keypress (a block may end in 0x1B, and the sender then goes
+/// quiet).
 #[allow(clippy::too_many_arguments)]
 async fn accept_code_or_copy(
     reader: &mut (impl AsyncRead + Unpin),
@@ -524,12 +560,10 @@ async fn accept_code_or_copy(
     is_petscii: bool,
     state: &mut ReadState,
     allowed: &[Code],
-    copy: Option<&[u8]>,
+    mut copy: Option<&mut CopyWatch<'_>>,
     timeout_secs: u64,
     verbose: bool,
 ) -> Result<Option<Accepted>, String> {
-    // The bytes of this wait, for `copy`: at most two blocks' worth.
-    let mut seen: Vec<u8> = Vec::new();
     let deadline =
         tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
     let mut window = [0u8; 3];
@@ -578,13 +612,27 @@ async fn accept_code_or_copy(
                 glog!("PUNTER rx byte: 0x{:02X}", b);
             }
         }
+        // A copy first: its bytes are data, whatever they look like.
+        let mut in_copy = false;
+        let mut copy_byte = false;
+        if let Some(w) = copy.as_deref_mut() {
+            let k = w.feed(byte);
+            if k == w.block.len() {
+                if verbose {
+                    glog!("PUNTER rx: a copy of the block already accepted ({} bytes)", k);
+                }
+                return Ok(Some(Accepted::Copy));
+            }
+            copy_byte = k > 0;
+            in_copy = k >= 3;
+        }
         // Between blocks the codes are 3-byte ASCII with no ESC in them, so a
         // local user's ESC/PETSCII-stop is honoured here and lets them bail
         // (C1 has no in-band CAN abort; that's an XMODEM/Kermit convention).
         // But the tail of a late block can land here too, so only an ESC
         // that stands alone for `ESC_ALONE_MS` is a keypress; one followed
         // at once by more bytes is data, and goes through the window below.
-        if is_esc_key(byte, is_petscii) {
+        if !copy_byte && is_esc_key(byte, is_petscii) {
             let quiet = tokio::time::Duration::from_millis(ESC_ALONE_MS);
             match tokio::time::timeout(quiet, nvt_read_byte(reader, is_tcp, state)).await {
                 Err(_) => return Err("Transfer cancelled".into()),
@@ -598,21 +646,6 @@ async fn accept_code_or_copy(
         window[2] = byte;
         if filled < 3 {
             filled += 1;
-        }
-        let mut in_copy = false;
-        if let Some(block) = copy.filter(|b| !b.is_empty()) {
-            if seen.len() >= 2 * block.len().max(1) {
-                seen.drain(..block.len());
-            }
-            seen.push(byte);
-            let k = copy_progress(&seen, block);
-            if k == block.len() {
-                if verbose {
-                    glog!("PUNTER rx: a copy of the block already accepted ({} bytes)", k);
-                }
-                return Ok(Some(Accepted::Copy));
-            }
-            in_copy = k > 3;
         }
         if filled == 3
             && !in_copy
@@ -1106,10 +1139,13 @@ async fn end_off_receiver(
 
             // Wait for the sender's SYN (resend S/B on timeout) -- or the
             // final block again (see above) -- then answer SYN and wait for
-            // the sender's S/B (resend SYN on timeout).
+            // the sender's S/B (resend SYN on timeout).  The watch lasts the
+            // whole stage: a copy on a slow line outlasts one probe.
+            let mut watch = CopyWatch::new(final_blk);
             for _ in 0..attempts {
+                let fed = watch.as_ref().map_or(0, |w| w.fed);
                 match accept_code_or_copy(
-                    reader, is_tcp, is_petscii, state, &[Code::Syn], Some(final_blk), probe, verbose,
+                    reader, is_tcp, is_petscii, state, &[Code::Syn], watch.as_mut(), probe, verbose,
                 )
                 .await?
                 {
@@ -1127,6 +1163,9 @@ async fn end_off_receiver(
                         }
                         continue 'goo;
                     }
+                    // A copy still arriving when the probe ran out: another
+                    // S/B now would only draw another copy behind it.
+                    _ if watch.as_ref().is_some_and(|w| w.fed > fed && w.mid_copy()) => {}
                     _ => send_code(writer, Code::Sb, is_tcp, verbose).await?,
                 }
             }
@@ -2260,7 +2299,8 @@ mod tests {
         async fn wait(wire: Vec<u8>, blk: &[u8]) -> Option<Accepted> {
             let mut rd: &[u8] = &wire;
             let mut state = ReadState::default();
-            accept_code_or_copy(&mut rd, false, false, &mut state, &[Code::Syn], Some(blk), 1, false)
+            let mut watch = CopyWatch::new(blk);
+            accept_code_or_copy(&mut rd, false, false, &mut state, &[Code::Syn], watch.as_mut(), 1, false)
                 .await
                 .unwrap()
         }
@@ -2274,6 +2314,75 @@ mod tests {
         assert_eq!(wait(cut, &blk).await, Some(Accepted::Code(Code::Syn)), "a broken copy, then SYN");
         assert_eq!(accept_code(&mut &blk[..], false, false, &mut ReadState::default(), &[Code::Syn], 1, false)
             .await.unwrap(), Some(Code::Syn), "control: without the copy, the block's SYN is taken");
+    }
+
+    /// **A copy is a copy however slowly it comes, and whatever it ends in.**
+    /// At 300 baud a final block outlasts one 5 s probe; the watch belongs to
+    /// the caller, so the half seen in one wait and the rest in the next are
+    /// one copy.  And a block may end in ESC, after which the sender goes
+    /// quiet waiting for GOO: that ESC is the copy's last byte, not a
+    /// keypress cancelling the transfer.
+    #[tokio::test]
+    async fn a_copy_is_seen_across_waits_and_may_end_in_esc() {
+        use tokio::io::AsyncWriteExt;
+        // An ESC inside the block, where the line stalls, and one at its end.
+        let blk = build_block(9, 0xFFFF, b"..\x1B..SYN..\x1B");
+        assert_eq!((blk[9], blk.last()), (0x1B, Some(&0x1B)));
+        // The peer's end stays open: after each part, silence.
+        let (mut peer, mut rd) = tokio::io::duplex(4096);
+        let mut state = ReadState::default();
+        let mut watch = CopyWatch::new(&blk);
+        peer.write_all(&blk[..10]).await.unwrap();
+        let first = accept_code_or_copy(&mut rd, false, false, &mut state, &[Code::Syn], watch.as_mut(), 1, false);
+        assert_eq!(first.await, Ok(None), "half a copy ending in ESC, then the wait ran out");
+        assert!(watch.as_ref().unwrap().mid_copy(), "the half is remembered");
+        peer.write_all(&blk[10..]).await.unwrap();
+        let rest = accept_code_or_copy(&mut rd, false, false, &mut state, &[Code::Syn], watch.as_mut(), 1, false);
+        assert_eq!(rest.await, Ok(Some(Accepted::Copy)), "the rest completes it, ESC and all");
+        assert!(CopyWatch::new(&[]).is_none(), "nothing is a copy of an empty block");
+    }
+
+    /// **On a slow line the end-off waits for a copy rather than calling for
+    /// another.**  The copy takes longer than a probe; when the probe runs out
+    /// with it half-way, no S/B goes out (that would draw a copy behind it),
+    /// and the copy is answered with GOO.  Seen from the sender's side.
+    #[tokio::test]
+    async fn end_off_waits_out_a_slow_copy() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let t = Tunables {
+            negotiation_timeout: 2,
+            block_timeout: 2,
+            max_retries: 5,
+            max_bad_rounds: 30,
+            retry_interval: 1,
+            block_payload: MAX_PAYLOAD,
+        };
+        let blk = build_block(9, 0xFFFF, b"the last of the file");
+        let (ours, mut peer) = tokio::io::duplex(4096);
+        let (mut rd, mut wr) = tokio::io::split(ours);
+        let sender = {
+            let blk = blk.clone();
+            tokio::spawn(async move {
+                async fn next(peer: &mut tokio::io::DuplexStream) -> Option<Code> {
+                    let mut code = [0u8; 3];
+                    peer.read_exact(&mut code).await.unwrap();
+                    Code::from_window(&code)
+                }
+                assert_eq!(next(&mut peer).await, Some(Code::Goo));
+                peer.write_all(b"ACK").await.unwrap();
+                assert_eq!(next(&mut peer).await, Some(Code::Sb));
+                // The copy, slower than a probe (1 s here).
+                peer.write_all(&blk[..10]).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                peer.write_all(&blk[10..]).await.unwrap();
+                let after = next(&mut peer).await;
+                drop(peer);
+                after
+            })
+        };
+        let mut state = ReadState::default();
+        end_off_receiver(&mut rd, &mut wr, false, false, false, &mut state, &t, false, &blk).await;
+        assert_eq!(sender.await.unwrap(), Some(Code::Goo), "the copy was not answered with GOO first");
     }
 
     #[test]
