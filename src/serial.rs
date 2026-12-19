@@ -71,25 +71,47 @@ const BRIDGE_READ_TIMEOUT: Duration = Duration::from_millis(10);
 /// with a plain `write_all`.  (`stop` is asked between writes: a driver with
 /// little write room can block inside one, as it always could.)
 ///
-/// `Ok(0)` counts as a time-out: Windows reports a timed-out write that way.
+/// **Progress is the port draining, not only `write` taking bytes.**  Linux
+/// lets a write in only once the queue is under 256 bytes, so at 110 baud a
+/// healthy port can go minutes between writes while it sends what it holds.
+/// `queued` reports the output queue (serialport's `bytes_to_write`); a
+/// queue that shrank since the last time-out is progress too.  `None` where
+/// it cannot be read: then only bytes taken count.
+///
+/// `Ok(0)` counts as a time-out (Windows reports a timed-out write that
+/// way), after one poll interval's wait, so a driver answering 0 at once
+/// cannot make this spin.
 fn write_all_patient<W: Write + ?Sized>(
     port: &mut W,
     mut buf: &[u8],
+    queued: impl Fn(&W) -> Option<u32>,
     mut stop: impl FnMut(Duration) -> bool,
 ) -> std::io::Result<()> {
     use std::io::ErrorKind;
     let mut progress = Instant::now();
+    let mut last_queued: Option<u32> = None;
     while !buf.is_empty() {
         let e = match port.write(buf) {
-            Ok(0) => std::io::Error::from(ErrorKind::TimedOut),
+            Ok(0) => {
+                std::thread::sleep(BRIDGE_READ_TIMEOUT);
+                std::io::Error::from(ErrorKind::TimedOut)
+            }
             Ok(n) => {
                 buf = &buf[n..];
                 progress = Instant::now();
+                last_queued = None;
                 continue;
             }
             Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted) => e,
             Err(e) => return Err(e),
         };
+        let now_queued = queued(port);
+        if let (Some(before), Some(now)) = (last_queued, now_queued)
+            && now < before
+        {
+            progress = Instant::now();
+        }
+        last_queued = now_queued;
         if stop(progress.elapsed()) {
             return Err(e);
         }
@@ -3900,7 +3922,7 @@ fn run_console_bridge<S>(
                             || session_to_port_rx.is_closed()
                             || (stuck >= CONSOLE_WRITE_STALL && session_to_port_rx.capacity() == 0)
                     };
-                    if let Err(e) = write_all_patient(&mut *port, out, ending) {
+                    if let Err(e) = write_all_patient(&mut *port, out, |p| p.bytes_to_write().ok(), ending) {
                         glog!("{} (Port {}): write error: {}", subsystem, id.label(), e);
                         break 'outer;
                     }
@@ -4216,7 +4238,7 @@ fn run_kermit_bridge_inline<S>(
                 // larger than the tty takes at once.
                 let ending =
                     |_| shutdown.load(Ordering::SeqCst) || restart_flag.load(Ordering::SeqCst);
-                if let Err(e) = write_all_patient(&mut *port, &duplex_buf[..n], ending) {
+                if let Err(e) = write_all_patient(&mut *port, &duplex_buf[..n], |_| None, ending) {
                     glog!("{} (Port {}): write error: {}", subsystem, id.label(), e);
                     break;
                 }
@@ -8150,7 +8172,7 @@ mod tests {
             steps.extend([Err(TimedOut), Err(TimedOut), Ok(64)]);
         }
         let mut tty = ScriptedTty::new(steps);
-        write_all_patient(&mut tty, &data, |_| false).expect("a busy port is not an error");
+        write_all_patient(&mut tty, &data, |_| None, |_| false).expect("a busy port is not an error");
         assert_eq!(tty.got, data, "every byte, in order, once");
 
         // Control: the plain write_all this replaced fails on the same port.
@@ -8160,7 +8182,7 @@ mod tests {
         // Held off for good (CTS down, XOFF): only `stop` ends the wait.
         let mut tty = ScriptedTty::new(vec![Ok(10), Err(TimedOut)]);
         let mut asked = 0;
-        let r = write_all_patient(&mut tty, &data, |_| {
+        let r = write_all_patient(&mut tty, &data, |_| None, |_| {
             asked += 1;
             asked == 50
         });
@@ -8169,19 +8191,34 @@ mod tests {
 
         // `stop` is told how long nothing has been taken, and progress
         // restarts that clock: a slow port taking a byte every 4 time-outs
-        // (~20 ms) is never 40 ms stuck; one that takes nothing soon is.
-        let stuck_40ms = |stuck: Duration| stuck >= Duration::from_millis(40);
+        // (~20 ms) is never 300 ms stuck; one that takes nothing soon is.
+        let stuck_300ms = |stuck: Duration| stuck >= Duration::from_millis(300);
         let mut slow = vec![Ok(0)];
         for _ in 0..100 {
             slow.extend([Err(TimedOut), Err(TimedOut), Err(TimedOut), Err(TimedOut), Ok(1)]);
         }
         let mut tty = ScriptedTty::new(slow);
-        write_all_patient(&mut tty, &data[..50], stuck_40ms).expect("a slow port is not stuck");
+        write_all_patient(&mut tty, &data[..50], |_| None, stuck_300ms).expect("a slow port is not stuck");
         assert_eq!(tty.got, &data[..50]);
         let mut tty = ScriptedTty::new(vec![Ok(10), Err(TimedOut)]);
         let start = std::time::Instant::now();
-        assert!(write_all_patient(&mut tty, &data, stuck_40ms).is_err(), "a stuck port waited for ever");
-        assert!(start.elapsed() >= Duration::from_millis(40), "gave up before it was stuck");
+        assert!(write_all_patient(&mut tty, &data, |_| None, stuck_300ms).is_err(), "a stuck port waited for ever");
+        assert!(start.elapsed() >= Duration::from_millis(300), "gave up before it was stuck");
+
+        // A port that takes no write for longer than the limit, but whose
+        // output queue is draining (110 baud: Linux lets a write in only
+        // under 256 queued bytes), is slow, not stuck.
+        let mut steps = vec![Ok(10)];
+        steps.extend(std::iter::repeat_n(Err(TimedOut), 80)); // ~400 ms
+        steps.push(Ok(usize::MAX));
+        let mut tty = ScriptedTty::new(steps);
+        let draining = std::cell::Cell::new(10_000u32);
+        let queue = |_: &ScriptedTty| {
+            draining.set(draining.get() - 1);
+            Some(draining.get())
+        };
+        write_all_patient(&mut tty, &data, queue, stuck_300ms).expect("a draining port is not stuck");
+        assert_eq!(tty.got, data);
 
         // A real error ends it at once, without asking.
         struct Gone;
@@ -8193,7 +8230,7 @@ mod tests {
                 Ok(())
             }
         }
-        let r = write_all_patient(&mut Gone, &data, |_| panic!("stop asked on a real error"));
+        let r = write_all_patient(&mut Gone, &data, |_| None, |_| panic!("stop asked on a real error"));
         assert_eq!(r.unwrap_err().raw_os_error(), Some(5));
     }
 

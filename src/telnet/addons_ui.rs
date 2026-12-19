@@ -1339,5 +1339,7 @@ mod tests {
         let src = include_str!("addons_ui.rs").replace("\r\n", "\n");
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
         assert_eq!(prod.matches("normalize_gateway_input(").count(), 1, "a second fold of the caller's keys");
+        // And the run tells the reader which mode it is in.
+        assert!(prod.contains("caller, local_telnet, is_petscii, m.input == Input::Raw, key_tx,"), "raw_input not from the manifest");
     }
 }

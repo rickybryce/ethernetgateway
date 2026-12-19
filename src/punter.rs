@@ -542,9 +542,11 @@ impl<'a> CopyWatch<'a> {
         copy_progress(&self.seen, self.block)
     }
 
-    /// The latest bytes are the start of a copy still arriving.
+    /// The latest bytes are the start of a copy still arriving: three of
+    /// them at least, as for a code (one or two could be anything -- the
+    /// `K` of a resent `ACK` when the block starts with one).
     fn mid_copy(&self) -> bool {
-        copy_progress(&self.seen, self.block) > 0
+        copy_progress(&self.seen, self.block) >= 3
     }
 }
 
@@ -623,7 +625,9 @@ async fn accept_code_or_copy(
                 }
                 return Ok(Some(Accepted::Copy));
             }
-            copy_byte = k > 0;
+            // From the second byte: a lone ESC that only matches the
+            // block's first byte is still the user's.
+            copy_byte = k >= 2;
             in_copy = k >= 3;
         }
         // Between blocks the codes are 3-byte ASCII with no ESC in them, so a
@@ -2342,11 +2346,45 @@ mod tests {
         assert!(CopyWatch::new(&[]).is_none(), "nothing is a copy of an empty block");
     }
 
+    /// **One or two bytes that start the block are not a copy yet.**  A
+    /// resent `ACK` ending in the block's first byte must not hold back the
+    /// end-off's S/B; and an ESC that only matches the block's first byte is
+    /// still the local user's keypress.
+    #[tokio::test]
+    async fn a_byte_or_two_like_the_block_is_not_a_copy() {
+        let mut blk = build_block(9, 0xFFFF, b"payload");
+        blk[0] = b'K';
+        let mut w = CopyWatch::new(&blk).unwrap();
+        for b in *b"ACKACK" {
+            w.feed(b);
+        }
+        assert!(!w.mid_copy(), "the K of a resent ACK held back the S/B");
+        for &b in &blk[..3] {
+            w.feed(b);
+        }
+        assert!(w.mid_copy(), "three bytes of the block are a copy arriving");
+
+        // A lone ESC, the block's first byte too, then quiet: cancelled.
+        blk[0] = 0x1B;
+        let (_peer_open, mut rd) = {
+            use tokio::io::AsyncWriteExt;
+            let (mut peer, rd) = tokio::io::duplex(64);
+            peer.write_all(&[0x1B]).await.unwrap();
+            (peer, rd)
+        };
+        let mut watch = CopyWatch::new(&blk);
+        let mut state = ReadState::default();
+        let r = accept_code_or_copy(&mut rd, false, false, &mut state, &[Code::Syn], watch.as_mut(), 2, false);
+        assert_eq!(r.await, Err("Transfer cancelled".to_string()), "the user's ESC was taken for block data");
+    }
+
     /// **On a slow line the end-off waits for a copy rather than calling for
     /// another.**  The copy takes longer than a probe; when the probe runs out
     /// with it half-way, no S/B goes out (that would draw a copy behind it),
     /// and the copy is answered with GOO.  Seen from the sender's side.
-    #[tokio::test]
+    // A paused clock: the copy's 1.6 s gap against 1 s probes is exact, not
+    // a race on a slow runner.
+    #[tokio::test(start_paused = true)]
     async fn end_off_waits_out_a_slow_copy() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let t = Tunables {
