@@ -679,9 +679,9 @@ async fn receive_phase(
         // resends GOO every `accept` timeout (a short per-attempt wait, looped
         // via `codecyc`) instead of waiting once for a long window.
         //
-        // The very first contact of the transfer gets the full negotiation
-        // budget (the user may need a moment to start their terminal's sender);
-        // mid-transfer it is one block timeout.  Either way we re-probe every
+        // The first contact of each phase (the type block's, then the data's)
+        // gets the full negotiation budget (the user may need a moment to start
+        // their terminal's sender); after a block is accepted it is one block timeout.  Either way we re-probe every
         // `retry_interval` seconds until the budget is spent.
         let first_round = accepted_none && signal == Code::Goo;
         let total_budget = if first_round { t.negotiation_timeout } else { t.block_timeout };

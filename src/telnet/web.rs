@@ -499,6 +499,9 @@ impl TelnetSession {
         Ok(shown)
     }
 
+    /// Rows an error may take on the Gopher download screen (see its use).
+    pub(in crate::telnet) const GOPHER_DOWNLOAD_ERROR_ROWS: usize = 7;
+
     /// RFC 1436 file items (and Gopher+ views that are files): asked, then
     /// saved in the transfer folder under the selector's last name, made
     /// safe and numbered rather than overwriting, for XMODEM, ZMODEM or
@@ -543,8 +546,19 @@ impl TelnetSession {
         let (data, served) = match fetched {
             Ok(d) => d,
             Err(e) => {
+                // Wrapped and capped, not one `show_error` line: a Gopher+
+                // error reply is the server's own text, read under the file's
+                // 8 MB cap.  Twelve rows are already on this screen and the
+                // error box adds three, so seven are left; red like its twin
+                // in `web_apply_result`.
+                let width = if self.terminal_type == TerminalType::Petscii { 36 } else { 76 };
                 let safe = self.web_text(&crate::aichat::sanitize_for_terminal(&e));
-                self.show_error(&safe).await?;
+                let lines: Vec<String> = Self::capped_rows(&safe, width, Self::GOPHER_DOWNLOAD_ERROR_ROWS)
+                    .iter()
+                    .map(|l| self.red(l))
+                    .collect();
+                let rows: Vec<&str> = lines.iter().map(String::as_str).collect();
+                self.show_error_lines(&rows).await?;
                 return Ok(());
             }
         };
@@ -913,20 +927,21 @@ impl TelnetSession {
     pub(in crate::telnet) async fn web_save_bookmark(&mut self) -> Result<(), std::io::Error> {
         if let Some(url) = &self.web_url {
             let title = self.web_title.as_deref().unwrap_or("Untitled");
-            if crate::webbrowser::add_bookmark(url, title) {
-                // Two rows, no blank first: this is below a full page (see
-                // `web_prompt_url`).
-                self.send_line(&format!("  {}", self.green("Bookmark saved."))).await?;
-                self.send("  Press any key to continue.").await?;
-                self.flush().await?;
-                self.wait_for_key().await?;
-            } else {
-                // Two rows, like the success above.
-                self.send_line(&format!("  {}", self.red("Already bookmarked (or full)."))).await?;
-                self.send("  Press any key to continue.").await?;
-                self.flush().await?;
-                self.wait_for_key().await?;
-            }
+            use crate::webbrowser::BookmarkAdd;
+            // Two rows, no blank first: this is below a full page (see
+            // `web_prompt_url`).  Each refusal says which it is: an
+            // unreadable file used to read as "Already bookmarked (or full)."
+            // under a list that showed none.
+            let said = match crate::webbrowser::add_bookmark(url, title) {
+                BookmarkAdd::Added => self.green("Bookmark saved."),
+                BookmarkAdd::Duplicate => self.red("Already bookmarked."),
+                BookmarkAdd::Full => self.red("Bookmarks are full."),
+                BookmarkAdd::Failed => self.red("Could not save the bookmark."),
+            };
+            self.send_line(&format!("  {said}")).await?;
+            self.send("  Press any key to continue.").await?;
+            self.flush().await?;
+            self.wait_for_key().await?;
         } else {
             self.show_error("No page to bookmark.").await?;
         }
@@ -1010,12 +1025,13 @@ impl TelnetSession {
                     _ => return Ok(()),
                 };
                 match del_input.trim().parse::<usize>() {
-                    // A refusal -- the number is past the end of the list as
-                    // `remove_bookmark` re-reads it (another session deleted
-                    // some since this was drawn), or the save failed -- is
-                    // said rather than reported as "Deleted.".
+                    // By the URL shown under that number, not the number:
+                    // another session may have deleted some since this was
+                    // drawn.  A refusal -- that bookmark is already gone, or
+                    // the file could not be read or saved -- is said rather
+                    // than reported as "Deleted.".
                     Ok(num) if (1..=total).contains(&num) => {
-                        if crate::webbrowser::remove_bookmark(num - 1) {
+                        if crate::webbrowser::remove_bookmark(&bookmarks[num - 1].url) {
                             self.send_line(&format!("  {}", self.green("Deleted."))).await?;
                             self.send_line("").await?;
                             self.send("  Press any key to continue.").await?;
@@ -1521,9 +1537,13 @@ impl TelnetSession {
                 //
                 // Wrapped, not cut: the end of a message is where it says
                 // why (`...certificate expir...` lost the word that mattered).
+                //
+                // Capped like the AI error (`ai_error_lines`): a Gopher+ server's
+                // `-` reply is its own text, up to a page's 512 KB, and printing
+                // every row held the session for minutes with no key read.
                 let width = if self.terminal_type == TerminalType::Petscii { 36 } else { 76 };
                 let safe = self.web_text(&crate::aichat::sanitize_for_terminal(&e));
-                for line in crate::aichat::wrap_line(&safe, width) {
+                for line in Self::ai_error_lines(&safe, width, false) {
                     self.send_line(&format!("  {}", self.red(&line))).await?;
                 }
                 self.send_line("").await?;

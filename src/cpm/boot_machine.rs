@@ -748,9 +748,9 @@ impl BootMachine {
         // **First match wins, and its refusal is final**: a later board that
         // would also have taken the image is never offered it. Unambiguous on
         // every machine that exists here — the Altair machines carry
-        // DCDD/HDSK/Tarbell, whose media sizes are all distinct, and the two
-        // boards that *do* share 256,256 bytes (Tarbell and z80pack) are never
-        // on the same machine. A machine that put two boards claiming one size
+        // DCDD/HDSK/Tarbell, whose media sizes are all distinct, and the three
+        // boards that *do* share 256,256 bytes (Tarbell, z80pack and the
+        // Cromemco SSSD floppy) are each on a machine of their own. A machine that put two boards claiming one size
         // together would need this to try the rest before giving up; noted
         // rather than built, because guessing which board an operator meant is
         // the sort of thing that wants a real case to be right about.
@@ -2510,6 +2510,37 @@ pub(crate) mod tests {
         }));
         m.port_in(0xB5);
         assert_eq!(m.disk_accesses(), base + 2, "a board without polls stopped counting");
+    }
+
+    /// **Every board's status polls are free, not only the DCDD's.**  The
+    /// Tarbell, Cromemco and 88-HDSK named none, so a guest spinning on one of
+    /// their flags counted as disk activity and was never napped or timed out.
+    /// Their data ports still count.
+    #[test]
+    fn test_polling_any_boards_status_is_not_disk_activity() {
+        // (board, its status polls, its data port)
+        type Case = (Box<dyn Controller>, &'static [u8], &'static [u8]);
+        let boards: [Case; 3] = [
+            (Box::new(crate::cpm::tarbell::Tarbell::new()), &[0xF8, 0xF9, 0xFA, 0xFC], &[0xFB]),
+            (Box::new(crate::cpm::cromemco::Cromemco::new()), &[0x30, 0x31, 0x32, 0x34, 0x04], &[0x33]),
+            (Box::new(crate::cpm::hdsk::Hdsk::new()), &[0xA0, 0xA2, 0xA4, 0xA6], &[0xA5]),
+        ];
+        for (board, polls, data) in boards {
+            let name = board.name();
+            let mut m = BootMachine::new();
+            m.controllers.push(board);
+            let base = m.disk_accesses();
+            for _ in 0..1000 {
+                for &p in polls {
+                    m.port_in(p.into());
+                }
+            }
+            assert_eq!(m.disk_accesses(), base, "{name}: a status poll counted as activity");
+            for &p in data {
+                m.port_in(p.into());
+            }
+            assert_eq!(m.disk_accesses(), base + data.len() as u64, "{name}: the data port stopped counting");
+        }
     }
 
     #[test]

@@ -480,16 +480,37 @@ pub fn looks_like_directory(record: &[u8; 128]) -> bool {
     live > 0
 }
 
-/// The first 128-byte record of a de-skewed directory with any entry in use
-/// (an entry is free when its user byte is `E5h`, or it is all zero, the two
-/// spellings [`looks_like_directory`] skips), or `None` if every one is free.
+/// The first 128-byte record of a de-skewed directory that holds anything but
+/// free entries, labels and timestamps, or `None` if there is none.
+///
+/// A record of only those is passed over: [`looks_like_directory`] skips them
+/// and wants a real file, so stopping there, as this once did, judged a record
+/// that can only fail -- a labelled, timestamped CP/M 3 disk whose first two
+/// files were erased was refused as "not a CP/M disk".  Only *recognisable*
+/// ones are passed over, though, not every user byte above 15: in text almost
+/// every entry starts above 15, and skipping those walked through a text file
+/// to the first line break that happened to fall on an entry, which could
+/// pass as a file.  See [`is_label_or_timestamps`].
 fn first_used_record(dir: &[u8]) -> Option<&[u8; 128]> {
     dir.as_chunks::<128>().0.iter().find(|r| {
-        r.as_chunks::<32>()
-            .0
-            .iter()
-            .any(|e| !(e[0] == 0xE5 || (e[0] == 0 && e[1..12].iter().all(|&c| c == 0))))
+        r.as_chunks::<32>().0.iter().any(|e| !(is_free_entry(e) || is_label_or_timestamps(e)))
     })
+}
+
+/// Free, in either of the two spellings [`looks_like_directory`] skips.
+fn is_free_entry(e: &[u8; 32]) -> bool {
+    e[0] == 0xE5 || (e[0] == 0 && e[1..12].iter().all(|&c| c == 0))
+}
+
+/// A directory entry that is not a file but is plainly CP/M's: a CP/M 3 SFCB
+/// (`21h`, timestamps, binary), or a named one -- a CP/M 3 password entry
+/// (`10h`-`1Fh`, the file's user number plus 16), CP/M 3's label `20h`, or a
+/// vendor's label at `80h` and up such as ITC's `81h` "Userdisk" -- with a
+/// printable name.  The name is what keeps arbitrary bytes from passing.
+fn is_label_or_timestamps(e: &[u8; 32]) -> bool {
+    e[0] == 0x21
+        || (((0x10..=0x20).contains(&e[0]) || e[0] >= 0x80)
+            && e[1..12].iter().all(|&c| (0x20..0x7F).contains(&(c & 0x7F))))
 }
 
 /// Is every entry in this directory erased — a freshly *formatted* disk?
@@ -519,8 +540,9 @@ pub fn is_erased_directory(dir: &[u8]) -> bool {
 /// luck. This asks whether the directory is *consistent*, which random bytes
 /// under the wrong geometry are not:
 ///
-/// * every entry names printable 8.3, a user number of 0–15, and no more than
-///   128 records in one extent;
+/// * every *file* entry (user 0–15; one above, a label or timestamps, is
+///   skipped, as CP/M's own search skips it) names printable 8.3 and no more
+///   than 128 records in one extent;
 /// * every allocation block is inside the disk (`1..=DSM`, and never 0, which
 ///   means "unused") and outside the directory's own blocks;
 /// * an extent must claim **at least** as many blocks as its record count needs;
@@ -1497,6 +1519,66 @@ mod tests {
         let err = identify("data.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| data.clone()))
             .unwrap_err();
         assert!(matches!(err, Unknown::NoDirectory { .. }), "file data passed as a directory: {err:?}");
+    }
+
+    /// **A record of labels and timestamps does not hide the files after
+    /// it.**  `looks_like_directory` skips a user byte above 15 and wants a
+    /// real file, so stopping the search at such a record refused the disk.
+    #[test]
+    fn test_a_record_of_only_labels_does_not_hide_the_directory() {
+        let fmt = by_token("ibm3740").unwrap();
+        let mut dir = vec![0xE5u8; fmt.maxdir as usize * 32];
+        // Record 0: a CP/M 3 label, two erased files, an SFCB.
+        dir[0] = 0x20;
+        dir[1..12].copy_from_slice(b"MYDISK     ");
+        dir[3 * 32] = 0x21;
+        for b in &mut dir[3 * 32 + 1..4 * 32] {
+            *b = 0;
+        }
+        dir[128..256].copy_from_slice(&dir_record("STAT    COM"));
+        let id = identify("disk.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| dir.clone()))
+            .expect("a directory past a record of labels was refused");
+        assert_eq!(id.format.token, "ibm3740");
+
+        // Text in the directory area is still no directory, even where a line
+        // break falls on an entry and what follows reads as a name: the search
+        // must not walk past the text before it to get there.
+        let mut text: Vec<u8> = b"abcdefghijklmnopqrstuvwxyzABCDEF".iter().copied().cycle().take(128).collect();
+        let line = b"\nThe quick brown fox jumps over";
+        text.extend(line.iter().copied().cycle().take(fmt.maxdir as usize * 32 - 128));
+        assert_eq!(text[128], b'\n');
+        let err = identify("text.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| text.clone()))
+            .unwrap_err();
+        assert!(matches!(err, Unknown::NoDirectory { .. }), "text passed as a directory: {err:?}");
+        // CP/M 3 password entries (user + 16, the file's name) pass over too.
+        let mut pw = vec![0xE5u8; fmt.maxdir as usize * 32];
+        pw[0] = 0x20;
+        pw[1..12].copy_from_slice(b"MYDISK     ");
+        for i in 1..3 {
+            pw[i * 32] = 0x10;
+            pw[i * 32 + 1..i * 32 + 12].copy_from_slice(b"SECRET  TXT");
+        }
+        pw[3 * 32] = 0x21;
+        pw[128..256].copy_from_slice(&dir_record("STAT    COM"));
+        identify("pw.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| pw.clone()))
+            .expect("a directory past CP/M 3 password entries was refused");
+        // But a "label" needs a printable name: binary after a high first byte
+        // is no label, and is judged where it stands, not walked past.
+        let mut bin = vec![0xE5u8; fmt.maxdir as usize * 32];
+        for (i, b) in bin[..128].iter_mut().enumerate() {
+            *b = if i % 32 == 0 { 0x81 } else { (i % 7) as u8 + 1 };
+        }
+        bin[128..256].copy_from_slice(&dir_record("STAT    COM"));
+        let err = identify("bin.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| bin.clone()))
+            .unwrap_err();
+        assert!(matches!(err, Unknown::NoDirectory { .. }), "binary was walked past as labels: {err:?}");
+        // The ITC label passes over too.
+        let mut itc = vec![0xE5u8; fmt.maxdir as usize * 32];
+        itc[0] = 0x81;
+        itc[1..12].copy_from_slice(b"Userdisk   ");
+        itc[128..256].copy_from_slice(&dir_record("PIP     COM"));
+        identify("itc.dsk", fmt.min_bytes(), |f| (f.token == "ibm3740").then(|| itc.clone()))
+            .expect("a directory past an ITC label was refused");
     }
 
     #[test]

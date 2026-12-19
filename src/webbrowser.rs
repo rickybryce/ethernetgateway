@@ -545,9 +545,12 @@ fn render_response(
     let charset = charset_param(&content_type);
     let (mut page, meta_refresh) = if plain {
         let text = decode_page(&body_bytes, charset.as_deref(), false);
+        // A text file has no links, so its own 0x02/0x03 bytes are dropped
+        // here, as the HTML path drops them: left in, they read as the link
+        // sentinels, and a file could draw link numbers that go nowhere.
         let lines: Vec<String> = text
             .lines()
-            .flat_map(|line| wrap_line(line, width))
+            .flat_map(|line| wrap_line(&line.replace(['\u{2}', '\u{3}'], ""), width))
             .take(MAX_RENDERED_LINES)
             .collect();
         (
@@ -1447,6 +1450,14 @@ fn decode_page<'a>(body: &'a [u8], header_charset: Option<&str>, html: bool) -> 
         Some(_) => String::from_utf8_lossy(body),
         None => match std::str::from_utf8(body) {
             Ok(s) => Cow::Borrowed(s),
+            // Valid UTF-8 cut short at the very end -- what the 1 MB body cap
+            // does to a character that straddles it -- is still UTF-8: drop the
+            // partial character rather than read the whole page as cp1252.
+            // Only with UTF-8 before it as evidence: ASCII ending in one high
+            // byte (`caf\xE9`) is a cp1252 page, not a cut one.
+            Err(e) if e.error_len().is_none() && !body[..e.valid_up_to()].is_ascii() => {
+                Cow::Borrowed(std::str::from_utf8(&body[..e.valid_up_to()]).unwrap_or_default())
+            }
             Err(_) => Cow::Owned(decode_windows_1252(body)),
         },
     }
@@ -2231,19 +2242,12 @@ fn extract_title_from_dom(dom: &RcDom) -> Option<String> {
     fn find_title(node: &Handle) -> Option<String> {
         if let Element { ref name, .. } = node.data
             && &*name.local == "title" {
-                // NB: parses html2text's *debug* DOM rendering for "Text:"
-                // lines — html2text 0.14 doesn't expose the Text node variant
-                // for a direct walk.  Pinned by test_dom_text_extraction_
+                // Through `get_text_content`: html2text keeps the Text node
+                // variant private.  Pinned by test_dom_text_extraction_
                 // debug_format_canary + the test_extract_title_* set (A2).
-                let rendered = RcDom::node_as_dom_string(node);
-                let text: String = rendered
-                    .lines()
-                    .filter_map(|line| line.trim().strip_prefix("Text:"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let trimmed = text.trim().to_string();
-                if !trimmed.is_empty() {
-                    return Some(trimmed);
+                let text = get_text_content(node);
+                if !text.is_empty() {
+                    return Some(text);
                 }
             }
         for child in node.children.borrow().iter() {
@@ -2271,23 +2275,71 @@ fn get_attr(node: &Handle, attr_name: &str) -> Option<String> {
     }
 }
 
-/// Extract text content from a node's subtree using RcDom's debug rendering.
+/// The longest text [`get_text_content`] gathers: titles, labels, buttons and
+/// option names are a line at most.
+const TEXT_CONTENT_MAX: usize = 200;
+
+/// The longest default a `<textarea>` keeps (see [`textarea_default`]).
+const TEXTAREA_DEFAULT_MAX: usize = 64 * 1024;
+
+/// The text leaves of `node`'s subtree, in document order, until `max` chars
+/// have been gathered.
 ///
-/// This parses html2text's *debug* DOM output (`node_as_dom_string`) for
-/// `"Text:"` lines rather than walking Text nodes directly — html2text 0.14
-/// vendors `markup5ever_rcdom` privately and does not expose the `Text`
-/// variant, so there is no stable-API alternative.  The debug-format
-/// dependency is pinned by `test_dom_text_extraction_debug_format_canary`
-/// so a dependency bump can't silently break form-label/option extraction (A2).
+/// Walked one text node at a time with [`text_of`], iteratively.  It used to
+/// read the whole subtree's debug dump (`node_as_dom_string`) line by line for
+/// `Text:` lines, which lost two ways: a text node is dumped verbatim, so all
+/// after its first newline was dropped (a pretty-printed `<title>`, `<label>`,
+/// `<button>` or `<option>` came out empty, a `<textarea>` default kept one
+/// line); and every line of the dump is indented by its depth, so one label
+/// around a deep, long subtree built hundreds of MB, more for nested labels,
+/// on the render thread.  html2text 0.14+ keeps the `Text` variant private, so
+/// a leaf is still read through its own (one-line-prefixed) dump.
+fn text_leaves(node: &Handle, max: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut have = 0usize;
+    let mut stack = vec![node.clone()];
+    while let Some(n) = stack.pop() {
+        if have >= max {
+            break;
+        }
+        if let Some(t) = text_of(&n) {
+            let t: String = t.chars().take(max - have).collect();
+            have += t.chars().count();
+            out.push(t);
+        } else {
+            stack.extend(n.children.borrow().iter().rev().cloned());
+        }
+    }
+    out
+}
+
+/// A subtree's text as one line: each text node's whitespace collapsed, the
+/// non-empty ones joined by a space, at most [`TEXT_CONTENT_MAX`] chars.
 fn get_text_content(node: &Handle) -> String {
-    let rendered = RcDom::node_as_dom_string(node);
-    rendered
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("Text:"))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim()
-        .to_string()
+    let words: Vec<String> = text_leaves(node, TEXT_CONTENT_MAX * 4)
+        .iter()
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| !t.is_empty())
+        .collect();
+    words.join(" ").chars().take(TEXT_CONTENT_MAX).collect()
+}
+
+/// An `<option>`'s value when it has no `value=`: its text with ASCII
+/// whitespace stripped and collapsed, as HTML defines it.  Not
+/// [`get_text_content`]: that is display text, capped at 200 characters and
+/// folding every Unicode space, so `10&nbsp;kg` would post `10 kg` and a long
+/// option would post its first 200 characters.
+fn option_text_value(node: &Handle) -> String {
+    let text = text_leaves(node, TEXTAREA_DEFAULT_MAX).concat();
+    text.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A `<textarea>`'s default value: its text as written, line breaks kept
+/// (one that is only whitespace reads as empty, as it always has).
+/// (The newline straight after the start tag is already gone: the HTML parser
+/// drops it, so a second one here is the author's blank first line.)
+fn textarea_default(node: &Handle) -> String {
+    text_leaves(node, TEXTAREA_DEFAULT_MAX).concat()
 }
 
 /// Extract all `<form>` elements from the DOM.
@@ -2660,7 +2712,7 @@ fn extract_form_fields(
             "textarea" => {
                 let field_name = get_attr(node, "name").unwrap_or_default();
                 if !field_name.is_empty() {
-                    let value = get_text_content(node);
+                    let value = textarea_default(node);
                     let label = get_field_label(node, &field_name, labels, enclosing, "textarea");
                     fields.push(FormField::TextArea { name: field_name, value, label });
                 }
@@ -2736,7 +2788,7 @@ fn extract_select_options(node: &Handle, options: &mut Vec<(String, String)>, se
             }
             if &*name.local == "option" {
                 let value = get_attr(child, "value")
-                    .unwrap_or_else(|| get_text_content(child));
+                    .unwrap_or_else(|| option_text_value(child));
                 let display = get_text_content(child);
                 if get_attr(child, "selected").is_some() {
                     *selected = options.len();
@@ -2758,12 +2810,29 @@ pub(crate) struct Bookmark {
     pub url: String,
 }
 
-/// Load bookmarks from the bookmarks file. Returns an empty list on any error.
+/// Load bookmarks from the bookmarks file, for showing. Returns an empty list
+/// on any error; a change goes through [`read_bookmarks`], which does not.
 pub(crate) fn load_bookmarks() -> Vec<Bookmark> {
+    read_bookmarks().unwrap_or_default()
+}
+
+/// The bookmarks file's entries, or why it could not be read.  A missing file
+/// is an empty list; any other failure (unreadable, or not UTF-8 after a hand
+/// edit) is an error, because a change rewrites the whole file: read as empty,
+/// the next bookmark added replaced every one there with itself.
+fn read_bookmarks() -> std::io::Result<Vec<Bookmark>> {
     let content = match std::fs::read_to_string(BOOKMARKS_FILE) {
         Ok(c) => c,
-        Err(_) => return Vec::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            glog!("Warning: could not read bookmarks: {}", e);
+            return Err(e);
+        }
     };
+    Ok(parse_bookmarks(&content))
+}
+
+fn parse_bookmarks(content: &str) -> Vec<Bookmark> {
     let mut bookmarks = Vec::new();
     for line in content.lines() {
         let trimmed = line.trim();
@@ -2828,30 +2897,45 @@ fn bookmarks_lock() -> std::sync::MutexGuard<'static, ()> {
     BOOKMARKS_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Add a bookmark. Returns true if added, false if duplicate or at capacity.
-pub(crate) fn add_bookmark(url: &str, title: &str) -> bool {
+/// What [`add_bookmark`] did, so the screen can say why it did not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BookmarkAdd {
+    Added,
+    Duplicate,
+    Full,
+    /// The file could not be read (and so was not rewritten), or not saved.
+    Failed,
+}
+
+/// Add a bookmark.
+pub(crate) fn add_bookmark(url: &str, title: &str) -> BookmarkAdd {
     let _held = bookmarks_lock();
-    let mut bookmarks = load_bookmarks();
+    let Ok(mut bookmarks) = read_bookmarks() else { return BookmarkAdd::Failed };
     if bookmarks.iter().any(|b| b.url == url) {
-        return false; // duplicate
+        return BookmarkAdd::Duplicate;
     }
     if bookmarks.len() >= MAX_BOOKMARKS {
-        return false; // at capacity
+        return BookmarkAdd::Full;
     }
     bookmarks.push(Bookmark {
         url: url.to_string(),
         title: title.to_string(),
     });
-    save_bookmarks(&bookmarks)
+    if save_bookmarks(&bookmarks) { BookmarkAdd::Added } else { BookmarkAdd::Failed }
 }
 
-/// Remove a bookmark by index (0-based). Returns true if removed.
-pub(crate) fn remove_bookmark(index: usize) -> bool {
+/// Remove the bookmark for `url`. Returns true if removed.
+///
+/// By URL, not by its number on the screen: the list was drawn from an
+/// earlier read, and if another session deleted one since, the same number
+/// now names a different bookmark.  URLs are unique (`add_bookmark` refuses a
+/// duplicate), so the URL says which one was meant.
+pub(crate) fn remove_bookmark(url: &str) -> bool {
     let _held = bookmarks_lock();
-    let mut bookmarks = load_bookmarks();
-    if index >= bookmarks.len() {
+    let Ok(mut bookmarks) = read_bookmarks() else { return false };
+    let Some(index) = bookmarks.iter().position(|b| b.url == url) else {
         return false;
-    }
+    };
     bookmarks.remove(index);
     save_bookmarks(&bookmarks)
 }
@@ -4074,10 +4158,88 @@ mod tests {
         assert_eq!(title_from_html(html), None);
     }
 
-    /// A2 canary: `extract_title_from_dom` and `get_text_content` recover
-    /// text by parsing html2text's *debug* DOM rendering
-    /// (`RcDom::node_as_dom_string`) for `"Text:"` lines — a non-stable-API
-    /// dependency.  html2text 0.14 vendors `markup5ever_rcdom` as a private
+    /// **Text that spans lines is kept.**  A text node used to be read from
+    /// the subtree's debug dump line by line, which writes it verbatim, so
+    /// all after its first newline was lost: a pretty-printed title, label,
+    /// button or option came out empty, and a textarea default kept one line
+    /// (and that was what got submitted).
+    #[test]
+    fn test_text_spanning_lines_is_kept() {
+        let html = b"<html><head><title>\n  My\n  Site\n</title></head><body>\
+            <form><label for=\"c\">\n  Colour\n</label>\
+            <select id=\"c\" name=\"c\"><option>\n  Blue\n</option></select>\
+            <textarea name=\"t\">\nline one\nline two\n</textarea>\
+            <button type=\"submit\">\n  Send\n</button></form></body></html>";
+        assert_eq!(title_from_html(html).as_deref(), Some("My Site"));
+        let dom = config::rich().parse_html(&html[..]).unwrap();
+        let forms = extract_forms_from_dom(&dom);
+        assert_eq!(forms.len(), 1);
+        let f = &forms[0];
+        let (label, options) = f.fields.iter().find_map(|x| match x {
+            FormField::Select { label, options, .. } => Some((label.clone(), options.clone())),
+            _ => None,
+        }).expect("the select");
+        assert_eq!(label, "Colour");
+        assert_eq!(options, vec![("Blue".to_string(), "Blue".to_string())]);
+        // An option's text as its value: ASCII whitespace collapsed, a
+        // no-break space kept, and no display cap.
+        let long = "w".repeat(250);
+        let page = format!("<form><select name=s><option>10&nbsp;kg</option><option>{long}</option></select></form>");
+        let dom = config::rich().parse_html(page.as_bytes()).unwrap();
+        let opts = extract_forms_from_dom(&dom)[0].fields.iter().find_map(|x| match x {
+            FormField::Select { options, .. } => Some(options.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(opts[0].0, "10\u{a0}kg");
+        assert_eq!(opts[1].0, long);
+        let ta = f.fields.iter().find_map(|x| match x {
+            FormField::TextArea { value, .. } => Some(value.clone()),
+            _ => None,
+        }).expect("the textarea");
+        assert_eq!(ta, "line one\nline two\n");
+        // A blank first line is the author's: only the parser's newline goes.
+        let dom = config::rich().parse_html(&b"<form><textarea name=t>\n\nsecond</textarea></form>"[..]).unwrap();
+        let ta = extract_forms_from_dom(&dom)[0].fields.iter().find_map(|x| match x {
+            FormField::TextArea { value, .. } => Some(value.clone()),
+            _ => None,
+        });
+        assert_eq!(ta.as_deref(), Some("\nsecond"));
+        assert_eq!(f.label, "Send");
+    }
+
+    /// **A label around a deep, long subtree costs no more than its text.**
+    /// The dump it was read from indents every line by its depth, so ~400
+    /// nested elements over ~100k lines built tens of MB per label, and
+    /// html5ever nests unclosed labels, multiplying it.  Now the walk stops
+    /// at the cap.
+    #[test]
+    fn test_a_label_around_a_deep_long_subtree_is_bounded() {
+        let mut html = String::from("<html><body><form>");
+        for _ in 0..4 {
+            html.push_str("<label for=\"q\">");
+        }
+        html.push_str(&"<div>".repeat(400));
+        html.push_str(&"x<br>".repeat(100_000));
+        html.push_str("<input id=\"q\" name=\"q\"></form></body></html>");
+        let dom = config::rich().parse_html(html.as_bytes()).unwrap();
+        let start = std::time::Instant::now();
+        let forms = extract_forms_from_dom(&dom);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(5), "label text took {took:?}");
+        let label = forms.iter().flat_map(|f| f.fields.iter()).find_map(|x| match x {
+            FormField::Text { name, label, .. } if name == "q" => Some(label.clone()),
+            _ => None,
+        });
+        let l = label.expect("the field and its label");
+        assert!(l.starts_with("x x x"), "{l:?}");
+        assert!(l.chars().count() <= TEXT_CONTENT_MAX, "{} chars", l.chars().count());
+        assert!(get_text_content(&dom.document).chars().count() <= TEXT_CONTENT_MAX);
+    }
+
+    /// A2 canary: `get_text_content` (and the title through it) reads each
+    /// text node from html2text's *debug* DOM rendering
+    /// (`RcDom::node_as_dom_string`, via `text_of`) — a non-stable-API
+    /// dependency.  html2text vendors `markup5ever_rcdom` as a private
     /// module and re-exports only the `Element`/`Document`/`Comment` node
     /// variants, not `Text`, so a direct text-node walk isn't possible; the
     /// debug-string parse is the only available route.  This test (together
@@ -4378,29 +4540,38 @@ mod tests {
 
         // Round trip
         assert!(load_bookmarks().is_empty());
-        assert!(add_bookmark("https://example.com", "Example"));
-        assert!(add_bookmark("https://rust-lang.org", "Rust"));
-        assert!(!add_bookmark("https://example.com", "Dup")); // duplicate
+        assert_eq!(add_bookmark("https://example.com", "Example"), BookmarkAdd::Added);
+        assert_eq!(add_bookmark("https://rust-lang.org", "Rust"), BookmarkAdd::Added);
+        assert_eq!(add_bookmark("https://example.com", "Dup"), BookmarkAdd::Duplicate);
 
         let bm = load_bookmarks();
         assert_eq!(bm.len(), 2);
         assert_eq!(bm[0].url, "https://example.com");
         assert_eq!(bm[1].title, "Rust");
 
-        assert!(remove_bookmark(0));
+        assert!(remove_bookmark("https://example.com"));
         let bm2 = load_bookmarks();
         assert_eq!(bm2.len(), 1);
         assert_eq!(bm2[0].url, "https://rust-lang.org");
+        // Already gone (another session deleted it after this list was
+        // drawn): refused, and the one now in its place is kept.
+        assert!(!remove_bookmark("https://example.com"));
+        assert_eq!(load_bookmarks().len(), 1, "a different bookmark was deleted");
 
         // Title sanitization
         let _ = std::fs::remove_file(BOOKMARKS_FILE);
-        assert!(add_bookmark("https://sanitize.com", "Title\nWith\nNewlines"));
+        assert_eq!(add_bookmark("https://sanitize.com", "Title\nWith\nNewlines"), BookmarkAdd::Added);
         let bm3 = load_bookmarks();
         assert_eq!(bm3.len(), 1);
         assert_eq!(bm3[0].title, "Title With Newlines");
 
-        // Remove out of bounds
-        assert!(!remove_bookmark(999));
+        // A file that cannot be read as text (a hand edit in another
+        // encoding) is not rewritten: read as empty, the next add replaced
+        // every bookmark in it with itself.
+        std::fs::write(BOOKMARKS_FILE, b"https://kept.test Caf\xe9\n").unwrap();
+        assert_eq!(add_bookmark("https://new.test", "New"), BookmarkAdd::Failed, "an unreadable file was rewritten");
+        assert!(!remove_bookmark("https://kept.test"));
+        assert_eq!(std::fs::read(BOOKMARKS_FILE).unwrap(), b"https://kept.test Caf\xe9\n");
 
         // Sessions bookmarking at once: every one is kept.  Without the lock
         // each read-add-write could overwrite another's entry.
@@ -4408,7 +4579,7 @@ mod tests {
         let threads: Vec<_> = (0..8)
             .map(|t| std::thread::spawn(move || {
                 for i in 0..5 {
-                    assert!(add_bookmark(&format!("https://t{t}-{i}.test"), "x"));
+                    assert_eq!(add_bookmark(&format!("https://t{t}-{i}.test"), "x"), BookmarkAdd::Added);
                 }
             }))
             .collect();
@@ -4420,9 +4591,9 @@ mod tests {
         // Capacity test
         let _ = std::fs::remove_file(BOOKMARKS_FILE);
         for i in 0..MAX_BOOKMARKS {
-            assert!(add_bookmark(&format!("https://site{}.com", i), &format!("Site {}", i)));
+            assert_eq!(add_bookmark(&format!("https://site{}.com", i), &format!("Site {}", i)), BookmarkAdd::Added);
         }
-        assert!(!add_bookmark("https://overflow.com", "Overflow"));
+        assert_eq!(add_bookmark("https://overflow.com", "Overflow"), BookmarkAdd::Full);
 
         let _ = std::fs::remove_dir_all(&dir);
         std::env::set_current_dir(&saved_dir).unwrap();
@@ -5523,10 +5694,17 @@ mod tests {
         assert!(page.lines.iter().any(|l| l.contains("Caf\u{e9}")), "{:?}", page.lines);
         let page = fetch_and_render(&serve_raw(response("200 OK", Some("text/plain; charset=latin1"), b"Caf\xe9\n")), 73).unwrap();
         assert_eq!(page.lines, vec!["Caf\u{e9}"]);
+        // A text file's own 0x02/0x03 are not taken for link numbers.
+        let page = fetch_and_render(&serve_raw(response("200 OK", Some("text/plain"), b"see \x027\x03 and \x03\n")), 73).unwrap();
+        assert_eq!(page.lines, vec!["see 7 and "]);
         let utf8 = "<p>Caf\u{e9} \u{20ac}</p>";
         let page = fetch_and_render(&serve_raw(response("200 OK", Some("text/html"), utf8.as_bytes())), 73).unwrap();
         assert!(page.lines.iter().any(|l| l.contains("Caf\u{e9} \u{20ac}")), "{:?}", page.lines);
         assert_eq!(decode_page(b"\x93q\x94", None, true), "\u{201c}q\u{201d}", "windows-1252's quotes");
+        // UTF-8 cut inside its last character (the body cap) stays UTF-8...
+        assert_eq!(decode_page("caf\u{e9} \u{20ac}".as_bytes().split_last().unwrap().1, None, false), "caf\u{e9} ");
+        // ...but ASCII ending in one high byte is still cp1252.
+        assert_eq!(decode_page(b"caf\xe9", None, false), "caf\u{e9}");
 
         assert_eq!(meta_charset(b"<meta charset = 'Windows-1252'>"), Some("windows-1252".into()));
         assert_eq!(meta_charset(b"<meta name=x>"), None);

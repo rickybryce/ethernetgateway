@@ -17,7 +17,7 @@
 //! 14     S2  extent number, high
 //! 15     RC  record count in the current extent (0..128)
 //! 16..32 D0..D15  allocation map (unused on a folder drive; an image's own)
-//! 32     CR  current record within the extent (0..127)
+//! 32     CR  current record within the extent (0..128; 128 = past its last record, CP/M 2.2)
 //! 33..36 R0,R1,R2  random record number (little-endian, R2 = overflow)
 //! ```
 

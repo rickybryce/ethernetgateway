@@ -524,6 +524,17 @@ impl Controller for Cromemco {
         (PORT_CHIP_BASE..=PORT_CHIP_TOP).contains(&port) || port == PORT_CONTROL || port == PORT_AUX
     }
 
+    /// The disk status (34h) and auxiliary (04h) ports and the FD1771's
+    /// status, track and sector registers are polls; only its data register
+    /// (33h) moves a byte -- see `Controller::is_status_poll`.
+    fn is_status_poll(&self, port: u8) -> bool {
+        match port {
+            PORT_CONTROL | PORT_AUX => true,
+            PORT_CHIP_BASE..=PORT_CHIP_TOP => port & 0x03 != 0x03,
+            _ => false,
+        }
+    }
+
     fn port_in(&mut self, port: u8) -> (u8, HostRequest) {
         match port {
             PORT_CONTROL => (self.disk_status(), HostRequest::None),

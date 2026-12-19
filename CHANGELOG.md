@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Serial Gateway on a slave:** picking a console port relayed to the master
+  says so. It waited for good on a reply that never comes on a slave, held its
+  session slot, and left the port "busy" for everyone after.
+- **SSH Gateway:** a caller over SSH, serial, or telnet with BINARY agreed has
+  its bytes sent as typed, as the Telnet Gateway already does. The CR LF / CR
+  NUL fold meant for a telnet Enter cost an upload the byte after every CR.
+- **Web browser:** a title, label, button or drop-down choice written across
+  lines is shown (it came out empty), and a text box's default keeps all its
+  lines. Label and button text is bounded, so a page built to make it huge
+  cannot stall the session. A page cut by the 1 MB limit inside a character is
+  still read as UTF-8. Deleting a bookmark deletes the one shown, even if
+  another session changed the list; a bookmarks file that cannot be read is no
+  longer replaced by the next bookmark. A text file cannot draw link numbers.
+- **Gopher+:** a long error reply from a server is shortened to its start. It
+  was printed whole, up to thousands of rows with no way to stop it.
+- **CP/M disks:** a CP/M 3 or ITC disk whose first directory record holds only
+  a label, timestamps or password entries is recognised; it was refused as
+  "not a CP/M disk".
+- **CP/M boot:** a guest waiting on a Tarbell, Cromemco or 88-HDSK status flag
+  counts as idle, as on the 88-DCDD, so the idle timeout and the CPU nap work.
+- **SSH host keys:** forgetting a pinned key writes the file as pinning does,
+  under the same lock and in one step, so a key pinned at the same moment is
+  not lost and a crash cannot empty the file.
 - **Restart or reload after a save that failed:** settings the disk refused are
   kept, and written again if the file can be. The restart read the older file
   and dropped them, a login just switched on included. A hand edit made to the

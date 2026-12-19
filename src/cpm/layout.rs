@@ -406,7 +406,7 @@ is optional, as above: a sound filesystem is writable either way.
             // a real defect on both paths.  The mount side tolerates anything
             // short of one whole record, past which it is a different geometry.
             s.push_str(&format!(
-                "    {:<10} {} bytes (a short trailer is OK)\n",
+                "    {:<token_w$} {} bytes (a short trailer is OK)\n",
                 "", size
             ));
         }
@@ -1905,6 +1905,11 @@ mod tests {
             })
             .collect();
         assert!(cols.windows(2).all(|w| w[0] == w[1]), "labels at columns {cols:?}");
+        // The size line under a label starts in the label's column too.
+        for line in readme.lines().filter(|l| l.ends_with("bytes (a short trailer is OK)")) {
+            let at = line.len() - line.trim_start().len();
+            assert_eq!(at, cols[0], "size line out of the label column: {line:?}");
+        }
     }
 
     /// Every format in the table must appear in the readme, because that file

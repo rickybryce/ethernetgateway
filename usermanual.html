@@ -5762,6 +5762,24 @@ for byte unless it proves to be <code>ESC ]</code>, then <code>0;</code> /
 contain <code>1B 5D</code> is untouched.
 </p>
 
+<p>
+<strong>On the way in, Enter.</strong> An SSH host expects Enter as one byte,
+a bare CR. A telnet caller in the protocol's ordinary text mode (its
+<em>NVT</em>, RFC&nbsp;854) sends Enter as CR&nbsp;LF or CR&nbsp;NUL, and the
+gateway decodes that pair back to the one CR, as the telnet standard requires;
+passed through, the LF would be a second Enter at the remote (a doubled prompt,
+and Ctrl-J in an editor). A caller whose bytes are raw is passed through
+unchanged: one connected over SSH or a serial port, or a telnet client that
+agreed BINARY (RFC&nbsp;856) with this gateway.
+<strong>Uploading through the SSH Gateway</strong> (<code>rz</code> on the far
+host) therefore needs one of those. A telnet client that sends a file's bytes
+raw without agreeing BINARY &mdash; common with WiFi modems and C64 terminal
+programs &mdash; loses the byte after every CR in the file, the same on every
+retry: turn on its binary mode, connect over SSH, or upload to this gateway's
+own File Transfer and send the file on from there. Downloads (<code>sz</code>
+on the far host) are not affected.
+</p>
+
 <h2>10.4 Key File Summary</h2>
 
 <table>

@@ -100,8 +100,12 @@ pub enum Detected {
 /// Every port an `IN` reads and every port an `OUT` writes, in the first stretch
 /// of an image.
 ///
-/// A *superset*: a data byte pair can look like `D3 nn`, and this does not
-/// disassemble. That is why only distinctive ports are trusted and why both
+/// Approximate both ways: a data byte pair can look like `D3 nn`, and this
+/// does not disassemble, so noise adds ports; and the scan steps over the
+/// operand of each `IN`/`OUT` it finds, so an `IN`/`OUT` whose opcode sits right
+/// after a `DB`/`D3` that was really data (`3E DB D3 08`) is missed.  A miss
+/// can only leave a result `Unclear`, never pick a wrong machine, and the
+/// measured counts were taken with this scan.  That is why only distinctive ports are trusted and why both
 /// halves have to agree — noise adds ports, so a check that requires several
 /// specific ones survives it, while a check that picks the "best" match would not.
 fn ports_touched(

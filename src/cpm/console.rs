@@ -75,10 +75,11 @@ pub enum MonitorRom {
     None,
     /// A Processor Technology CUTER output entry at `C019`.
     ///
-    /// One entry point, and that is measured rather than assumed: TDISK05's
-    /// system tracks contain exactly one `CALL` into `C0xx` and no `JMP` at all,
-    /// so nothing else in the ROM is ever reached. A guest that needed CUTER's
-    /// keyboard or its clear-screen would show up here as more call sites.
+    /// For TDISK05, one entry point, and that is measured rather than assumed:
+    /// its system tracks contain exactly one `CALL` into `C0xx` and no `JMP` at
+    /// all, so nothing else in this stub is ever reached.  A disk that needs
+    /// more of CUTER (DISK11 calls `C019`, `C0F9` and `C1D7`) boots with the
+    /// real ROM instead -- see `cpm_boot_rom` and `rom.rs`.
     Cuter,
 }
 

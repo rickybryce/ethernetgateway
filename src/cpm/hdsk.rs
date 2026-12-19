@@ -867,6 +867,13 @@ impl Controller for Hdsk {
         (PORT_BASE..=PORT_TOP).contains(&port)
     }
 
+    /// The four handshake flags (Ready, Ack, Read Ready, Write Ready) are
+    /// polls; the error byte, the data and the command latch are not -- see
+    /// `Controller::is_status_poll`.
+    fn is_status_poll(&self, port: u8) -> bool {
+        matches!(port, port::READY | port::ACK | port::READ_READY | port::WRITE_READY)
+    }
+
     fn port_in(&mut self, port: u8) -> (u8, HostRequest) {
         match port {
             port::READY => {

@@ -1525,8 +1525,10 @@ impl TelnetSession {
                 // Everything the guest printed since the last seam, in one
                 // write.  Draining per instruction instead would be a syscall
                 // per character — a guest printing a directory listing would
-                // make two thousand of them — and a seam is a fifth of a
-                // millisecond, so nothing a person could perceive is lost.
+                // make two thousand of them.  A seam is `KEY_POLL_INTERVAL`
+                // instructions: about 1 ms unpaced, about 34 ms at 4 MHz and
+                // 67 ms at 2 MHz (see `SPEED_CHECK_INTERVAL`), so output comes
+                // in batches about that far apart, a terminal's own pace.
                 //
                 // **The keys below are read first, deliberately.** This write
                 // blocks whenever the caller's link is slower than the guest

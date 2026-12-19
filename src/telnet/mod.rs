@@ -1136,6 +1136,7 @@ pub(crate) fn check_known_host(
 /// Returns whether anything was removed, so a caller can tell "fixed" from
 /// "there was nothing pinned" without reading the file itself.
 pub(crate) fn forget_known_host(host: &str, port: u16) -> std::io::Result<bool> {
+    let _guard = HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let lookup = format!("{}:{}", host, port);
     let content = match std::fs::read_to_string(GATEWAY_HOSTS_FILE) {
         Ok(c) => c,
@@ -1147,8 +1148,30 @@ pub(crate) fn forget_known_host(host: &str, port: u16) -> std::io::Result<bool> 
         return Ok(false);
     }
     crate::config::ensure_parent_dir(GATEWAY_HOSTS_FILE);
-    std::fs::write(GATEWAY_HOSTS_FILE, kept)?;
+    write_hosts_file(&kept)?;
     Ok(true)
+}
+
+/// Serialises every read-modify-write of [`GATEWAY_HOSTS_FILE`]: pinning a
+/// key ([`save_known_host`]) and forgetting one ([`forget_known_host`]).  The
+/// forget used to take no lock, so a pin saved by another session between its
+/// read and its write was lost, and that host re-pinned whatever key it showed
+/// next (the relay without asking).
+static HOSTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Replace [`GATEWAY_HOSTS_FILE`] with `content` atomically, owner-only.
+/// Atomic because a truncate-then-write cut short (crash, full disk) would
+/// leave every pin gone, and the relay would re-pin silently before sending
+/// the master's credentials.  Owner-only: the keys are public, but the file
+/// is the operator's dial history.
+fn write_hosts_file(content: &str) -> std::io::Result<()> {
+    atomic_write(GATEWAY_HOSTS_FILE, content)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(GATEWAY_HOSTS_FILE, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 /// Drop every entry for `lookup`, returning the new text and how many went.
@@ -1228,7 +1251,6 @@ pub(in crate::telnet) fn classify_known_host(
 /// Uses a static mutex to serialise read-modify-write across concurrent
 /// sessions, and write-to-temp-then-rename for crash safety.
 pub(crate) fn save_known_host(host: &str, port: u16, key: &russh::keys::PublicKey) {
-    static HOSTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = HOSTS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let entry = format!("{}:{} {}\n", host, port, format_host_key(key));
@@ -1267,22 +1289,8 @@ pub(crate) fn save_known_host(host: &str, port: u16, key: &russh::keys::PublicKe
         content.push('\n');
     }
     content.push_str(&entry);
-    if let Err(e) = atomic_write(GATEWAY_HOSTS_FILE, &content) {
+    if let Err(e) = write_hosts_file(&content) {
         glog!("Warning: could not save gateway host key: {}", e);
-    } else {
-        // Restrict mode to owner-only.  The stored host public keys
-        // are themselves public, but the file also exposes the dial
-        // history (which hosts the operator has connected to) — a
-        // meaningful privacy signal that other local users shouldn't
-        // have.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(
-                GATEWAY_HOSTS_FILE,
-                std::fs::Permissions::from_mode(0o600),
-            );
-        }
     }
 }
 

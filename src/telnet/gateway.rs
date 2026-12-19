@@ -1307,7 +1307,9 @@ impl CrNul {
 
 /// Normalize a client input byte for SSH gateway forwarding.
 ///
-/// Telnet clients send CR+LF or CR+NUL for Enter; SSH expects bare CR.
+/// NVT telnet clients send CR+LF or CR+NUL for Enter; SSH expects bare CR.
+/// Only for such a caller: one whose bytes are raw (SSH, serial, BINARY)
+/// sends a bare CR already, and its `0D 0A` is data (see `fold_cr`).
 /// Returns `Some(byte)` if the byte should be forwarded, `None` to suppress.
 pub(in crate::telnet) fn normalize_gateway_input(b: u8, last_cr: &mut bool) -> Option<u8> {
     if (b == b'\n' || b == 0x00) && *last_cr {
@@ -2016,6 +2018,13 @@ impl TelnetSession {
         // `GW_FILTER_FLUSH` promises.
         let mut hold_deadline: Option<tokio::time::Instant> = None;
         let mut last_cr = false;
+        // Only an NVT caller's Enter is CR LF or CR NUL; SSH wants a bare CR.
+        // A caller whose bytes are raw -- SSH, serial, or a telnet client that
+        // agreed BINARY with us -- already sends a bare CR, and its `0D 0A` /
+        // `0D 00` are data: folding them cost an upload (`rz` on the remote)
+        // the byte after every CR, identically on every retry.  The Telnet
+        // Gateway made the same call on 2026-11-30.
+        let fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];
         // The double-ESC rule: see `EscHold`.
         let mut esc = EscHold::new();
 
@@ -2100,7 +2109,9 @@ impl TelnetSession {
                             // this untouched.
                             let mut send = Vec::with_capacity(keys.len());
                             for k in keys {
-                                if let Some(k) = normalize_gateway_input(k, &mut last_cr) {
+                                if !fold_cr {
+                                    send.push(k);
+                                } else if let Some(k) = normalize_gateway_input(k, &mut last_cr) {
                                     send.push(k);
                                 }
                             }
@@ -3031,6 +3042,21 @@ impl TelnetSession {
                 "",
                 "It serves on its own wire and",
                 "can't be bridged or dialed here.",
+            ])
+            .await?;
+            return Ok(());
+        }
+        // On a slave, a console port is dedicated to the master: it runs the
+        // master-registration loop, so nothing would ever answer the bridge
+        // request below and the session would wait on it for good (§9 #13).
+        // The picker greys such a port but still returns it, like every dim
+        // pick, so the guard has to be here (the ATD path has its own).
+        if crate::serial::console_relayed_to_master(&cfg, id) {
+            self.show_error_lines(&[
+                "That port is relayed to the",
+                "master gateway.",
+                "",
+                "Reach it from the master.",
             ])
             .await?;
             return Ok(());

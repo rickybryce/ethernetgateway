@@ -139,16 +139,23 @@ impl TelnetSession {
         } else {
             &[]
         };
-        let room = Self::AI_ERROR_ROWS - remedy.len();
+        let mut lines = Self::capped_rows(message, max_w, Self::AI_ERROR_ROWS - remedy.len());
+        lines.extend(remedy.iter().map(|s| (*s).to_string()));
+        lines
+    }
+
+    /// `message` wrapped to `max_w`, at most `rows` rows, the last ending in
+    /// `...` when some was cut.  For text a remote wrote (an API's error, a
+    /// Gopher+ server's), which can run to any length.
+    pub(in crate::telnet) fn capped_rows(message: &str, max_w: usize, rows: usize) -> Vec<String> {
         let mut lines = crate::aichat::wrap_line(message, max_w);
-        if lines.len() > room {
-            lines.truncate(room);
+        if lines.len() > rows {
+            lines.truncate(rows);
             if let Some(last) = lines.last_mut() {
                 let keep = max_w.saturating_sub(3);
                 *last = format!("{}...", last.chars().take(keep).collect::<String>().trim_end());
             }
         }
-        lines.extend(remedy.iter().map(|s| (*s).to_string()));
         lines
     }
 

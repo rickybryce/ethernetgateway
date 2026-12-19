@@ -884,9 +884,29 @@ fn ask_secs(file: Option<&[u8]>) -> u64 {
 }
 
 fn plus_error_text(lines: &[Vec<u8>]) -> String {
-    let text = lines.iter().map(|l| decode_text(l)).collect::<Vec<_>>().join(" ");
-    if text.trim().is_empty() { "The server refused the request.".into() } else { format!("Server: {text}") }
+    // The server's own text, which can be a page long: only its start is
+    // shown (the terminal caps the rows too), so only its start is kept.
+    let mut text = String::new();
+    for l in lines {
+        if text.chars().count() >= PLUS_ERROR_MAX {
+            break;
+        }
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(&decode_text(l));
+    }
+    if text.trim().is_empty() {
+        return "The server refused the request.".into();
+    }
+    if text.chars().count() > PLUS_ERROR_MAX {
+        text = format!("{}...", text.chars().take(PLUS_ERROR_MAX).collect::<String>().trim_end());
+    }
+    format!("Server: {text}")
 }
+
+/// The most of a Gopher+ error reply's text [`plus_error_text`] keeps.
+const PLUS_ERROR_MAX: usize = 300;
 
 /// A CSO phone-book query (RFC 1436 type `2`): `query`, then `quit`, and
 /// the replies drawn one entry at a time.  A reply line is
@@ -1230,6 +1250,25 @@ fn fetch_file_as(url: &str, max: usize) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// **A Gopher+ error reply is shown by its start, not whole.**  The text
+    /// is the server's, up to a page's 512 KB (8 MB on a download), and every
+    /// line of it was printed with no key read.  The terminal caps the rows
+    /// too (`ai_error_lines`); this keeps the message itself short.
+    #[test]
+    fn test_a_long_plus_error_reply_is_cut() {
+        let lines: Vec<Vec<u8>> = (0..20_000).map(|i| format!("reason line {i}").into_bytes()).collect();
+        let t = plus_error_text(&lines);
+        assert!(t.starts_with("Server: reason line 0 reason line 1"), "{t}");
+        assert!(t.ends_with("..."), "{t}");
+        assert!(t.chars().count() <= "Server: ".len() + PLUS_ERROR_MAX + 3, "{} chars", t.chars().count());
+        // One huge line is cut the same way.
+        let one = vec![vec![b'x'; 600_000]];
+        assert!(plus_error_text(&one).chars().count() <= "Server: ".len() + PLUS_ERROR_MAX + 3);
+        // A short one is shown whole.
+        assert_eq!(plus_error_text(&[b"Not found".to_vec()]), "Server: Not found");
+        assert_eq!(plus_error_text(&[]), "The server refused the request.");
+    }
 
     /// Serve one connection: everything the client sent (read until it
     /// pauses), answered with `reply`.

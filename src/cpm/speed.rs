@@ -45,10 +45,11 @@
 //! Not a sleep per instruction, which no operating system's timer granularity
 //! could serve. The guest accrues cycles; those cycles *are* a duration at the
 //! chosen clock; and the pump sleeps whenever the guest has got ahead of the
-//! wall by more than [`SLACK`]. A governed guest is never napped by the idle
+//! wall by more than [`SLACK`]. A governed guest is not napped by the idle
 //! path as well: that nap, on top of the governor's own sleeps, measured about
-//! 3.2 MHz at a 4 MHz setting, so the pump naps only a guest with no governor
-//! (see [`Governor::behind`]).
+//! 3.2 MHz at a 4 MHz setting, so the pump naps only a guest with no governor,
+//! or one that has stopped for good, whose clock no longer moves (see
+//! [`Governor::behind`]).
 
 use std::time::Duration;
 

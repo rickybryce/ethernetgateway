@@ -239,6 +239,14 @@ impl Controller for Tarbell {
         (PORT_BASE..=PORT_TOP).contains(&port)
     }
 
+    /// The FD1771's status, track and sector registers and the WAIT port are
+    /// polls; only the data register (FBh) moves a byte.  Without this a
+    /// guest spinning on WAIT was never idle -- see
+    /// `Controller::is_status_poll`, which the DCDD alone had.
+    fn is_status_poll(&self, port: u8) -> bool {
+        port == PORT_WAIT || matches!(port, PORT_BASE..=PORT_TOP if port & 0x03 != 0x03)
+    }
+
     fn port_in(&mut self, port: u8) -> (u8, HostRequest) {
         if port == PORT_WAIT {
             return (self.wait_port(), HostRequest::None);

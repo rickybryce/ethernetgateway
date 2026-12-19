@@ -3054,7 +3054,9 @@ fn test_all_error_messages_fit_petscii() {
         "Invalid field number.",
         "Enter S, Q, H, N, P or field #.",
         "Enter S, Q, H, or a field #.",
-        "Already bookmarked (or full).",
+        "Already bookmarked.",
+        "Bookmarks are full.",
+        "Could not save the bookmark.",
         "No page to bookmark.",
         "No bookmarks saved.",
         "Could not delete it.",
@@ -17038,7 +17040,7 @@ fn test_every_bookmark_number_is_accepted() {
     let f = &f[..f.find("\n    }\n").expect("its end")];
     assert_eq!(f.matches("(1..=total).contains(&num)").count(), 2, "open or delete is limited again");
     assert!(!f.contains(".take(display_max)"), "the list is cut at the screen again");
-    assert!(f.contains("crate::webbrowser::remove_bookmark(num - 1) {"), "a failed delete says Deleted.");
+    assert!(f.contains("crate::webbrowser::remove_bookmark(&bookmarks[num - 1].url) {"), "a failed delete says Deleted.");
 }
 
 /// **A bridge that ends mid-command reads the rest of it.**  Left half-read,
@@ -17399,10 +17401,14 @@ fn script_peer(peer: tokio::io::DuplexStream, steps: Vec<(&'static str, &'static
                 Ok(n) => out.extend_from_slice(&buf[..n]),
             }
             while let Some((wait, keys)) = next {
-                // Folded: PETSCII swaps the case of what it draws.
-                let text = String::from_utf8_lossy(&out[from..]).to_ascii_lowercase();
-                let Some(at) = text.find(&wait.to_ascii_lowercase()) else { break };
-                from += at + wait.len();
+                // Folded: PETSCII swaps the case of what it draws.  Searched
+                // as bytes: a lossy text copy turns a PETSCII control byte
+                // (the clear, 0x93) into a 3-byte U+FFFD, so an offset found
+                // in it overran `out` at the second prompt of a C64 screen.
+                let hay = out[from..].to_ascii_lowercase();
+                let needle = wait.to_ascii_lowercase().into_bytes();
+                let Some(at) = hay.windows(needle.len()).position(|w| w == needle) else { break };
+                from += at + needle.len();
                 tokio::time::sleep(std::time::Duration::from_millis(150)).await;
                 let _ = wr.write_all(keys).await;
                 next = steps.next();
@@ -19507,4 +19513,130 @@ fn test_a_window_add_on_is_refused_only_without_a_screen() {
     let both = crate::addons::parse_manifest("b", "mode = both\ncommand = t.sh\ngui_command = w.sh\nterminals = ansi\n").unwrap();
     assert_eq!(TelnetSession::addon_refusal_on(TerminalType::Ansi, &both, 80, false), None);
     assert!(TelnetSession::addon_refusal_on(TerminalType::Petscii, &both, 40, true).is_some());
+}
+
+/// **On a slave, picking a console port that is relayed to the master does
+/// not wedge the session.**  The picker greys such a port but still returns
+/// it, and `gateway_serial_local` went on to `request_console_bridge`, whose
+/// reply never comes on a slave (the port runs the master-registration loop,
+/// not the local bridge): the session waited for good and its slot leaked.
+#[tokio::test]
+async fn test_a_slave_console_port_picked_at_the_serial_gateway_is_refused() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _cfg = crate::config::CONFIG_TEST_LOCK.lock().await;
+    config::update_config_values(&[
+        ("gateway_role", "slave"),
+        ("serial_a_mode", "console"),
+        ("serial_a_port", "/dev/ttyUSB0"),
+        ("serial_a_enabled", "true"),
+    ]);
+    let (mut s, mut peer) = make_test_session_with_peer(TerminalType::Ascii);
+    let driver = async {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 256];
+        let mut confirmed = false;
+        while !String::from_utf8_lossy(&seen).contains("Press any key") {
+            let n = peer.read(&mut buf).await.unwrap();
+            assert!(n > 0, "the session hung up before refusing the port");
+            seen.extend_from_slice(&buf[..n]);
+            // Without the guard the bridge asks to connect first: say yes, so
+            // the unguarded path really reaches the request that never returns.
+            if !confirmed && String::from_utf8_lossy(&seen).contains("(Y/N)") {
+                confirmed = true;
+                peer.write_all(b"y").await.unwrap();
+            }
+        }
+        peer.write_all(b"x").await.unwrap();
+        String::from_utf8_lossy(&seen).into_owned()
+    };
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(s.gateway_serial_local(crate::config::SerialPortId::A), driver)
+    })
+    .await;
+    config::update_config_values(&[
+        ("gateway_role", "standalone"),
+        ("serial_a_mode", "modem"),
+        ("serial_a_port", ""),
+        ("serial_a_enabled", "false"),
+    ]);
+    let (res, seen) = r.expect("the session waited on a console bridge that a slave never answers");
+    res.unwrap();
+    assert!(seen.contains("relayed to the"), "no reason given: {seen}");
+}
+
+/// **The SSH Gateway passes a raw caller's bytes through unchanged.**  Its
+/// CR LF / CR NUL fold is for an NVT caller's Enter; applied to an SSH, serial
+/// or BINARY telnet caller it ate the byte after every CR of an upload (`rz`
+/// on the remote), the same on every retry.  Driving it needs an SSH server,
+/// so the gate is pinned, bounded to `gateway_ssh`.
+#[test]
+fn test_the_ssh_gateway_folds_cr_only_for_an_nvt_caller() {
+    let src = include_str!("gateway.rs").replace("\r\n", "\n");
+    let at = src.find("async fn gateway_ssh(&mut self)").expect("gateway_ssh");
+    let rest = &src[at..];
+    let f = &rest[..rest[1..].find("\n    pub(").map(|n| n + 1).unwrap_or(rest.len())];
+    assert!(f.contains("let fold_cr = local_telnet && !self.neg_sent_do[OPT_BINARY as usize];"), "the gate");
+    assert_eq!(f.matches("normalize_gateway_input(").count(), 1, "a second, ungated fold");
+    let i = f.find("normalize_gateway_input(").unwrap();
+    assert!(f[..i].ends_with("} else if let Some(k) = "), "the fold is not behind `if !fold_cr`");
+    assert!(f[..i].contains("if !fold_cr {\n                                    send.push(k);"), "a raw caller's byte is not sent as is");
+    // The rule itself, for the NVT caller it still serves.
+    let mut cr = false;
+    let out: Vec<u8> = b"a\r\nb\r\0c".iter().filter_map(|&b| normalize_gateway_input(b, &mut cr)).collect();
+    assert_eq!(out, b"a\rb\rc");
+}
+
+/// **Forgetting a pinned key writes the file the way pinning one does.**  It
+/// took no lock (a pin saved meanwhile by another session was lost) and used
+/// a plain truncating write (a crash mid-write wiped every pin).  The file is
+/// a fixed path, so the rule is pinned in the source, bounded to each writer.
+#[test]
+fn test_both_host_key_writers_lock_and_write_atomically() {
+    let src = include_str!("mod.rs").replace("\r\n", "\n");
+    let body = |sig: &str| -> String {
+        let at = src.find(sig).unwrap_or_else(|| panic!("{sig} not found"));
+        let rest = &src[at..];
+        rest[..rest.find("\n}\n").expect("its end")].to_string()
+    };
+    for sig in ["pub(crate) fn forget_known_host(", "pub(crate) fn save_known_host("] {
+        let f = body(sig);
+        assert!(f.contains("let _guard = HOSTS_LOCK.lock()"), "{sig}: no lock");
+        assert!(f.contains("write_hosts_file(&"), "{sig}: not the atomic write");
+        assert!(!f.contains("std::fs::write("), "{sig}: a plain write");
+        assert!(!f.contains("static HOSTS_LOCK"), "{sig}: a lock of its own");
+    }
+    assert!(body("fn write_hosts_file(").contains("atomic_write(GATEWAY_HOSTS_FILE, content)?;"));
+}
+
+/// **A long Gopher+ error on the download screen fits the screen.**  Twelve
+/// rows are drawn before it and the error box adds three; the error itself
+/// was one `show_error` line of up to the file's 8 MB, then capped at the AI
+/// error's 11 rows, which still ran a C64 past 22.
+#[tokio::test]
+async fn test_a_long_gopher_download_error_fits_the_screen() {
+    let mut reply = b"--1\r\n".to_vec();
+    for i in 0..2000 {
+        reply.extend_from_slice(format!("the server explains at length, part {i}\r\n").as_bytes());
+    }
+    reply.extend_from_slice(b".\r\n");
+    let (port, _server) = serve_gopher_seq(vec![reply]);
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Petscii);
+    sess.color_enabled = false;
+    let screen = script_peer(peer, vec![("(Y/N)", b"y"), ("Press any key", b"x")]);
+    let url = format!("gopher://127.0.0.1:{port}/9/f%09%09+");
+    tokio::time::timeout(std::time::Duration::from_secs(20), sess.web_gopher_download(&url, "f.bin", &[]))
+        .await
+        .expect("the download screen hung")
+        .unwrap();
+    drop(sess);
+    // This screen is the first thing the session sends, so all of it is the
+    // one screen (the PETSCII clear byte is not valid UTF-8 and reads as
+    // U+FFFD, so it cannot be split on).
+    let shown = screen.await.unwrap();
+    // Folded: PETSCII swaps the case of what it draws.
+    let folded = shown.to_ascii_lowercase();
+    let error = folded.split("downloading...").nth(1).expect("the download was not tried");
+    assert!(error.contains("..."), "the error was not cut: {error:?}");
+    let rows = shown.split('\n').count();
+    assert!(rows <= 22, "{rows} rows: {shown:?}");
 }
