@@ -8191,15 +8191,20 @@ mod tests {
 
         // `stop` is told how long nothing has been taken, and progress
         // restarts that clock: a slow port taking a byte every 4 time-outs
-        // (~20 ms) is never 300 ms stuck; one that takes nothing soon is.
+        // (~20 ms) is never 1 s stuck, though the whole write takes ~2 s;
+        // one that takes nothing soon is 300 ms stuck.  The "not stuck"
+        // limit is 1 s, ~50x the gap, because a CI runner can pause for
+        // hundreds of ms (macOS did, against 300 ms); the runs last longer
+        // than it, so a clock that progress does not restart still fails.
         let stuck_300ms = |stuck: Duration| stuck >= Duration::from_millis(300);
+        let stuck_1s = |stuck: Duration| stuck >= Duration::from_secs(1);
         let mut slow = vec![Ok(0)];
         for _ in 0..100 {
             slow.extend([Err(TimedOut), Err(TimedOut), Err(TimedOut), Err(TimedOut), Ok(1)]);
         }
         let mut tty = ScriptedTty::new(slow);
-        write_all_patient(&mut tty, &data[..50], |_| None, stuck_300ms).expect("a slow port is not stuck");
-        assert_eq!(tty.got, &data[..50]);
+        write_all_patient(&mut tty, &data[..100], |_| None, stuck_1s).expect("a slow port is not stuck");
+        assert_eq!(tty.got, &data[..100]);
         let mut tty = ScriptedTty::new(vec![Ok(10), Err(TimedOut)]);
         let start = std::time::Instant::now();
         assert!(write_all_patient(&mut tty, &data, |_| None, stuck_300ms).is_err(), "a stuck port waited for ever");
@@ -8209,7 +8214,7 @@ mod tests {
         // output queue is draining (110 baud: Linux lets a write in only
         // under 256 queued bytes), is slow, not stuck.
         let mut steps = vec![Ok(10)];
-        steps.extend(std::iter::repeat_n(Err(TimedOut), 80)); // ~400 ms
+        steps.extend(std::iter::repeat_n(Err(TimedOut), 300)); // ~1.5 s
         steps.push(Ok(usize::MAX));
         let mut tty = ScriptedTty::new(steps);
         let draining = std::cell::Cell::new(10_000u32);
@@ -8217,7 +8222,7 @@ mod tests {
             draining.set(draining.get() - 1);
             Some(draining.get())
         };
-        write_all_patient(&mut tty, &data, queue, stuck_300ms).expect("a draining port is not stuck");
+        write_all_patient(&mut tty, &data, queue, stuck_1s).expect("a draining port is not stuck");
         assert_eq!(tty.got, data);
 
         // A real error ends it at once, without asking.

@@ -8991,7 +8991,9 @@ fn test_cr_nul_keeps_the_nvt_rule_without_doubling_cr_lf() {
     // The bridge: only for a raw caller, only to a telnet peer not sending
     // binary, writing what the encoder produced, with a timer for the NUL;
     // raw mode decided before any of it.
-    let src = include_str!("gateway.rs");
+    // LF-normalised: a Windows checkout has CRLF, and the 400-byte window
+    // below fell short of `crnul.cancel();` there.
+    let src = include_str!("gateway.rs").replace("\r\n", "\n");
     // A raw caller: SSH, serial, or telnet with BINARY agreed (`caller_raw`,
     // which can turn true mid-bridge); an NVT caller's own client keeps the rule.
     assert!(src.contains("let cr_nul = cfg.telnet_gateway_cr_nul;"));
