@@ -31,7 +31,11 @@ fi
 c1541 -format "xfer,01" d64 run/xfer.d64 >/dev/null 2>&1
 c1541 -attach run/xfer.d64 -write payloads/PUNTEST.SEQ "puntest,s" >/dev/null 2>&1
 
-DISPLAY=:0 nohup x64sc -warp -acia1 -acia1base 0xDE00 -acia1irq 1 -acia1mode 1 -myaciadev 0 \
+# `+sound`: no audio device.  When the sound server drops VICE's stream
+# (seen on 64, whose audio is busy with a capture-card loop), VICE opens a
+# "VICE Error" dialog; it takes the keyboard focus, so every keystroke the
+# harness sends -- Alt+W out of warp first -- goes to the dialog instead.
+DISPLAY=:0 nohup x64sc +sound -warp -acia1 -acia1base 0xDE00 -acia1irq 1 -acia1mode 1 -myaciadev 0 \
     "${RS[@]}" -remotemonitor -remotemonitoraddress ip4://127.0.0.1:29876 \
     -drive10type 1541 -10 "$HERE/run/xfer.d64" \
     -autostart "$HOME/Documents/NovaTerm/novaterm_9.6c.d64" > /tmp/vice.log 2>&1 &
