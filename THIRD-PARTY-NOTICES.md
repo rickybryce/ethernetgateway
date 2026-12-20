@@ -1315,9 +1315,9 @@ Used by:
 - [gl_generator 0.14.0](https://github.com/brendanzab/gl-rs/)
 - [khronos_api 3.1.0](https://github.com/brendanzab/gl-rs/)
 - [pageant 0.2.5](https://github.com/warp-tech/russh)
-- [russh-cryptovec 0.62.0](https://github.com/warp-tech/russh)
-- [russh-util 0.52.0](https://github.com/warp-tech/russh)
-- [russh 0.65.1](https://github.com/warp-tech/russh)
+- [russh-cryptovec 0.66.0](https://github.com/warp-tech/russh)
+- [russh-util 0.66.0](https://github.com/warp-tech/russh)
+- [russh 0.66.1](https://github.com/warp-tech/russh)
 - [spirv 0.4.0+sdk-1.4.341.0](https://github.com/gfx-rs/rspirv)
 
 ```
@@ -1402,7 +1402,7 @@ limitations under the License.
 ## BSD 3-Clause &quot;New&quot; or &quot;Revised&quot; License (BSD-3-Clause)
 
 Used by:
-- [iz80 0.5.1](https://github.com/ivanizag/iz80)
+- [iz80 0.5.2](https://github.com/ivanizag/iz80)
 
 ```
 BSD 3-Clause License
@@ -1618,7 +1618,7 @@ DEALINGS IN THE SOFTWARE.
 ## Boost Software License 1.0 (BSL-1.0)
 
 Used by:
-- [clipboard-win 5.4.1](https://github.com/DoumanAsh/clipboard-win)
+- [clipboard-win 5.5.0](https://github.com/DoumanAsh/clipboard-win)
 
 ```
 Boost Software License - Version 1.0 - August 17th, 2003
@@ -3835,7 +3835,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [rustls 0.23.46](https://github.com/rustls/rustls)
+- [rustls 0.23.49](https://github.com/rustls/rustls)
 
 ```
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -4091,7 +4091,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [sha1 0.11.0](https://github.com/RustCrypto/hashes)
-- [sha2 0.11.1](https://github.com/RustCrypto/hashes)
+- [sha2 0.11.3](https://github.com/RustCrypto/hashes)
 
 ```
 Copyright (c) 2016-2026 The RustCrypto Project Developers
@@ -4609,7 +4609,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [bytes 1.12.1](https://github.com/tokio-rs/bytes)
+- [bytes 1.12.2](https://github.com/tokio-rs/bytes)
 
 ```
 Copyright (c) 2018 Carl Lerche
@@ -5106,7 +5106,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [ecdsa 0.17.0](https://github.com/RustCrypto/signatures)
+- [ecdsa 0.17.1](https://github.com/RustCrypto/signatures)
 - [ed25519 3.0.0](https://github.com/RustCrypto/signatures)
 - [rfc6979 0.6.0](https://github.com/RustCrypto/signatures)
 - [signature 3.0.0](https://github.com/RustCrypto/traits)
@@ -5944,9 +5944,9 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [elliptic-curve 0.14.1](https://github.com/RustCrypto/traits)
+- [elliptic-curve 0.14.3](https://github.com/RustCrypto/traits)
 - [p256 0.14.0](https://github.com/RustCrypto/elliptic-curves)
-- [p521 0.14.0](https://github.com/RustCrypto/elliptic-curves)
+- [p521 0.14.1](https://github.com/RustCrypto/elliptic-curves)
 - [password-hash 0.6.1](https://github.com/RustCrypto/traits)
 
 ```
@@ -6081,7 +6081,6 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 Used by:
 - [pem-rfc7468 1.0.0](https://github.com/RustCrypto/formats)
-- [pkcs1 0.8.0-rc.4](https://github.com/RustCrypto/formats)
 
 ```
 Copyright (c) 2021-2025 The RustCrypto Project Developers
@@ -6155,14 +6154,15 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [argon2 0.6.0](https://github.com/RustCrypto/password-hashes)
-- [crypto-bigint 0.7.6](https://github.com/RustCrypto/crypto-bigint)
+- [crypto-bigint 0.7.11](https://github.com/RustCrypto/crypto-bigint)
 - [phc 0.6.1](https://github.com/RustCrypto/formats)
+- [pkcs1 0.8.0](https://github.com/RustCrypto/formats)
 - [pkcs5 0.8.1](https://github.com/RustCrypto/formats)
 - [scrypt 0.12.0](https://github.com/RustCrypto/password-hashes)
 - [sec1 0.8.1](https://github.com/RustCrypto/formats)
-- [spki 0.8.0](https://github.com/RustCrypto/formats)
-- [ssh-encoding 0.3.0](https://github.com/RustCrypto/SSH)
-- [ssh-key 0.7.0-rc.11](https://github.com/RustCrypto/SSH)
+- [spki 0.8.1](https://github.com/RustCrypto/formats)
+- [ssh-encoding 0.4.0-rc.2](https://github.com/RustCrypto/SSH)
+- [ssh-key 0.7.0-rc.13](https://github.com/RustCrypto/SSH)
 
 ```
 Copyright (c) 2021-2026 The RustCrypto Project Developers
@@ -6474,7 +6474,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [cpubits 0.1.1](https://github.com/RustCrypto/utils)
-- [ssh-cipher 0.3.0](https://github.com/RustCrypto/SSH)
+- [ssh-cipher 0.4.0-rc.0](https://github.com/RustCrypto/SSH)
 
 ```
 Copyright (c) 2023-2026 The RustCrypto Project Developers
@@ -6512,9 +6512,9 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 - [zbus 5.19.0](https://github.com/z-galaxy/zbus/)
 - [zbus_macros 5.19.0](https://github.com/z-galaxy/zbus/)
-- [zbus_names 4.3.4](https://github.com/z-galaxy/zbus/)
-- [zvariant 5.15.0](https://github.com/z-galaxy/zbus/)
-- [zvariant_derive 5.15.0](https://github.com/z-galaxy/zbus/)
+- [zbus_names 4.3.5](https://github.com/z-galaxy/zbus/)
+- [zvariant 5.15.1](https://github.com/z-galaxy/zbus/)
+- [zvariant_derive 5.15.1](https://github.com/z-galaxy/zbus/)
 
 ```
 Copyright (c) 2024 Zeeshan Ali Khan & zbus contributors
@@ -6550,6 +6550,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
+- [ml-dsa 0.1.3](https://github.com/RustCrypto/signatures)
 - [primefield 0.14.0](https://github.com/RustCrypto/elliptic-curves)
 
 ```
@@ -6587,7 +6588,7 @@ DEALINGS IN THE SOFTWARE.
 
 Used by:
 - [ml-kem 0.3.2](https://github.com/RustCrypto/KEMs)
-- [module-lattice 0.2.3](https://github.com/RustCrypto/KEMs)
+- [module-lattice 0.2.7](https://github.com/RustCrypto/KEMs)
 
 ```
 Copyright (c) 2024-2026 RustCrypto Developers
@@ -6617,7 +6618,7 @@ SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [ctutils 0.4.5](https://github.com/RustCrypto/utils)
+- [ctutils 0.4.8](https://github.com/RustCrypto/utils)
 
 ```
 Copyright (c) 2025-2026 The RustCrypto Project Developers
@@ -6726,6 +6727,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
+- [shake 0.1.0](https://github.com/RustCrypto/XOFs)
 - [sponge-cursor 0.1.0](https://github.com/RustCrypto/utils)
 
 ```
@@ -6956,7 +6958,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ## MIT License (MIT)
 
 Used by:
-- [rand 0.10.3](https://github.com/rust-random/rand)
+- [rand 0.10.5](https://github.com/rust-random/rand)
 - [rand 0.9.5](https://github.com/rust-random/rand)
 - [rand_chacha 0.9.0](https://github.com/rust-random/rand)
 - [rand_core 0.9.5](https://github.com/rust-random/rand)
@@ -6997,7 +6999,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [if-addrs 0.15.0](https://github.com/messense/if-addrs)
+- [if-addrs 0.16.0](https://github.com/messense/if-addrs)
 
 ```
 Copyright 2018 MaidSafe.net limited.
@@ -7155,7 +7157,7 @@ DEALINGS IN THE SOFTWARE.
 ## MIT License (MIT)
 
 Used by:
-- [ureq-proto 0.7.1](https://github.com/algesten/ureq-proto)
+- [ureq-proto 0.7.2](https://github.com/algesten/ureq-proto)
 
 ```
 Copyright 2022 Martin Algesten
@@ -7548,7 +7550,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ## MIT License (MIT)
 
 Used by:
-- [ureq 3.5.2](https://github.com/algesten/ureq)
+- [ureq 3.6.0](https://github.com/algesten/ureq)
 
 ```
 MIT License
@@ -7931,7 +7933,7 @@ Used by:
 - [accesskit 0.24.1](https://github.com/AccessKit/accesskit)
 - [block2 0.5.1](https://github.com/madsmtm/objc2)
 - [block2 0.6.2](https://github.com/madsmtm/objc2)
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
+- [chrono 0.4.46](https://github.com/chronotope/chrono)
 - [delegate 0.13.5](https://github.com/kobzol/rust-delegate)
 - [dispatch2 0.3.1](https://github.com/madsmtm/objc2)
 - [dispatch 0.2.0](http://github.com/SSheldon/rust-dispatch)
@@ -8034,7 +8036,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ## MIT License (MIT)
 
 Used by:
-- [tokio 1.54.1](https://github.com/tokio-rs/tokio)
+- [tokio 1.54.2](https://github.com/tokio-rs/tokio)
 
 ```
 MIT License
@@ -8269,7 +8271,7 @@ SOFTWARE.
 
 Used by:
 - [async-recursion 1.1.1](https://github.com/dcchut/async-recursion)
-- [rsa 0.10.0-rc.18](https://github.com/RustCrypto/RSA)
+- [rsa 0.10.0](https://github.com/RustCrypto/RSA)
 - [rustc-hash 2.1.3](https://github.com/rust-lang/rustc-hash)
 
 ```
@@ -8321,20 +8323,19 @@ Used by:
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
 - [ordered-stream 0.2.0](https://github.com/danieldg/ordered-stream)
 - [parking 2.2.1](https://github.com/smol-rs/parking)
-- [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
+- [pin-project-lite 0.2.19](https://github.com/taiki-e/pin-project-lite)
 - [polling 3.11.0](https://github.com/smol-rs/polling)
 - [proc-macro-crate 3.5.0](https://github.com/bkchr/proc-macro-crate)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rustc-hash 1.1.0](https://github.com/rust-lang-nursery/rustc-hash)
 - [rustix 0.38.44](https://github.com/bytecodealliance/rustix)
-- [rustix 1.1.4](https://github.com/bytecodealliance/rustix)
-- [rustversion 1.0.23](https://github.com/dtolnay/rustversion)
+- [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [semver 1.0.28](https://github.com/dtolnay/semver)
-- [serde 1.0.229](https://github.com/serde-rs/serde)
-- [serde_core 1.0.229](https://github.com/serde-rs/serde)
-- [serde_derive 1.0.229](https://github.com/serde-rs/serde)
-- [serde_json 1.0.154](https://github.com/serde-rs/json)
+- [serde 1.0.230](https://github.com/serde-rs/serde)
+- [serde_core 1.0.230](https://github.com/serde-rs/serde)
+- [serde_derive 1.0.230](https://github.com/serde-rs/serde)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [serde_repr 0.1.21](https://github.com/dtolnay/serde-repr)
 - [smol_str 0.2.2](https://github.com/rust-analyzer/smol_str)
 - [syn 2.0.119](https://github.com/dtolnay/syn)
@@ -9094,37 +9095,6 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-```
-
----
-
-## MIT License (MIT)
-
-Used by:
-- [generic-array 1.4.5](https://github.com/fizyk20/generic-array.git)
-
-```
-The MIT License (MIT)
-
-Copyright (c) 2015 Bartłomiej Kamiński
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
 ```
 
 ---

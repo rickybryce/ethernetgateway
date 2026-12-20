@@ -7,8 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Web browser: `telnet://` addresses.** A typed `telnet://host:port`, or
+  `telnet://name@host` with a name to log in as, opens the TELNET SESSION
+  screen a Gopher telnet item opens, then the Telnet Gateway after
+  `Connect? (Y/N)`. `telnet://host 6400`, with the port after a space as BBS
+  lists write it, works too. A password written in the address is neither
+  used nor shown, and LAN addresses are refused here as they are for a page.
+
 ### Fixed
 
+- **Serial ports:** a paste, a long Kermit packet or anything else sent faster
+  than the line carries no longer closes the console or Kermit bridge. Linux
+  holds a write back while the port drains, and the gateway took that pause
+  for a dead port. It now waits as long as the port keeps sending. Measured
+  byte-exact from 9600 to 230400 baud, both directions, with no flow
+  control.
+- **Web browser:** typed words with a dot in them (`rust 1.92 release notes`)
+  are a search; they were refused as an address. An `ftp://`, `gemini://`,
+  `mailto:` or other address the browser cannot open is named as such; it was
+  given `https://` in front, which could land on an unrelated site. The
+  browser names itself `EthernetGateway/<version> (text-mode browser;
+  compatible; Lynx)`, so sites that serve text browsers by name (text.npr.org)
+  let it in.
+- **Punter receive:** a final block or type block that arrives late, and that
+  CCGMS therefore sends again, is acknowledged. The copy was taken for noise:
+  about 40 seconds of waiting after the data, or a failed upload after the type
+  block. This holds on a slow line, and when the block holds an ESC.
+- **RING screen:** a caller's telnet option requests are answered as the
+  gateways answer them (RFC 1143). **Add-ons:** an SSH, serial or BINARY
+  caller's bytes arrive as sent; only a plain telnet caller's Enter is folded.
+- **Desktop window on Linux:** the taskbar shows the gateway's logo, not
+  another program's icon. The Linux download includes a desktop entry and
+  the logo for it.
 - **Serial Gateway on a slave:** picking a console port relayed to the master
   says so. It waited for good on a reply that never comes on a slave, held its
   session slot, and left the port "busy" for everyone after.
