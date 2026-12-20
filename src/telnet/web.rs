@@ -440,10 +440,18 @@ impl TelnetSession {
             self.web_gopher_telnet(&host, port, &login, false, &[]).await?;
             return Ok(false);
         }
-        // A typed `ftp://` or `mailto:` (a page's own such links are never
-        // numbered): named, not fetched as some other address.
+        // A typed `ftp://` or `mailto:` -- or a gopher `h` item's `URL:`
+        // link to one, the only page link that is numbered: named, not
+        // fetched as some other address.  A telnet address that did not
+        // parse is said to be one, not refused as a kind that opens.
         if let Some(scheme) = crate::webbrowser::unsupported_scheme(url) {
-            let scheme: String = scheme.chars().take(16).collect();
+            if matches!(scheme.as_str(), "telnet://" | "telnet:") {
+                self.show_error_lines(&["That telnet address is incomplete.", "Write it telnet://host:port"]).await?;
+                return Ok(false);
+            }
+            // 15: the longest line is then 39 columns, which a C64 draws
+            // without wrapping into a blank row.
+            let scheme: String = scheme.chars().take(15).collect();
             let first = format!("Can't open {scheme} addresses.");
             self.show_error_lines(&[&first, "Only http, https, gopher, telnet."]).await?;
             return Ok(false);
@@ -653,7 +661,11 @@ impl TelnetSession {
         self.send_line(&sep).await?;
         self.send_line("").await?;
         // Host and login are the menu's: shown as internet text is.
-        let shown = crate::aichat::display_for_terminal(&format!("{host}:{port}"));
+        // An IPv6 host in brackets, as an address with a port is written --
+        // once: a gopher item's host may arrive bracketed already.
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let shown = if bare.contains(':') { format!("[{bare}]:{port}") } else { format!("{bare}:{port}") };
+        let shown = crate::aichat::display_for_terminal(&shown);
         let at = crate::webbrowser::truncate_to_width(&self.web_text(&shown), 30);
         self.send_line(&format!("  Host: {}", self.amber(&at))).await?;
         if !login.trim().is_empty() {

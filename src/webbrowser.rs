@@ -2136,11 +2136,17 @@ pub(crate) fn normalize_url(input: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("gopher://") {
         return trimmed.to_string();
     }
+    // A telnet address, `telnet://bbs.example.org 6400` too: its space makes
+    // it no search (`typed_telnet`).
+    if typed_telnet(trimmed).is_some() {
+        return trimmed.to_string();
+    }
     // An address of a kind the browser cannot open stays as typed, for the
-    // fetch to name and refuse (`unsupported_scheme`).  Prefixed, `ftp://h.x`
+    // fetch to name and refuse (`unsupported_scheme`).  Words never are one:
+    // `news: commodore 64 sale` is the search below.  Prefixed, `ftp://h.x`
     // was `https://ftp://h.x`: a host called `ftp`, which a resolver's search
     // domain may well answer -- measured 2026-12-20, a certificate error.
-    if unsupported_scheme(trimmed).is_some() {
+    if !trimmed.contains(char::is_whitespace) && unsupported_scheme(trimmed).is_some() {
         return trimmed.to_string();
     }
     // A search: no dots, or words.  An address has no space in it, and
@@ -2172,6 +2178,9 @@ pub(crate) fn normalize_url(input: &str) -> String {
 /// A scheme is a name (RFC 3986: a letter, then letters, digits, `+`, `-`,
 /// `.`) and a colon, followed by `//` or one of the schemes written without
 /// slashes.  `example.com:8080` and `localhost:8080` are a host and a port.
+/// (Typed words are a search before this is asked -- `normalize_url` -- so
+/// `news: commodore 64 sale` is never named here.  A page's link may hold a
+/// space, `mailto:A Name <a@b.c>`, and is named all the same.)
 pub(crate) fn unsupported_scheme(input: &str) -> Option<String> {
     let t = input.trim();
     let (name, rest) = t.split_once(':')?;
@@ -2189,7 +2198,7 @@ pub(crate) fn unsupported_scheme(input: &str) -> Option<String> {
     }
     let slashless = matches!(
         name.as_str(),
-        "mailto" | "tel" | "sms" | "news" | "javascript" | "data" | "about" | "magnet" | "file"
+        "mailto" | "tel" | "sms" | "news" | "javascript" | "data" | "about" | "magnet" | "file" | "telnet"
     );
     slashless.then(|| format!("{name}:"))
 }
@@ -2198,17 +2207,42 @@ pub(crate) fn unsupported_scheme(input: &str) -> Option<String> {
 /// (23 if none), and the name to log in as, if one is given.  A password in
 /// it is not kept -- the browser hands the session to the telnet gateway,
 /// as it does a gopher telnet item, and the host asks for one there.
+///
+/// BBS lists write the port after a space -- `telnet://bbs.example.org 6400`
+/// -- and that is read as `host:port`.  One number, after an address that
+/// has no port of its own; any other words make it a search.
 pub(crate) fn typed_telnet(input: &str) -> Option<(String, u16, String)> {
     let t = input.trim();
     if !t.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("telnet://")) {
         return None;
     }
+    let joined;
+    let mut typed_port = None;
+    let t = match t.split_whitespace().collect::<Vec<_>>()[..] {
+        [one] => one,
+        // An address with a port already ("h:23 6400") does not parse joined.
+        [addr, port] if port.bytes().all(|b| b.is_ascii_digit()) => {
+            typed_port = Some(port.parse::<u16>().ok()?);
+            joined = format!("{}:{port}", addr.trim_end_matches('/'));
+            joined.as_str()
+        }
+        _ => return None,
+    };
     let u = url::Url::parse(t).ok()?;
+    // The number joined on must be what the parse took as the port: after a
+    // path (`h/x 6400` -> `h/x:6400`) it is part of the path, and the port
+    // would quietly be 23 (review R8).  Compared as numbers, so `0023` is 23;
+    // telnet has no default port to the url crate, so a typed 23 is kept.
+    if typed_port.is_some() && u.port() != typed_port {
+        return None;
+    }
     let host = u.host_str().filter(|h| !h.is_empty())?;
     // An IPv6 literal comes back bracketed; the dial wants it bare.
     let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
     let login = String::from_utf8_lossy(&decode_selector(u.username())).into_owned();
-    Some((host, u.port().unwrap_or(23), login))
+    // Port 0 is no port: nothing listens there to dial.
+    let port = u.port().unwrap_or(23);
+    (port != 0).then_some((host, port, login))
 }
 
 /// What the browser calls itself.  "compatible; Lynx": some sites serve text
@@ -4499,6 +4533,10 @@ mod tests {
             "https://lite.duckduckgo.com/lite/?q=rust+1.92+release+notes"
         );
         assert_eq!(normalize_url("c64 vs. amiga"), "https://lite.duckduckgo.com/lite/?q=c64+vs.+amiga");
+        // Words that start like a scheme are still words (review R6).
+        assert_eq!(normalize_url("news: commodore 64 sale"), "https://lite.duckduckgo.com/lite/?q=news%3A+commodore+64+sale");
+        assert_eq!(normalize_url("Data: recovery for 1541 disks"), "https://lite.duckduckgo.com/lite/?q=Data%3A+recovery+for+1541+disks");
+        assert_eq!(normalize_url("ftp:// tutorial"), "https://lite.duckduckgo.com/lite/?q=ftp%3A%2F%2F+tutorial");
         assert_eq!(normalize_url("  telnetbible.com  "), "https://telnetbible.com");
         assert_eq!(normalize_url("example.com/page?q=1.5"), "https://example.com/page?q=1.5");
     }
@@ -4514,6 +4552,7 @@ mod tests {
             ("Gemini://gem.sdf.org", "gemini://"),
             ("mailto:someone@example.com", "mailto:"),
             (" file:///etc/passwd", "file://"),
+            ("telnet:bbs.example.org", "telnet:"),
         ] {
             assert_eq!(unsupported_scheme(typed).as_deref(), Some(scheme), "{typed}");
             assert_eq!(normalize_url(typed), typed.trim(), "{typed} is kept as typed");
@@ -4531,6 +4570,10 @@ mod tests {
             assert_eq!(unsupported_scheme(typed), None, "{typed}");
         }
         assert_eq!(normalize_url("example.com:8080"), "https://example.com:8080");
+        // A page's link may hold a space and is still named (review R7): only
+        // typed words are a search, and `normalize_url` decides that.
+        assert_eq!(unsupported_scheme("mailto:Ricky Bryce <r@x.example>").as_deref(), Some("mailto:"));
+        assert_eq!(unsupported_scheme("telnets://bbs.example.org:992").as_deref(), Some("telnets://"));
     }
 
     /// A typed telnet address is a host, a port (23 by default) and a name to
@@ -4543,7 +4586,24 @@ mod tests {
         assert_eq!(t("telnet://guest:secret@h.example:2323"), Some(("h.example".into(), 2323, "guest".into())));
         assert_eq!(t("telnet://sys%20op@h.example"), Some(("h.example".into(), 23, "sys op".into())));
         assert_eq!(t("telnet://[2001:db8::1]:23"), Some(("2001:db8::1".into(), 23, "".into())));
-        for not in ["telnet://", "telnet:h.example", "http://h.example", "ftp://h.example", "telnetbible.com"] {
+        // The port after a space, as BBS lists write it.
+        assert_eq!(t("telnet://bbs.example.org 6400"), Some(("bbs.example.org".into(), 6400, "".into())));
+        assert_eq!(t(" telnet://guest@bbs.example.org/  6400 "), Some(("bbs.example.org".into(), 6400, "guest".into())));
+        assert_eq!(t("telnet://[2001:db8::1] 2323"), Some(("2001:db8::1".into(), 2323, "".into())));
+        // Telnet's own port, written out, and with zeros in front.
+        assert_eq!(t("telnet://bbs.example.org 23"), Some(("bbs.example.org".into(), 23, "".into())));
+        assert_eq!(t("telnet://bbs.example.org 0023"), Some(("bbs.example.org".into(), 23, "".into())));
+        assert_eq!(normalize_url("telnet://bbs.example.org 6400"), "telnet://bbs.example.org 6400");
+        for not in ["telnet://bbs.example.org six", "telnet://bbs.example.org 6400 x", "telnet://bbs.example.org:23 6400",
+                    "telnet://bbs.example.org 99999", "telnet://bbs.example.org 0", "telnet://bbs.example.org -1",
+                    // A number after a path is not the port (review R8) ...
+                    "telnet://bbs.example.org/x 6400", "telnet://bbs.example.org?x 6400", "telnet://bbs.example.org#x 6400",
+                    // ... and only a number joins: this would be a login at another host.
+                    "telnet://bbs.example.org @evil.example"] {
+            assert_eq!(t(not), None, "{not}");
+        }
+        assert!(normalize_url("telnet://bbs.example.org six").starts_with("https://lite.duckduckgo.com/"));
+        for not in ["telnet://", "telnet:h.example", "telnet://h.example:0", "telnet://guest@", "http://h.example", "ftp://h.example", "telnetbible.com"] {
             assert_eq!(t(not), None, "{not}");
         }
         let all = format!("{:?}", t("telnet://guest:secret@h.example"));

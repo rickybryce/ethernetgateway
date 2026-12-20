@@ -17987,10 +17987,18 @@ async fn test_a_download_falls_back_to_its_alternate() {
 /// page, no history, the reader told which kinds open.  It fits a C64.
 #[tokio::test]
 async fn test_a_typed_ftp_address_is_named_not_fetched() {
-    for (typed, named) in [
-        (&b"ftp://ftp.example.com\r"[..], "Can't open ftp:// addresses."),
-        (&b"mailto:someone@example.com\r"[..], "Can't open mailto: addresses."),
-        (&b"averyveryverylongscheme://x.y\r"[..], "Can't open averyveryverylon addresses."),
+    const KINDS: &str = "Only http, https, gopher, telnet.";
+    const TELNET: &str = "Write it telnet://host:port";
+    for (typed, first, second) in [
+        (&b"ftp://ftp.example.com\r"[..], "Can't open ftp:// addresses.", KINDS),
+        (&b"mailto:someone@example.com\r"[..], "Can't open mailto: addresses.", KINDS),
+        (&b"averyveryverylongscheme://x.y\r"[..], "Can't open averyveryverylo addresses.", KINDS),
+        // TLS telnet is not telnet: not told to write it as one (review R7).
+        (&b"telnets://bbs.example.org:992\r"[..], "Can't open telnets:// addresses.", KINDS),
+        // A telnet address that does not parse is said to be one (review R6).
+        (&b"telnet://\r"[..], "That telnet address is incomplete.", TELNET),
+        (&b"telnet:bbs.example.org\r"[..], "That telnet address is incomplete.", TELNET),
+        (&b"telnet://bbs.example.org:0\r"[..], "That telnet address is incomplete.", TELNET),
     ] {
         let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
         sess.color_enabled = false;
@@ -18000,12 +18008,13 @@ async fn test_a_typed_ftp_address_is_named_not_fetched() {
         assert!(sess.web_history.is_empty());
         drop(sess);
         let shown = screen.await.unwrap();
-        assert!(shown.contains(named), "{shown}");
-        assert!(shown.contains("Only http, https, gopher, telnet."), "{shown}");
-        assert!(!shown.contains("Loading"), "nothing fetched: {shown}");
-        // The message, as a C64 shows it too: two-space indent, 40 columns.
-        for line in shown.lines().filter(|l| l.contains("Can't open") || l.contains("Only http")) {
-            assert!(line.trim_end().chars().count() <= 40, "fits 40 columns: {line:?}");
+        assert!(shown.contains(first), "{shown}");
+        assert!(shown.contains(second), "{shown}");
+        assert!(!shown.contains("Loading") && !shown.contains("TELNET SESSION"), "nothing fetched or dialled: {shown}");
+        // The message, as a C64 shows it too: two-space indent, and 39
+        // columns at most -- a full 40th wraps into a blank row.
+        for line in shown.lines().filter(|l| l.contains(first) || l.contains(second)) {
+            assert!(line.trim_end().chars().count() <= 39, "fits a C64 row: {line:?}");
         }
     }
 }
@@ -18029,6 +18038,34 @@ async fn test_a_typed_telnet_address_is_offered_to_the_telnet_gateway() {
     let drawn = &shown[shown.find("TELNET SESSION").unwrap()..];
     assert!(!drawn.contains("pw@") && !drawn.contains(":pw"), "no password shown: {drawn}");
     assert!(!shown.contains("Connecting") && !shown.contains("Loading"), "nothing dialled or fetched: {shown}");
+
+    // The port after a space, as BBS lists write it.
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
+    sess.color_enabled = false;
+    let screen = script_peer(peer, vec![("URL/Search", b"telnet://bbs.example.invalid 6400\r"), ("(Y/N)", b"n")]);
+    tokio::time::timeout(std::time::Duration::from_secs(20), sess.web_prompt_url()).await.expect("hung").unwrap();
+    drop(sess);
+    let shown = screen.await.unwrap();
+    assert!(shown.contains("Host: bbs.example.invalid:6400"), "{shown}");
+
+    // An IPv6 host is shown in brackets, so its port reads as one (review R6).
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
+    sess.color_enabled = false;
+    let screen = script_peer(peer, vec![("URL/Search", b"telnet://[2001:db8::1]:2323\r"), ("(Y/N)", b"n")]);
+    tokio::time::timeout(std::time::Duration::from_secs(20), sess.web_prompt_url()).await.expect("hung").unwrap();
+    drop(sess);
+    let shown = screen.await.unwrap();
+    assert!(shown.contains("Host: [2001:db8::1]:2323"), "{shown}");
+
+    // A gopher telnet item's host arrives bracketed: shown with one pair (R7).
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
+    sess.color_enabled = false;
+    let screen = script_peer(peer, vec![("(Y/N)", b"n")]);
+    tokio::time::timeout(std::time::Duration::from_secs(20), sess.web_gopher_telnet("[2001:db8::1]", 2323, "", false, &[]))
+        .await.expect("hung").unwrap();
+    drop(sess);
+    let shown = screen.await.unwrap();
+    assert!(shown.contains("Host: [2001:db8::1]:2323") && !shown.contains("[["), "{shown}");
 }
 
 /// A gopher URL typed at the URL prompt reaches its server as typed, UTF-8
