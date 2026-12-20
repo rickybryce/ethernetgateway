@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3] - 2026-12-20
+
 ### Added
 
 - **Web browser: `telnet://` addresses.** A typed `telnet://host:port`, or
@@ -9200,7 +9202,8 @@ Otherwise the gateway will create fresh files and SSH clients will see a
 - Windows build fix for `GetDiskFreeSpaceExW`.
 - S-register persistence via `AT&W`.
 
-[Unreleased]: https://github.com/rickybryce/ethernetgateway/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/rickybryce/ethernetgateway/compare/v1.1.3...HEAD
+[1.1.3]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.3
 [1.1.2]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.2
 [1.1.1]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.1
 [1.1.0]: https://github.com/rickybryce/ethernetgateway/releases/tag/v1.1.0
