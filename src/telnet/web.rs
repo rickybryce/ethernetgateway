@@ -433,12 +433,19 @@ impl TelnetSession {
     pub(in crate::telnet) async fn web_fetch_page(&mut self, url: &str, push_history: bool) -> Result<bool, std::io::Error> {
         // Only the fetch of the link they came with tries them.
         let mut alternates = std::mem::take(&mut self.web_next_alternates);
+        // A typed `telnet://`: handed to the telnet gateway, as a gopher
+        // telnet item is -- the same screen, the same Y/N, the same check
+        // of the address.
+        if let Some((host, port, login)) = crate::webbrowser::typed_telnet(url) {
+            self.web_gopher_telnet(&host, port, &login, false, &[]).await?;
+            return Ok(false);
+        }
         // A typed `ftp://` or `mailto:` (a page's own such links are never
         // numbered): named, not fetched as some other address.
         if let Some(scheme) = crate::webbrowser::unsupported_scheme(url) {
             let scheme: String = scheme.chars().take(16).collect();
             let first = format!("Can't open {scheme} addresses.");
-            self.show_error_lines(&[&first, "Only http, https and gopher open."]).await?;
+            self.show_error_lines(&[&first, "Only http, https, gopher, telnet."]).await?;
             return Ok(false);
         }
         // Gopher search URLs need a query term before fetching

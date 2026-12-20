@@ -2165,7 +2165,9 @@ pub(crate) fn normalize_url(input: &str) -> String {
 }
 
 /// The kind of address typed, as it is written -- `ftp://`, `mailto:` --
-/// when the browser cannot open it: it reads `http`, `https` and `gopher`.
+/// when the browser cannot read it as a page: it reads `http`, `https` and
+/// `gopher`.  (`telnet://` is one of these, and is handed to the telnet
+/// gateway before this is asked: `typed_telnet`.)
 ///
 /// A scheme is a name (RFC 3986: a letter, then letters, digits, `+`, `-`,
 /// `.`) and a colon, followed by `//` or one of the schemes written without
@@ -2190,6 +2192,23 @@ pub(crate) fn unsupported_scheme(input: &str) -> Option<String> {
         "mailto" | "tel" | "sms" | "news" | "javascript" | "data" | "about" | "magnet" | "file"
     );
     slashless.then(|| format!("{name}:"))
+}
+
+/// A typed `telnet://[user@]host[:port][/]` (RFC 4248): the host, the port
+/// (23 if none), and the name to log in as, if one is given.  A password in
+/// it is not kept -- the browser hands the session to the telnet gateway,
+/// as it does a gopher telnet item, and the host asks for one there.
+pub(crate) fn typed_telnet(input: &str) -> Option<(String, u16, String)> {
+    let t = input.trim();
+    if !t.get(..9).is_some_and(|s| s.eq_ignore_ascii_case("telnet://")) {
+        return None;
+    }
+    let u = url::Url::parse(t).ok()?;
+    let host = u.host_str().filter(|h| !h.is_empty())?;
+    // An IPv6 literal comes back bracketed; the dial wants it bare.
+    let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let login = String::from_utf8_lossy(&decode_selector(u.username())).into_owned();
+    Some((host, u.port().unwrap_or(23), login))
 }
 
 /// What the browser calls itself.  "compatible; Lynx": some sites serve text
@@ -4512,6 +4531,23 @@ mod tests {
             assert_eq!(unsupported_scheme(typed), None, "{typed}");
         }
         assert_eq!(normalize_url("example.com:8080"), "https://example.com:8080");
+    }
+
+    /// A typed telnet address is a host, a port (23 by default) and a name to
+    /// log in as -- never a password, which stays out of every field.
+    #[test]
+    fn test_a_typed_telnet_address_is_a_host_port_and_login() {
+        let t = |s: &str| typed_telnet(s);
+        assert_eq!(t("telnet://telnetbible.com"), Some(("telnetbible.com".into(), 23, "".into())));
+        assert_eq!(t(" TELNET://bbs.example.org:6400/ "), Some(("bbs.example.org".into(), 6400, "".into())));
+        assert_eq!(t("telnet://guest:secret@h.example:2323"), Some(("h.example".into(), 2323, "guest".into())));
+        assert_eq!(t("telnet://sys%20op@h.example"), Some(("h.example".into(), 23, "sys op".into())));
+        assert_eq!(t("telnet://[2001:db8::1]:23"), Some(("2001:db8::1".into(), 23, "".into())));
+        for not in ["telnet://", "telnet:h.example", "http://h.example", "ftp://h.example", "telnetbible.com"] {
+            assert_eq!(t(not), None, "{not}");
+        }
+        let all = format!("{:?}", t("telnet://guest:secret@h.example"));
+        assert!(!all.contains("secret"), "{all}");
     }
 
     /// Text-browser sites let a browser in by name (text.npr.org: Lynx yes,

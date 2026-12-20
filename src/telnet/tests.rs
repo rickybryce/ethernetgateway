@@ -18001,13 +18001,34 @@ async fn test_a_typed_ftp_address_is_named_not_fetched() {
         drop(sess);
         let shown = screen.await.unwrap();
         assert!(shown.contains(named), "{shown}");
-        assert!(shown.contains("Only http, https and gopher open."), "{shown}");
+        assert!(shown.contains("Only http, https, gopher, telnet."), "{shown}");
         assert!(!shown.contains("Loading"), "nothing fetched: {shown}");
         // The message, as a C64 shows it too: two-space indent, 40 columns.
         for line in shown.lines().filter(|l| l.contains("Can't open") || l.contains("Only http")) {
             assert!(line.trim_end().chars().count() <= 40, "fits 40 columns: {line:?}");
         }
     }
+}
+
+/// A typed telnet address goes to the telnet gateway's own screen -- host,
+/// port and login shown, asked before anything is dialled -- and N dials
+/// nothing.  Never fetched as a page.
+#[tokio::test]
+async fn test_a_typed_telnet_address_is_offered_to_the_telnet_gateway() {
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
+    sess.color_enabled = false;
+    let screen = script_peer(peer, vec![("URL/Search", b"telnet://sysop:pw@bbs.example.invalid:6400\r"), ("(Y/N)", b"n")]);
+    tokio::time::timeout(std::time::Duration::from_secs(20), sess.web_prompt_url()).await.expect("hung").unwrap();
+    assert_eq!(sess.web_url, None);
+    drop(sess);
+    let shown = screen.await.unwrap();
+    assert!(shown.contains("TELNET SESSION"), "{shown}");
+    assert!(shown.contains("Host: bbs.example.invalid:6400"), "{shown}");
+    assert!(shown.contains("Log in as: sysop"), "{shown}");
+    // The typed line echoes as typed; the screen drawn after it shows no password.
+    let drawn = &shown[shown.find("TELNET SESSION").unwrap()..];
+    assert!(!drawn.contains("pw@") && !drawn.contains(":pw"), "no password shown: {drawn}");
+    assert!(!shown.contains("Connecting") && !shown.contains("Loading"), "nothing dialled or fetched: {shown}");
 }
 
 /// A gopher URL typed at the URL prompt reaches its server as typed, UTF-8
