@@ -6019,7 +6019,7 @@ again without it, so a model this gateway has never heard of still answers.
 <h1 id="ch13">13. Web Browser</h1>
 
 <p>
-The text-mode browser renders HTML as plain text with numbered link markers.
+The text-mode browser renders HTML as plain text with numbered link markers.  It names itself to web sites as <code>EthernetGateway/</code><em>version</em> <code>(text-mode browser; compatible; Lynx)</code>: some sites serve text browsers by name and turn away any other, and this way they serve it as they would Lynx.
 It works on all terminal types, including 40-column PETSCII.
 </p>
 
@@ -6035,7 +6035,8 @@ press Enter to open it.  Or type somewhere else &mdash; a URL or a search
 
 <ul>
     <li>A URL without a scheme — <code>example.com</code> — gets <code>https://</code> prepended automatically.</li>
-    <li>Text without dots is treated as a search query and sent to DuckDuckGo.</li>
+    <li>Text without dots, or with a space in it, is treated as a search query and sent to DuckDuckGo: <code>rust 1.92 release notes</code> is a search, <code>telnetbible.com</code> an address.</li>
+    <li>The browser opens <code>http://</code>, <code>https://</code> and <code>gopher://</code> addresses.  Another kind typed at the prompt &mdash; <code>ftp://</code>, <code>telnet://</code>, <code>mailto:</code> &mdash; is named on the screen and not opened.  (Such links on a page are not numbered.)</li>
     <li>A <code>gopher://</code> URL uses the Gopher protocol.  Its selector is percent-encoded, as the standard (RFC 4266) writes it: <code>gopher://host/0/my%20file</code> asks for <code>my file</code>.  An HTML page a Gopher server holds (an <code>h</code> item) is drawn as a web page, and its links stay on that server: <code>/about.html</code> is the selector <code>/about.html</code>, a link ending in <code>/</code> opens a menu, an HTML file, a name with no extension, or a link with a query (<code>search.cgi?q=c64</code>) opens as another page, and other files open as text.</li>
 </ul>
 

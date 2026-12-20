@@ -17983,6 +17983,33 @@ async fn test_a_download_falls_back_to_its_alternate() {
     assert!(shown.contains("From a copy: 127.0.0.1"), "{shown}");
 }
 
+/// A typed address the browser cannot open is named and not fetched: no
+/// page, no history, the reader told which kinds open.  It fits a C64.
+#[tokio::test]
+async fn test_a_typed_ftp_address_is_named_not_fetched() {
+    for (typed, named) in [
+        (&b"ftp://ftp.example.com\r"[..], "Can't open ftp:// addresses."),
+        (&b"mailto:someone@example.com\r"[..], "Can't open mailto: addresses."),
+        (&b"averyveryverylongscheme://x.y\r"[..], "Can't open averyveryverylon addresses."),
+    ] {
+        let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
+        sess.color_enabled = false;
+        let screen = script_peer(peer, vec![("URL/Search", typed), ("Press any key", b"x")]);
+        tokio::time::timeout(std::time::Duration::from_secs(20), sess.web_prompt_url()).await.expect("hung").unwrap();
+        assert_eq!(sess.web_url, None);
+        assert!(sess.web_history.is_empty());
+        drop(sess);
+        let shown = screen.await.unwrap();
+        assert!(shown.contains(named), "{shown}");
+        assert!(shown.contains("Only http, https and gopher open."), "{shown}");
+        assert!(!shown.contains("Loading"), "nothing fetched: {shown}");
+        // The message, as a C64 shows it too: two-space indent, 40 columns.
+        for line in shown.lines().filter(|l| l.contains("Can't open") || l.contains("Only http")) {
+            assert!(line.trim_end().chars().count() <= 40, "fits 40 columns: {line:?}");
+        }
+    }
+}
+
 /// A gopher URL typed at the URL prompt reaches its server as typed, UTF-8
 /// or Latin-1 (RFC 4266: octets).
 #[tokio::test]

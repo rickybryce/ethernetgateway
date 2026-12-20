@@ -780,7 +780,7 @@ fn fetch_and_render_from(
         }
         let resp = match agent
             .get(&current)
-            .header("User-Agent", "EthernetGateway/1.0 (text-mode browser)")
+            .header("User-Agent", USER_AGENT)
             .header("Accept", "text/html, text/plain;q=0.9, */*;q=0.1")
             .call()
         {
@@ -994,7 +994,7 @@ pub(crate) fn submit_form(base_url: &str, form: &WebForm, width: usize) -> Resul
         let post_url = action_url.clone();
         let response = match agent
             .post(&post_url)
-            .header("User-Agent", "EthernetGateway/1.0 (text-mode browser)")
+            .header("User-Agent", USER_AGENT)
             .send_form(pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         {
             Ok(r) => r,
@@ -2136,8 +2136,17 @@ pub(crate) fn normalize_url(input: &str) -> String {
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("gopher://") {
         return trimmed.to_string();
     }
-    // If no dots, treat as a search query (DuckDuckGo Lite for text browsers)
-    if !trimmed.contains('.') {
+    // An address of a kind the browser cannot open stays as typed, for the
+    // fetch to name and refuse (`unsupported_scheme`).  Prefixed, `ftp://h.x`
+    // was `https://ftp://h.x`: a host called `ftp`, which a resolver's search
+    // domain may well answer -- measured 2026-12-20, a certificate error.
+    if unsupported_scheme(trimmed).is_some() {
+        return trimmed.to_string();
+    }
+    // A search: no dots, or words.  An address has no space in it, and
+    // "rust 1.92 release notes" made `https://rust 1.92 release notes`,
+    // refused as an unparseable URL.
+    if !trimmed.contains('.') || trimmed.contains(char::is_whitespace) {
         let encoded: String = trimmed
             .bytes()
             .flat_map(|b| {
@@ -2154,6 +2163,41 @@ pub(crate) fn normalize_url(input: &str) -> String {
     }
     format!("https://{}", trimmed)
 }
+
+/// The kind of address typed, as it is written -- `ftp://`, `mailto:` --
+/// when the browser cannot open it: it reads `http`, `https` and `gopher`.
+///
+/// A scheme is a name (RFC 3986: a letter, then letters, digits, `+`, `-`,
+/// `.`) and a colon, followed by `//` or one of the schemes written without
+/// slashes.  `example.com:8080` and `localhost:8080` are a host and a port.
+pub(crate) fn unsupported_scheme(input: &str) -> Option<String> {
+    let t = input.trim();
+    let (name, rest) = t.split_once(':')?;
+    let is_name = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    if !is_name {
+        return None;
+    }
+    let name = name.to_ascii_lowercase();
+    if matches!(name.as_str(), "http" | "https" | "gopher") {
+        return None;
+    }
+    if rest.starts_with("//") {
+        return Some(format!("{name}://"));
+    }
+    let slashless = matches!(
+        name.as_str(),
+        "mailto" | "tel" | "sms" | "news" | "javascript" | "data" | "about" | "magnet" | "file"
+    );
+    slashless.then(|| format!("{name}:"))
+}
+
+/// What the browser calls itself.  "compatible; Lynx": some sites serve text
+/// browsers by name and turn away any other -- text.npr.org, measured
+/// 2026-12-20, answered Lynx, w3m and ELinks, and gave the old
+/// `EthernetGateway/1.0 (text-mode browser)` a 403; with `Lynx` in it, 200.
+pub(crate) const USER_AGENT: &str =
+    concat!("EthernetGateway/", env!("CARGO_PKG_VERSION"), " (text-mode browser; compatible; Lynx)");
 
 /// Truncate a string to fit within `max_width` columns, appending "..." if
 /// truncated.  Columns as an ANSI terminal draws them
@@ -4425,6 +4469,61 @@ mod tests {
     fn test_extract_title_ignores_script() {
         let html = b"<html><head><script>var t = '<title>Fake</title>';</script><title>Real</title></head></html>";
         assert_eq!(title_from_html(html), Some("Real".to_string()));
+    }
+
+    /// Words are a search, a dot in them or not: "rust 1.92 release notes"
+    /// was made an address, and refused as unparseable (measured 2026-12-20).
+    #[test]
+    fn test_a_search_with_a_dot_in_it_is_a_search() {
+        assert_eq!(
+            normalize_url("rust 1.92 release notes"),
+            "https://lite.duckduckgo.com/lite/?q=rust+1.92+release+notes"
+        );
+        assert_eq!(normalize_url("c64 vs. amiga"), "https://lite.duckduckgo.com/lite/?q=c64+vs.+amiga");
+        assert_eq!(normalize_url("  telnetbible.com  "), "https://telnetbible.com");
+        assert_eq!(normalize_url("example.com/page?q=1.5"), "https://example.com/page?q=1.5");
+    }
+
+    /// An address the browser cannot open is named, not turned into another:
+    /// `ftp://h.x` was `https://ftp://h.x`, a host called `ftp`.  A host and
+    /// port is not a scheme.
+    #[test]
+    fn test_an_address_the_browser_cannot_open_is_named() {
+        for (typed, scheme) in [
+            ("ftp://ftp.example.com", "ftp://"),
+            ("telnet://telnetbible.com", "telnet://"),
+            ("Gemini://gem.sdf.org", "gemini://"),
+            ("mailto:someone@example.com", "mailto:"),
+            (" file:///etc/passwd", "file://"),
+        ] {
+            assert_eq!(unsupported_scheme(typed).as_deref(), Some(scheme), "{typed}");
+            assert_eq!(normalize_url(typed), typed.trim(), "{typed} is kept as typed");
+        }
+        for typed in [
+            "example.com:8080",
+            "localhost:8080/x",
+            "http://example.com",
+            "HTTPS://example.com",
+            "gopher://gopher.floodgap.com",
+            "news at 10:30",
+            "rust 1.92",
+            "1.2.3.4:80",
+        ] {
+            assert_eq!(unsupported_scheme(typed), None, "{typed}");
+        }
+        assert_eq!(normalize_url("example.com:8080"), "https://example.com:8080");
+    }
+
+    /// Text-browser sites let a browser in by name (text.npr.org: Lynx yes,
+    /// the old agent 403), and the version is the program's own.
+    #[test]
+    fn test_the_browser_names_itself_a_text_browser_of_this_version() {
+        assert!(USER_AGENT.contains("compatible; Lynx"), "{USER_AGENT}");
+        assert!(USER_AGENT.starts_with(&format!("EthernetGateway/{} ", env!("CARGO_PKG_VERSION"))), "{USER_AGENT}");
+        let src = include_str!("webbrowser.rs").replace("\r\n", "\n");
+        let sent = src.matches(".header(\"User-Agent\", USER_AGENT)").count();
+        let literal = src.matches(".header(\"User-Agent\", \"").count();
+        assert_eq!((sent, literal), (2, 0), "every request sends USER_AGENT");
     }
 
     #[test]
