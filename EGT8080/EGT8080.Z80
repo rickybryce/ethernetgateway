@@ -3239,7 +3239,8 @@ XWILD:  CP      '*'
         JP      Z,XWILD1
         CP      '?'
         JP      Z,XWILD1
-        RET                     ; carry clear from CP with no match
+        OR      A               ; CP '?' leaves carry SET for anything below
+        RET                     ; it - every digit, so HAPPY27 was refused
 XWILD1: SCF
         RET
 
