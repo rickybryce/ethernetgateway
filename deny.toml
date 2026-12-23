@@ -68,7 +68,7 @@ multiple-versions = "allow"
 
 [advisories]
 # Advisory scanning is handled by the separate `audit` CI job
-# (rustsec/audit-check).  Keep cargo-deny scoped to licenses so the two
+# (`cargo audit`).  Keep cargo-deny scoped to licenses so the two
 # gates don't overlap or double-report.
 version = 2
 

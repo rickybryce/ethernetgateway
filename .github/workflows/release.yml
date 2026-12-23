@@ -16,9 +16,8 @@ env:
 # absence of this block as "every job gets the runner's default token", which
 # on a public repo is read-only for contents but wider than any job here
 # needs.  A job that needs more declares it and OVERRIDES this wholesale --
-# `audit` needs `checks: write` for the advisory Check Run and says so, and
 # release.yml's publish job needs `contents: write` plus `id-token: write` for
-# keyless sigstore signing.  Neither is affected by this line.
+# keyless sigstore signing, and is not affected by this line.
 permissions:
   contents: read
 

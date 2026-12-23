@@ -41,9 +41,8 @@ env:
 # absence of this block as "every job gets the runner's default token", which
 # on a public repo is read-only for contents but wider than any job here
 # needs.  A job that needs more declares it and OVERRIDES this wholesale --
-# `audit` needs `checks: write` for the advisory Check Run and says so, and
 # release.yml's publish job needs `contents: write` plus `id-token: write` for
-# keyless sigstore signing.  Neither is affected by this line.
+# keyless sigstore signing, and is not affected by this line.
 permissions:
   contents: read
 
@@ -352,18 +351,15 @@ jobs:
   audit:
     name: cargo audit (CVE scan)
     runs-on: ubuntu-latest
-    # `rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2` creates a GitHub Check Run to summarise
-    # advisories, which requires `checks: write`.  Without it the
-    # action fails with "Resource not accessible by integration".
-    # `contents: read` is the minimum needed by actions/checkout.
-    permissions:
-      contents: read
-      checks: write
+    # Plain `cargo audit`, not `rustsec/audit-check`: on a scheduled run that
+    # action opens a GitHub issue per warning, which needs `issues: write`, so
+    # one "unmaintained" crate turned the job red with no vulnerability found.
+    # `cargo audit` exits non-zero for a vulnerability only; warnings are
+    # printed.  Waivers are in `.cargo/audit.toml`.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
     # Advisory: a transient advisory in an indirect dep shouldn't block
     # the whole CI.  The job still reports and surfaces a red X; use
     # `cargo audit` locally to triage before merge.
