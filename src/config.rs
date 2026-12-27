@@ -498,9 +498,8 @@ const DEFAULT_KERMIT_LOCKING_SHIFTS: bool = false;
 /// the sender with periodic NAKs once it enters receive mode; waiting for
 /// that first NAK keeps our Send-Init from landing on the terminal as
 /// on-screen garbage before the user's client is ready.  On by default;
-/// only the interactive telnet download consults it (server / test paths
-/// never wait).  Falls through and sends anyway if no NAK arrives within
-/// the negotiation timeout, so peers that don't NAK still work.
+/// an interactive download waits about 10 seconds, a server-mode GET 1.5.
+/// Sends anyway after that, so peers that don't NAK still work.
 const DEFAULT_KERMIT_WAIT_FOR_RECEIVER: bool = true;
 /// Allow `ATDT KERMIT` (or `ATDT kermit-server`) from the serial modem
 /// emulator to drop directly into Kermit server mode without going
@@ -1292,14 +1291,14 @@ pub struct Config {
     /// settings page in a browser.  Accepts only private/loopback source
     /// IPs unless `disable_ip_safety` is set — applied regardless of whether
     /// login is required (unlike the telnet listener, which drops the
-    /// allowlist once `security_enabled` is on; the web page renders the
-    /// password + API key, so it doesn't — M-9).  HTTP Basic auth is gated by
+    /// allowlist once `security_enabled` is on; the web page shows the API
+    /// key and can change the password, so it doesn't — M-9).  HTTP Basic auth is gated by
     /// the same `security_enabled` flag.
     pub web_enabled: bool,
     /// Port for the configuration web server.  Only consulted when
     /// `web_enabled` is true.
     pub web_port: u16,
-    /// Enable the CP/M emulator main-menu item.  Default-off: it
+    /// Enable the CP/M emulator main-menu item.  On by default: it
     /// runs arbitrary user-supplied Z80 `.COM` software in an emulated CP/M
     /// 2.2 environment, sandboxed to a `CPM/` directory under `transfer_dir`.
     /// When false the main-menu item is hidden and the `K` key is rejected.
@@ -1510,8 +1509,8 @@ pub struct Config {
     /// the master's unified `username` (§9 #6).
     pub slave_master_username: String,
     /// Slave → password it authenticates to the master with.  Must match
-    /// the master's unified `password`.  Persisted plaintext like the
-    /// other credentials (file written 0600).
+    /// the master's unified `password`.  Held in memory only, for the first
+    /// login, which enrols the slave's key; never written to the file.
     pub slave_master_password: String,
     /// Relay transport: "ssh" (default) or "raw".
     pub relay_transport: String,
@@ -1888,6 +1887,11 @@ pub const KERMIT_MAX_RETRIES_MAX: u32 = 20;
 /// re-armed at every command as a deadline the same way.  `0` stays `0`: it
 /// is the deliberate "no idle timeout", and is not raised to a minimum.
 pub const KERMIT_IDLE_TIMEOUT_MAX: u64 = 86_400;
+/// See [`TRANSFER_NEGOTIATION_TIMEOUT_MAX`].  Punter's bad-block limit: past
+/// this a hopeless line was retried practically for ever.
+pub const PUNTER_MAX_BAD_ROUNDS_MAX: u32 = 1000;
+/// See [`TRANSFER_NEGOTIATION_TIMEOUT_MAX`].  A year, in hours.
+pub const KERMIT_RESUME_MAX_AGE_HOURS_MAX: u32 = 8760;
 
 impl Config {
     /// Hold every transfer timeout and retry key inside the telnet menu's
@@ -1913,6 +1917,9 @@ impl Config {
         self.punter_max_retries = self.punter_max_retries.clamp(1, TRANSFER_MAX_RETRIES_MAX);
         self.kermit_max_retries = self.kermit_max_retries.clamp(1, KERMIT_MAX_RETRIES_MAX);
         self.kermit_idle_timeout = self.kermit_idle_timeout.min(KERMIT_IDLE_TIMEOUT_MAX);
+        self.punter_max_bad_rounds = self.punter_max_bad_rounds.clamp(1, PUNTER_MAX_BAD_ROUNDS_MAX);
+        self.kermit_resume_max_age_hours =
+            self.kermit_resume_max_age_hours.clamp(1, KERMIT_RESUME_MAX_AGE_HOURS_MAX);
         // Not a transfer key, but the same hazard: it is added to a clock, and
         // a number past the clock's range panics.  0 stays "never".
         self.idle_timeout_secs = self.idle_timeout_secs.min(IDLE_TIMEOUT_SECS_MAX);
@@ -3325,7 +3332,8 @@ impl std::fmt::Display for SaveError {
 }
 
 /// Save a full `Config` to disk and update the global singleton.
-/// Used by the GUI save button.
+/// Used by Reset Defaults and the setup wizard, which mean the whole of it;
+/// the desktop editor's Save is [`save_edits`].
 ///
 /// Holds the `CONFIG` mutex across the write so that a concurrent
 /// `update_config_values` (from a session-side toggle, e.g. the Telnet
@@ -3344,9 +3352,29 @@ pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
     // already-hashed value neither double-hashes it nor re-salts it.
     let mut cfg = cfg.clone();
     crate::credential::hash_if_cleartext(&mut cfg.password);
+    store_config(cfg, CONFIG.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Save what `edited` changes since `base`, over the settings **as the file has
+/// them**, the way every telnet and web save does.  The desktop editor's Save:
+/// merged onto the running settings instead, it put back every line edited in
+/// `egateway.conf` by hand since start-up, in the file too, without a word.
+pub fn save_edits(edited: &Config, base: &Config) -> Result<(), SaveError> {
+    // Hashed before the lock, as in `save_config`.
+    let mut edited = edited.clone();
+    crate::credential::hash_if_cleartext(&mut edited.password);
+    let guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = merge_edits(&edited, base, &base_for_save(guard.as_ref()));
+    // A password typed into the file by hand arrives with the rest of it.
+    crate::credential::hash_if_cleartext(&mut cfg.password);
+    store_config(cfg, guard)
+}
+
+/// The end of [`save_config`] and [`save_edits`]: the checks, the write and
+/// what follows a change, all under the caller's lock.
+fn store_config(mut cfg: Config, mut guard: std::sync::MutexGuard<'_, Option<Config>>) -> Result<(), SaveError> {
     cfg.clamp_transfer_limits();
     let cfg = &cfg;
-    let mut guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
     // Refused whole, under the lock: this is the desktop editor's save, and
     // this refusal is the answer that counts (the editor looks earlier only so
     // it never asks to drop sessions for a save that would be refused) --
@@ -3386,6 +3414,16 @@ pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
 /// settings to tell a hand edit from a value that is merely out of date.
 static UNSAVED_BASE: Mutex<Option<Config>> = Mutex::new(None);
 
+/// How many times the settings file could not be written.  The telnet screens
+/// watch it: they save one key at a time, from many places, and said "Saved."
+/// for a change that a full disk had left in memory only.
+static FAILED_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// See [`FAILED_WRITES`].
+pub fn failed_writes() -> u64 {
+    FAILED_WRITES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// [`UNSAVED_BASE`].  Never take the `CONFIG` lock while holding this one.
 fn unsaved_base() -> std::sync::MutexGuard<'static, Option<Config>> {
     UNSAVED_BASE.lock().unwrap_or_else(|e| e.into_inner())
@@ -3399,6 +3437,9 @@ fn file_is_behind() -> bool {
 /// standing in for a file that cannot be read either.  A second failure keeps
 /// the first one's settings: the file has not been written since.
 fn note_write(written: bool, before: Option<&Config>) {
+    if !written {
+        FAILED_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     let mut base = unsaved_base();
     if written {
         *base = None;
@@ -3453,6 +3494,25 @@ pub fn merge_edits(edited: &Config, base: &Config, live: &Config) -> Config {
         }
     }
     out
+}
+
+/// What became of the numbers in a form's `pairs` that were not taken as typed:
+/// `(key, typed, what it is now, whether that is the old value)`.  The writer
+/// drops or lowers such a value without a word, and the web page answered
+/// "Configuration saved.".
+pub fn numbers_not_taken(before: &Config, pairs: &[(String, String)]) -> Vec<(String, String, String, bool)> {
+    let was: HashMap<String, String> = written_pairs(before).into_iter().collect();
+    let now: HashMap<String, String> = written_pairs(&get_config()).into_iter().collect();
+    pairs
+        .iter()
+        .filter_map(|(key, typed)| {
+            let kept = now.get(key)?;
+            let number: u64 = kept.parse().ok()?;
+            let typed = typed.trim();
+            (typed.parse::<u64>().ok() != Some(number))
+                .then(|| (key.clone(), typed.to_string(), kept.clone(), was.get(key) == Some(kept)))
+        })
+        .collect()
 }
 
 /// The `pairs` that would change `base`: what a form drawn from `base` was
@@ -3722,8 +3782,8 @@ fn render_config(cfg: &Config) -> String {
 # to true to accept connections from every source regardless.  For the
 # TELNET listener it has no effect when security_enabled is true (auth
 # runs in either case).  The WEB server is different: it keeps the
-# allowlist even with login on (the config page shows the password / API
-# key), so `disable_ip_safety = true` is the ONLY way to reach the web UI
+# allowlist even with login on (the config page shows the API key and can
+# change the password), so `disable_ip_safety = true` is the ONLY way to reach the web UI
 # from a non-private IP.  Toggleable from the GUI Security frame and the
 # telnet Server Configuration menu — both gate the off→on transition
 # behind a security-warning confirmation.
@@ -3911,12 +3971,14 @@ fn render_config(cfg: &Config) -> String {
 # kermit_8bit_quote:           auto (only when peer asks), on (ask for it; used
 #                              if the peer agrees), or off (never).
 # kermit_resume_partial:       resume a partly sent file, in either direction,
-#                              when the sender asks (C-Kermit: RESEND).  Off by
+#                              when the sender asks (C-Kermit: RESEND), and keep
+#                              a binary upload that breaks off for it.  Off by
 #                              default: the part already on disk is trusted,
 #                              not compared, so a different file of the same
 #                              name would be joined to the new one.
 # kermit_resume_max_age_hours: ignore on-disk partials older than this when
-#                              deciding whether to resume.  168 = one week.
+#                              deciding whether to resume.  168 = one week,
+#                              at most 8760, one year.
 # kermit_locking_shifts:       advertise SO/SI region-shift capability for
 #                              8-bit transit on 7-bit links (Frank da Cruz
 #                              §3.4.5).  Needs 8th-bit quoting agreed too, so
@@ -3927,8 +3989,8 @@ fn render_config(cfg: &Config) -> String {
 # kermit_wait_for_receiver:    on a download, wait for the receiver's first
 #                              NAK before sending our Send-Init, so it doesn't
 #                              land as on-screen garbage before the client is
-#                              in receive mode.  On by default; sends anyway if
-#                              no NAK arrives within kermit_negotiation_timeout.
+#                              in receive mode.  On by default; sends anyway
+#                              after about 10 seconds without one.
 # allow_atdt_kermit:           let `ATDT KERMIT` from the serial modem
 #                              emulator drop directly into Kermit server mode
 #                              without going through the telnet menu.  Off
@@ -4031,6 +4093,7 @@ fn render_config(cfg: &Config) -> String {
 #                                    tolerated before giving up (kept higher
 #                                    than max_retries; a real C64 peer never
 #                                    caps these, so a low value strands it).
+#                                    At most 1000.
 # punter_negotiation_retry_interval: seconds between code re-sends.
 # punter_hangup_on_failure:          drop the connection (carrier) when a
 #                                    transfer gives up so the C64 — which C1
@@ -4055,8 +4118,8 @@ fn render_config(cfg: &Config) -> String {
 # Configuration web server.  Renders the same settings page the GUI
 # does, in a browser.  Accepts only private/loopback source IPs unless
 # `disable_ip_safety` is set; unlike the telnet listener this allowlist
-# applies whether or not login is required (the page shows the password /
-# API key).  HTTP Basic auth uses the same `security_enabled` flag and the
+# applies whether or not login is required (the page shows the API key and
+# can change the password).  HTTP Basic auth uses the same `security_enabled` flag and the
 # `username` / `password` credentials.
 # web_enabled: bind a TCP listener on `web_port` and serve the
 #              configuration page.
@@ -4369,7 +4432,7 @@ fn render_config(cfg: &Config) -> String {
     content.push_str("\
 # SSH server interface (encrypted access to the gateway).  Set
 # ssh_enabled = true to activate.  Authenticates against the unified
-# `username` / `password` above — telnet, SSH, and the web UI share
+# `username` / `password` above — telnet, SSH, FTP and the web UI share
 # one credential pair.
 ");
     write_kv(&mut content, "ssh_enabled", cfg.ssh_enabled);
@@ -4692,12 +4755,13 @@ pub fn update_config_values(pairs: &[(&str, &str)]) -> Option<PortClash> {
     update_config_values_reporting(pairs).0
 }
 
-/// [`update_config_values`], also returning why the file could not be written,
-/// if it could not.  The running config takes the change either way.
-pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortClash>, Option<String>) {
-    let mut guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+/// What a save is applied to: the settings as the file has them, so a hand edit
+/// made while running is kept -- or the running ones, when the file is behind
+/// them, unreadable or gone.  Call with the `CONFIG` lock held, giving what it
+/// holds.
+fn base_for_save(running: Option<&Config>) -> Config {
     let path = config_file_path();
-    let mut cfg = if let (true, Some(running)) = (file_is_behind(), guard.as_ref()) {
+    if let (true, Some(running)) = (file_is_behind(), running) {
         running.clone()
     } else if Path::new(&path).exists() {
         match read_config_file_checked(&path) {
@@ -4710,7 +4774,7 @@ pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortCla
                     "Warning: could not read {} ({}); keeping current settings.",
                     CONFIG_FILE, e
                 );
-                guard.as_ref().cloned().unwrap_or_default()
+                running.cloned().unwrap_or_default()
             }
         }
     } else {
@@ -4718,11 +4782,19 @@ pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortCla
         // next small save of anything -- a weather lookup, a moved window -- a
         // live factory reset, with the login off.  To start over, delete the
         // file while the gateway is stopped.
-        if guard.is_some() {
+        if running.is_some() {
             glog!("Warning: {} is missing; writing it again from the running settings.", CONFIG_FILE);
         }
-        guard.as_ref().cloned().unwrap_or_default()
-    };
+        running.cloned().unwrap_or_default()
+    }
+}
+
+/// [`update_config_values`], also returning why the file could not be written,
+/// if it could not.  The running config takes the change either way.
+pub fn update_config_values_reporting(pairs: &[(&str, &str)]) -> (Option<PortClash>, Option<String>) {
+    let mut guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let path = config_file_path();
+    let mut cfg = base_for_save(guard.as_ref());
     let was_cpm_enabled = cfg.cpm_emu_enabled;
     // The ports as the file has them, so a device that CHANGES can be told
     // from one that merely is what it was -- see
@@ -6234,11 +6306,11 @@ mod tests {
         let src = include_str!("config.rs").replace('\r', "");
         for (start, write) in [
             ("pub fn update_config_values_reporting(", "write_config_file(&path, &cfg)"),
-            ("pub fn save_config(", "write_config_file(&config_file_path(), cfg)"),
+            ("fn store_config(", "write_config_file(&config_file_path(), cfg)"),
         ] {
             let body = &src[src.find(start).unwrap()..];
             let body = &body[..body.find("\n}\n").unwrap()];
-            let lock = body.find("CONFIG.lock()").expect("the lock");
+            let lock = body.find("guard").expect("the lock");
             let check = body.find("new_port_clash(").unwrap_or_else(|| panic!("{start}: no clash check"));
             let w = body.find(write).unwrap_or_else(|| panic!("{start}: no write"));
             assert!(lock < check && check < w, "{start}: the check must sit inside the lock, before the write");
@@ -6301,6 +6373,27 @@ mod tests {
         want.serial_a.baud = 1200;
         assert_eq!(merge_edits(&edited, &base, &live), want);
         assert_eq!(merge_edits(&base, &base, &live), live, "no edit, no change");
+    }
+
+    /// The desktop's Save keeps a line edited in the file by hand, as the
+    /// telnet and web saves do.  It wrote its own copy over it.
+    #[test]
+    fn test_the_desktops_save_keeps_a_hand_edit_of_the_file() {
+        let _lock = CONFIG_TEST_LOCK.blocking_lock();
+        let saved = swap_config_for_test(None);
+        save_config(&Config::default()).expect("a clean starting file");
+        let base = get_config();
+        let text = std::fs::read_to_string(config_file_path()).unwrap();
+        let by_hand = text.replace("\nweather_location = \n", "\nweather_location = Rome\n");
+        assert_ne!(by_hand, text, "the premise");
+        std::fs::write(config_file_path(), by_hand).unwrap();
+        let edited = Config { max_sessions: 7, ..base.clone() };
+        save_edits(&edited, &base).unwrap();
+        let now = get_config();
+        assert_eq!((now.weather_location.as_str(), now.max_sessions), ("Rome", 7));
+        let kept = std::fs::read_to_string(config_file_path()).unwrap();
+        assert!(kept.contains("\nweather_location = Rome\n"), "the hand edit was written over");
+        swap_config_for_test(saved);
     }
 
     /// `yes` asks for a login, and so does a value nobody can read.
@@ -6801,7 +6894,7 @@ mod tests {
         let src = include_str!("config.rs").replace('\r', "");
         for (start, write) in [
             ("pub fn update_config_values_reporting(", "write_config_file(&path, &cfg)"),
-            ("pub fn save_config(", "write_config_file(&config_file_path(), cfg)"),
+            ("fn store_config(", "write_config_file(&config_file_path(), cfg)"),
         ] {
             let body = &src[src.find(start).unwrap()..];
             let body = &body[..body.find("\n}\n").unwrap()];

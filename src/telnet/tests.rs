@@ -1190,6 +1190,7 @@ fn make_test_session(terminal_type: TerminalType) -> TelnetSession {
         transfer_subdir: String::new(),
         xmodem_iac: false,
         last_transfer_note: None,
+        save_failures_seen: None,
         held_print_notices: Vec::new(),
         arm_next_prompt: false,
         web_lines: Vec::new(),
@@ -1258,6 +1259,7 @@ pub(in crate::telnet) fn make_test_session_with_peer(
         transfer_subdir: String::new(),
         xmodem_iac: false,
         last_transfer_note: None,
+        save_failures_seen: None,
         held_print_notices: Vec::new(),
         arm_next_prompt: false,
         web_lines: Vec::new(),
@@ -17375,7 +17377,7 @@ fn test_server_session_live_counts_every_connection_a_restart_drops() {
     // The Kermit listener's accept loop serves each connection through it.
     let accept = &src[src.find("glog!(\"Kermit server: connection from {}\", addr);").expect("the Kermit accept")..];
     assert!(
-        accept[..200.min(accept.len())].contains("tokio::spawn(serve_kermit_connection(stream, addr));"),
+        accept[..200.min(accept.len())].contains("serve_kermit_connection(stream, addr).await;"),
         "the Kermit listener no longer serves through serve_kermit_connection"
     );
 }
@@ -18925,6 +18927,7 @@ fn test_ai_chat_and_weather_read_the_letters_typed() {
 #[tokio::test]
 async fn test_a_setting_typed_is_the_letters_typed() {
     let _cfg = crate::config::CONFIG_TEST_LOCK.lock().await;
+    let _cheap = crate::credential::CheapRounds::new(); // each save hashes
     let before = crate::config::get_config().weather_location.clone();
     let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
     sess.color_enabled = false;
@@ -20176,4 +20179,173 @@ async fn test_a_long_gopher_download_error_fits_the_screen() {
     assert!(error.contains("..."), "the error was not cut: {error:?}");
     let rows = shown.split('\n').count();
     assert!(rows <= 22, "{rows} rows: {shown:?}");
+}
+
+/// **A caller that stops reading is let go at the idle timeout.**  The write
+/// waiting on it held up the loop the idle timer lives in, so its session, its
+/// slot and the remote login behind it were kept for as long as it stayed
+/// connected (measured: still held at 55 s with a 15 s timeout).
+#[tokio::test(start_paused = true)]
+async fn test_a_write_to_a_caller_who_stopped_reading_is_bounded() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let limit = std::time::Duration::from_secs(15);
+    let (ours, mut theirs) = tokio::io::duplex(64);
+    let mut w = super::StallLimit::new(ours, limit);
+    let t0 = tokio::time::Instant::now();
+    let e = w.write_all(&[b'x'; 200]).await.expect_err("nobody is reading");
+    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+    assert_eq!(t0.elapsed(), limit);
+    // What follows fails at once, rather than after the limit again.
+    let t0 = tokio::time::Instant::now();
+    assert!(w.write_all(b"goodbye").await.is_err());
+    assert_eq!(t0.elapsed(), std::time::Duration::ZERO);
+
+    // Slow is not stopped: each byte taken starts the wait again.
+    let (ours, mut slow) = tokio::io::duplex(1);
+    let mut w = super::StallLimit::new(ours, limit);
+    let reader = tokio::spawn(async move {
+        let mut got = 0;
+        let mut b = [0u8; 1];
+        for _ in 0..4 {
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            got += slow.read(&mut b).await.unwrap();
+        }
+        got
+    });
+    w.write_all(b"slow").await.expect("a slow reader was cut off");
+    assert_eq!(reader.await.unwrap(), 4);
+
+    // A timer left by a write that was dropped must not fail a later one.
+    let (ours, mut late) = tokio::io::duplex(4);
+    let mut w = super::StallLimit::new(ours, limit);
+    w.write_all(b"full").await.unwrap();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), w.write_all(b"x")).await;
+    tokio::time::sleep(limit * 4).await;
+    let reader = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let mut b = [0u8; 8];
+        assert_eq!(late.read(&mut b).await.unwrap(), 4);
+        late // open until the write below is done
+    });
+    w.write_all(b"y").await.expect("failed by an old write's timer");
+    let _ = reader.await.unwrap();
+
+    // `0` is no limit, as it is for the idle timeout.
+    let (ours, _held) = tokio::io::duplex(1);
+    let mut w = super::StallLimit::new(ours, std::time::Duration::ZERO);
+    let day = std::time::Duration::from_secs(86_400);
+    assert!(tokio::time::timeout(day, w.write_all(b"xx")).await.is_err());
+    let _ = theirs.read(&mut [0u8; 1]).await;
+}
+
+/// Every session's writer is made by `StallLimit::boxed`: a new door that
+/// builds its own is unbounded again.
+#[test]
+fn test_every_session_writer_is_stall_limited() {
+    for (name, src) in [
+        ("telnet/mod.rs", include_str!("mod.rs")),
+        ("ssh.rs", include_str!("../ssh.rs")),
+        ("relay.rs", include_str!("../relay.rs")),
+        ("serial.rs", include_str!("../serial.rs")),
+    ] {
+        assert_eq!(src.matches("StallLimit::boxed(").count(), 1, "{name}");
+    }
+}
+
+/// One client that has stopped reading may not hold up the shutdown goodbye.
+#[tokio::test(start_paused = true)]
+async fn test_the_goodbye_does_not_wait_for_a_full_client() {
+    use tokio::io::AsyncReadExt;
+    let (full, _held) = tokio::io::duplex(1);
+    let (ok, mut heard) = tokio::io::duplex(64);
+    let wrap = |w: tokio::io::DuplexStream| -> super::SharedWriter {
+        std::sync::Arc::new(tokio::sync::Mutex::new(Box::new(w)))
+    };
+    let all: super::SessionWriters = std::sync::Arc::new(tokio::sync::Mutex::new(vec![wrap(full), wrap(ok)]));
+    tokio::time::timeout(std::time::Duration::from_secs(5), super::broadcast_to_sessions(&all, b"bye", true))
+        .await
+        .expect("the shutdown was held up");
+    let mut got = String::new();
+    heard.read_to_string(&mut got).await.unwrap();
+    assert_eq!(got, "bye");
+}
+
+/// **A setting that did not reach the file is said to be unsaved.**  Telnet
+/// answered "Saved." with the disk full, and the change was gone at the next
+/// start.  Said once, where the next screen is drawn; and only to a session
+/// that is in Configuration.
+#[tokio::test]
+async fn test_a_setting_that_did_not_reach_the_file_is_reported() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let saved = config::swap_config_for_test(None);
+    config::save_config(&config::Config::default()).unwrap();
+    let (mut s, mut peer) = make_test_session_with_peer(TerminalType::Ascii);
+    let mut seen = vec![0u8; 512];
+    s.save_failures_seen = Some(config::failed_writes());
+    {
+        let _blocked = config::BlockedConfigFile::new();
+        config::update_config_value("max_sessions", "9");
+    }
+    peer.write_all(b"\r").await.unwrap();
+    let wait = std::time::Duration::from_secs(5);
+    tokio::time::timeout(wait, s.clear_screen()).await.expect("no key was taken").unwrap();
+    let n = peer.read(&mut seen).await.unwrap();
+    let text = String::from_utf8_lossy(&seen[..n]).into_owned();
+    assert!(text.contains(TelnetSession::NOT_SAVED[0]), "{text}");
+    // Once, and never outside Configuration (this would wait for a key).
+    tokio::time::timeout(wait, s.clear_screen()).await.expect("said twice").unwrap();
+    s.save_failures_seen = None;
+    tokio::time::timeout(wait, s.clear_screen()).await.expect("said outside Configuration").unwrap();
+    config::swap_config_for_test(saved);
+    for line in [TelnetSession::NOT_SAVED, TelnetSession::RESET_CLEARS, TelnetSession::RESET_AT_ONCE].concat() {
+        assert!(line.chars().count() + 2 < PETSCII_WIDTH, "{line:?} does not fit a C64");
+    }
+}
+
+/// **The Kermit server listener has a cap**, as every other listener has, and
+/// a caller that leaves gives its place back.
+#[tokio::test]
+async fn test_the_kermit_listener_takes_no_more_than_max_sessions() {
+    use tokio::io::AsyncReadExt;
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let port = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap().local_addr().unwrap().port();
+    let saved = config::get_config();
+    config::update_config_values(&[
+        ("kermit_server_enabled", "true"),
+        ("kermit_server_port", &port.to_string()),
+        ("max_sessions", "1"),
+    ]);
+    let (stop, wake) = (Arc::new(AtomicBool::new(false)), Arc::new(tokio::sync::Notify::new()));
+    start_kermit_server(stop.clone(), wake.clone());
+    config::update_config_values(&[
+        ("kermit_server_enabled", if saved.kermit_server_enabled { "true" } else { "false" }),
+        ("kermit_server_port", &saved.kermit_server_port.to_string()),
+        ("max_sessions", &saved.max_sessions.to_string()),
+    ]);
+    // True while the gateway holds the connection open.
+    async fn is_served(c: &mut tokio::net::TcpStream) -> bool {
+        tokio::time::timeout(std::time::Duration::from_millis(500), c.read(&mut [0u8; 1])).await.is_err()
+    }
+    let dial = || async move {
+        for _ in 0..100 {
+            if let Ok(c) = tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                return c;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("nothing listens");
+    };
+    let mut first = dial().await;
+    assert!(is_served(&mut first).await);
+    let mut second = dial().await;
+    assert!(!is_served(&mut second).await, "one more than the cap was served");
+    drop(first);
+    let mut freed = false;
+    for _ in 0..20 {
+        freed = freed || is_served(&mut dial().await).await;
+    }
+    stop.store(true, Ordering::SeqCst);
+    wake.notify_waiters();
+    assert!(freed, "a caller that left kept its place");
 }

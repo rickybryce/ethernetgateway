@@ -1532,7 +1532,7 @@ altairhd_cobol.dsk</code></pre>
                         server, so it authenticates the <em>administrator</em> &mdash; while the
                         person typing at the guest is on telnet or SSH. Anyone who can open the
                         configuration page can watch any booted session's screen. On a gateway
-                        whose web UI already shows the password and the API key that is not a new
+                        whose web UI can already change the password and show the API key that is not a new
                         privilege, but it is worth knowing before you enable the web server on a
                         network you share.
                     </p>
@@ -1894,8 +1894,8 @@ altairhd_cobol.dsk</code></pre>
                     at a port address, EGT8080 reaches it.
                 </p>
                 <p class="note">
-                    <strong>The cost, and why EGT8080 leads.</strong> EGT80 is Z80 code: run it with
-                    <code>cpm_cpu = 8080</code> and the machine stops at its first Z80-only opcode. The
+                    <strong>The cost, and why EGT8080 leads.</strong> EGT80 is Z80 code: run with
+                    <code>cpm_cpu = 8080</code> it says so, asks for EGT8080 instead, and returns to CP/M. The
                     emulator's sign-on says <code>8080 selected.&nbsp; Run EGT8080.</code> under that setting
                     for exactly this reason. On the 8080 build the ASCI entry is still on the port menu and
                     answers <em>&ldquo;This processor is not a Z180, so it has no ASCI ports&rdquo;</em> &mdash;

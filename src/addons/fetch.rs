@@ -77,6 +77,7 @@ pub(crate) fn write_checked(dir: &Path, f: &File, body: Vec<u8>) -> Result<(), S
     let name = f.path.rsplit('/').next().unwrap_or_default();
     let dest = dir.join(name);
     std::fs::write(&dest, &body).map_err(|e| e.to_string())?;
+    crate::durable::sync_file(&dest);
     #[cfg(unix)]
     if f.executable {
         use std::os::unix::fs::PermissionsExt;

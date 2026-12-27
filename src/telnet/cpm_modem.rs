@@ -1071,11 +1071,8 @@ impl CpmModem {
         if self.ring_at.map(|t| now < t).unwrap_or(true) && self.rings > 0 {
             return; // not time for the next ring yet
         }
-        // Clone the progress sender so we can `.await` it without holding a
-        // borrow of `self.incoming` while we then mutate self.
-        let prog = self.incoming.as_ref().map(|c| c.progress.clone());
-        let Some(prog) = prog else { return };
-        if prog.send(0).await.is_err() {
+        let Some(call) = self.incoming.as_ref() else { return };
+        if !crate::serial::tell_caller_ringing(&call.progress) {
             // Caller gave up / cancelled — stop ringing.
             self.incoming = None;
             self.ring_at = None;
@@ -1105,8 +1102,9 @@ impl CpmModem {
         // that gap.  The send failing is how that shows; ignoring it gave the
         // guest CONNECT and then, on the next poll, NO CARRIER -- the shape the
         // physical modem refuses at the same point (`serial.rs`, "abort before
-        // emitting a spurious CONNECT toward a dead bridge").
-        if call.progress.send(1).await.is_err() {
+        // emitting a spurious CONNECT toward a dead bridge").  Never awaited,
+        // and never full: see `tell_caller_ringing`.
+        if call.progress.try_send(1).is_err() {
             self.result(out, "NO CARRIER");
             return;
         }
@@ -2190,6 +2188,36 @@ mod tests {
         for host in ["LOCALHOST", "L.EXAMPLE", "SERVER", "S1.EXAMPLE", "S1:23", " L", "TL", "T S1"] {
             assert!(!is_unsupported_dial(host), "{host:?} was refused");
         }
+    }
+
+    /// **A caller that is not listening does not freeze this session.**  It may
+    /// be another CP/M session here, sitting in a console read.  The ninth RING
+    /// used to wait for room in its channel, and everything this session does
+    /// waited with it.  And when the call is answered, the caller still hears.
+    #[tokio::test]
+    async fn test_rings_nobody_reads_do_not_block_and_leave_room_for_the_answer() {
+        let (_near, far) = tokio::io::duplex(1024);
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(8);
+        let mut m = CpmModem::new(true);
+        m.accept_incoming(CpmIncomingCall { bridge: far, progress: tx });
+        let wait = std::time::Duration::from_secs(5);
+        for ring in 1..=20 {
+            m.ring_at = Some(Instant::now());
+            let out = tokio::time::timeout(wait, m.service(vec![], 65536, false))
+                .await
+                .unwrap_or_else(|_| panic!("ring {ring} blocked the session"));
+            assert!(String::from_utf8_lossy(&out).contains("RING"), "ring {ring}");
+        }
+        let out = tokio::time::timeout(wait, m.service(b"ATA\r".to_vec(), 65536, false))
+            .await
+            .expect("the answer blocked");
+        assert!(String::from_utf8_lossy(&out).contains("CONNECT"));
+        let mut heard = Vec::new();
+        while let Ok(b) = rx.try_recv() {
+            heard.push(b);
+        }
+        assert_eq!(heard.last(), Some(&1), "the caller was never told: {heard:?}");
+        assert!(heard[..heard.len() - 1].iter().all(|b| *b == 0));
     }
 
     #[tokio::test]

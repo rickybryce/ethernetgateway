@@ -998,7 +998,7 @@
                     <h3>Step by step</h3>
                     <ol>
                         <li>Press <strong>D</strong>, pick the file, and choose <strong>K</strong>. (From server mode, the peer issues a <code>GET</code> and the gateway sends in response &mdash; same data flow.)</li>
-                        <li>With <code>kermit_wait_for_receiver</code> on (the default) the gateway first waits for the receiver's <code>NAK</code>, so the Send-Init doesn't land on a screen whose client isn't receiving yet; it sends anyway when the negotiation timeout passes.</li>
+                        <li>With <code>kermit_wait_for_receiver</code> on (the default) the gateway first waits for the receiver's <code>NAK</code>, so the Send-Init doesn't land on a screen whose client isn't receiving yet; it sends anyway after about 10&nbsp;seconds.</li>
                         <li>The gateway sends an <code>S</code> (Send-Init) advertising its parameters and capabilities. The receiver <code>ACK</code>s with its own; the gateway adopts the common subset.</li>
                         <li>The gateway sends an <code>F</code> packet with the filename, then &mdash; if attributes were negotiated &mdash; an <code>A</code> packet with the size, mtime, and mode.</li>
                         <li>The gateway sends <code>D</code> (data) packets, quoting bytes as the negotiated <code>QCTL</code> / <code>QBIN</code> / <code>REPT</code> require. On a reliable link with <strong>streaming</strong> negotiated it does not pause for per-packet ACKs; otherwise it waits for each <code>Y</code> (or keeps a sliding window of them in flight).</li>

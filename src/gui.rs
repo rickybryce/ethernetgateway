@@ -3527,9 +3527,9 @@ impl App {
                 "Send CR as CR NUL to a non-BINARY remote",
             )
             .on_hover_text(
-                "For strict telnet servers that refuse BINARY: an SSH or serial \
-                 caller's CR goes out as CR NUL, as RFC 854 asks. A telnet \
-                 caller's bytes are never changed. Leave off unless a server \
+                "For strict telnet servers that refuse BINARY: the CR of an SSH, \
+                 serial or BINARY telnet caller goes out as CR NUL, as RFC 854 \
+                 asks. Any other telnet caller's bytes are never changed. Leave off unless a server \
                  needs it: one that does not remove the NUL gets it in uploads.",
             );
         });
@@ -4608,8 +4608,7 @@ impl App {
         // Only what was edited here goes over the settings as they stand now:
         // saving this window's whole copy put back every change made meanwhile
         // from telnet, the web page or `AT&W`.
-        let out = config::merge_edits(&out, &self.last_synced_cfg, &config::get_config());
-        let result = config::save_config(&out);
+        let result = config::save_edits(&out, &self.last_synced_cfg);
         // Two listeners on one port: refused by the writer, under the config
         // lock, before anything is written.  Nothing was stored, so nothing
         // here is resynced either -- the edits stay in their boxes (still
@@ -4619,7 +4618,7 @@ impl App {
         }
         // A number out of range was never copied into `cfg`.  Say so; the box
         // goes back to the stored value below.
-        for (name, typed, kept) in self.number_boxes(&out) {
+        for (name, typed, kept) in self.number_boxes(&config::get_config()) {
             if typed.trim().parse::<u64>().ok() != kept.parse().ok() {
                 logger::log(format!("{name}: {typed:?} is not allowed; still {kept}."));
             }
@@ -7979,8 +7978,7 @@ impl eframe::App for App {
             // **Do not promise credentials that are not there.**  `security_enabled`
             // is off by default and the web server honours that -- with login off
             // there is no password at all, only the private-IP allowlist -- and
-            // this page renders the gateway password and the Groq key into input
-            // values.  A dialog whose whole job is to inform before opening a
+            // this page shows the Groq key and can change the gateway password.  A dialog whose whole job is to inform before opening a
             // listener must not tell somebody their config page is protected when
             // it is not.
             if secured {
@@ -8093,7 +8091,9 @@ impl eframe::App for App {
                 "Enabling this checkbox removes the allowlist entirely. \
                  Anyone on the public internet who can reach your \
                  telnet port will be able to connect — and without \
-                 Require Login, they will not need a password.",
+                 Require Login, they will not need a password. The same \
+                 goes for this gateway's web page, which shows the API \
+                 key, and for FTP.",
             );
             ui.add_space(6.0);
             ui.label(

@@ -741,8 +741,7 @@ impl TelnetSession {
     /// The decision is separated from the doing because the decision is the
     /// part with rules in it — which unit, whose read-only flag wins, what to
     /// skip — and none of that should need a live session to test.
-    fn cpm_boot_attach_mounts(
-        &self,
+    async fn cpm_boot_attach_mounts(
         machine: &mut BootMachine,
         disks: &mut [Option<BootDisk>],
         writable: bool,
@@ -829,7 +828,7 @@ impl TelnetSession {
                 drop(m.fs.lock());
             }
             let remount = lent.as_ref().map(|_| step.unit);
-            let bytes = match std::fs::read(&step.path) {
+            let bytes = match tokio::fs::read(&step.path).await {
                 Ok(b) => b,
                 Err(e) => {
                     give_back(step.unit, lent, &mut remounts.taken);
@@ -1009,16 +1008,16 @@ impl TelnetSession {
         // names what it knows about and refuses the rest, which for stock
         // Altair CP/M means A: to D:.  We present the hardware and let the disk
         // decide, exactly as with everything else on this path.
-        let notes = match self
-            .cpm_boot_attach_mounts(
-                &mut machine,
-                &mut disks,
-                writable,
-                &mut remounts,
-                image,
-                &machine_key,
-            )
-        {
+        let attached = Self::cpm_boot_attach_mounts(
+            &mut machine,
+            &mut disks,
+            writable,
+            &mut remounts,
+            image,
+            &machine_key,
+        )
+        .await;
+        let notes = match attached {
             Ok(n) => n,
             Err(why) => {
                 drop(remounts);
@@ -1352,6 +1351,11 @@ impl TelnetSession {
         drop(busy);
         drop(remounts);
         drop(disks);
+        // The call and the screen with them: no machine is left to answer the
+        // one or paint the other, and a caller would hold a silent line until
+        // the key was pressed.
+        drop(modem);
+        drop(screen);
 
         self.send_line("").await?;
         self.send_line(&format!("  {}", self.dim("Returned to the gateway."))).await?;
@@ -1826,13 +1830,11 @@ impl TelnetSession {
                 // look like a runaway program, which is a mistake this project
                 // has already made once.
                 if machine.stuck_polls() > 1_000_000 {
-                    self.send_line("").await?;
-                    self.send_line(&format!(
-                        "  {}",
-                        self.red("Stopped: the guest is waiting for a")
-                    ))
-                    .await?;
-                    self.send_line(&format!("  {}", self.red("sector that never arrives."))).await?;
+                    // Held with the other notices: this visit is over, and the
+                    // main menu clears a line said here before it can be read.
+                    let lines =
+                        [self.red("Stopped: the guest is waiting for a"), self.red("sector that never arrives.")];
+                    self.held_print_notices.extend(lines);
                     glog!("CP/M boot: controller stalled — the disk is not advancing");
                     return Ok(());
                 }
@@ -1862,7 +1864,7 @@ mod tests {
         let rest = &body[claim..];
         let lend = rest.find("let lent = registry::lend_for_boot(step.unit);").expect("the loan");
         let wait = rest.find("drop(m.fs.lock());").expect("an in-flight write waited out");
-        let read = rest.find("std::fs::read(&step.path)").expect("the read");
+        let read = rest.find("tokio::fs::read(&step.path)").expect("the read, off the runtime");
         let insert = rest.find("machine.insert(step.unit").expect("the insert");
         assert!(lend < wait && wait < read && read < insert, "lent, waited, read, inserted -- in that order");
         // Both failures give the drive back.

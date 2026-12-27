@@ -484,21 +484,16 @@ fn place_one_terminal(dir: &std::path::Path, where_: &str, name: &str, bytes: &[
     // the process id so two gateways sharing a transfer directory cannot
     // collide either.
     let tmp = path.with_extension(format!("t{}", std::process::id()));
-    let placed = match std::fs::write(&tmp, bytes) {
-        Ok(()) => std::fs::rename(&tmp, &path),
-        Err(e) => Err(e),
-    };
-    match placed {
+    // Synced before the rename: a file already there is never placed again, so
+    // one a power cut left empty would stay empty for good.
+    match crate::durable::replace(&tmp, &path, bytes, false) {
         Ok(()) => glog!(
             "CP/M: placed the bundled {} ({} bytes) in {}",
             name,
             bytes.len(),
             where_
         ),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp); // don't leave litter
-            glog!("CP/M: could not place {} in {}: {}", name, where_, e);
-        }
+        Err(e) => glog!("CP/M: could not place {} in {}: {}", name, where_, e),
     }
 }
 

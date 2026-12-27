@@ -46,6 +46,7 @@ mod bindwatch;
 mod config;
 mod cpm;
 mod credential;
+mod durable;
 mod ftp;
 mod gui;
 mod instance;

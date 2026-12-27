@@ -2636,8 +2636,8 @@ fn test_a_refused_key_offer_is_retried_later_and_logged_once() {
     latch.revoked();
     assert!(latch.should_offer(t1 + ENROL_RETRY_AFTER * 100), "a revoked key is never re-enrolled");
     let src = include_str!("../relay.rs").replace("\r\n", "\n");
-    let refused = src.find("Ok(_) => {\n                    note_relay_key_auth(false);").expect("the refused-key arm");
-    let arm = &src[refused..refused + 400];
+    let refused = src.find("Ok(refusal) => {\n                    if hung_up_on(&refusal) {").expect("the refused-key arm");
+    let arm = &src[refused..refused + 600];
     assert!(arm.contains("enrol_latch().revoked();"), "a refused key leaves the old enrolment standing");
 }
 
@@ -3020,4 +3020,24 @@ async fn test_a_taken_reply_reads_as_taken() {
     // The hello itself is still a hello.
     let mut wire: &[u8] = &super::RELAY_HELLO;
     assert!(super::read_relay_hello(&mut wire, Duration::from_secs(1)).await.is_ok());
+}
+
+/// A master that hangs up during the login refused nothing: it may only be
+/// full.  Taken for a refusal, a correct password was thrown away.
+#[test]
+fn test_a_hang_up_in_the_login_is_not_a_refusal() {
+    use russh::client::AuthResult;
+    use russh::MethodSet;
+    let failure = |remaining_methods| AuthResult::Failure { remaining_methods, partial_success: false };
+    assert!(super::hung_up_on(&failure(MethodSet::empty())));
+    assert!(!super::hung_up_on(&failure(MethodSet::server_supported())));
+    assert!(!super::hung_up_on(&AuthResult::Success));
+    // Asked at both logins, before anything is forgotten.
+    let src = include_str!("../relay.rs").replace("\r\n", "\n");
+    let at = src.find("async fn connect_master_session(").expect("the login");
+    let body = &src[at..at + src[at..].find("\n}\n").unwrap()];
+    let asked: Vec<_> = body.match_indices("hung_up_on(&refusal)").map(|(i, _)| i).collect();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0] < body.find("enrol_latch().revoked()").unwrap());
+    assert!(asked[1] < body.find("note_refused_password(").unwrap());
 }

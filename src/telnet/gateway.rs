@@ -1584,7 +1584,13 @@ impl TelnetSession {
 
         // Connect to remote SSH server
         let ssh_config = std::sync::Arc::new(russh::client::Config {
-            inactivity_timeout: Some(std::time::Duration::from_secs(600)),
+            // No `inactivity_timeout`: how long a quiet session may last is
+            // `idle_timeout_secs`, which the bridge applies.  Ten minutes here
+            // cut a login left at its prompt whatever that was set to.  The
+            // keepalive finds a remote that has gone, as on our other links.
+            inactivity_timeout: None,
+            keepalive_interval: Some(std::time::Duration::from_secs(30)),
+            keepalive_max: 3,
             ..Default::default()
         });
         let server_key_slot: Arc<std::sync::Mutex<Option<russh::keys::PublicKey>>> =
@@ -1789,8 +1795,8 @@ impl TelnetSession {
         // Authenticate using the configured mode.  The server-config
         // `ssh_gateway_auth` key dictates the method: "key" uses the
         // gateway's own auto-generated Ed25519 client key (copy the
-        // public half printed by `cat gateway_client_key.pub` into the
-        // remote's `~/.ssh/authorized_keys` first); "password" prompts
+        // public half, shown in the desktop's Server > More... or by
+        // `ssh-keygen -y -f` on the key file, into the remote's `~/.ssh/authorized_keys` first); "password" prompts
         // the operator each time.  No silent fallback — the remote sees
         // exactly one auth method, so failures are unambiguous.
         let mut authed = false;

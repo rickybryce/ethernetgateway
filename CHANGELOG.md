@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Kermit resume:** with *Resume partial files* on, a binary upload that
+  breaks off is kept under its own name, so the sender's `RESEND` can finish
+  it. Text files, and uploads the sender cancels, are not kept, and a file
+  that already exists is never replaced by an incomplete one.
+
+### Changed
+
+- **Web Save and Restart** does not restart when a port was refused because
+  another server uses it. It drops nobody for a change that was not made.
+- **Add-ons with a window:** a caller waiting for the window (`gui_wait`)
+  returns to the list after the session's idle timeout. The window stays open.
+- **Limits:** the Kermit server listener takes at most `max_sessions` callers;
+  `punter_max_bad_rounds` is at most 1000 and `kermit_resume_max_age_hours` at
+  most 8760. A number the web page does not take is named after the save.
+- **Reset Defaults** says that it turns the login off, and what it clears.
+
+### Fixed
+
+- **A caller that stops reading** is dropped after a while. It held the
+  session, and the remote host behind it, for as long as it stayed connected,
+  whatever the idle timeout. Idle telnet connections use TCP keepalive.
+- **SSH gateway:** a quiet session is no longer closed after ten minutes; a
+  dead one still is. A second shell on one SSH connection works after the
+  first ends.
+- **SSH keys:** a key file that cannot be read is no longer taken for an empty
+  one and written over. Keys, settings and finished files are synced to disk
+  before they replace the old ones.
+- **Relay:** a slave whose master is full, or hangs up during the login, no
+  longer reports its key as refused and drops the stored password. A lost
+  relay shows as down. A relayed Kermit port follows a change of master.
+- **Settings:** a change that did not reach the file (a full disk) is reported
+  on the telnet screens. The desktop's Save keeps lines edited in the file by
+  hand.
+- **Serial modem:** the end of a long reply (`AT?`) is not lost at low speeds,
+  and a call nobody answers any more stops ringing.
+- **CP/M:** a program that does not read the modem no longer blocks the caller
+  who is ringing it. Notes in the `images` and `roms` folders that are not
+  UTF-8 are left alone. The modem and the screen are given back before the
+  last wait for a key.
+- **Kermit:** a line that echoes ends an upload instead of going on for ever.
+  The Upload menu asks again for a damaged first packet. A server-mode `GET`
+  sends the file's permissions, as the menu does. A changed transfer folder
+  applies to uploads on an always-on serial port at once, as it did to `GET`.
+- **ZMODEM:** a file the receiver skips is reported as refused, not as
+  complete, and a sender that gives up in the middle of a file is believed at
+  once.
+- **YMODEM:** one noise byte between two files no longer ends the batch.
+- **FTP:** the name of a file being uploaded is held against every other way
+  of saving one, and its temporary file cannot be listed, sent or deleted.
+- **Add-ons:** keys an add-on does not read no longer keep a processor busy
+  after it closed its input, and an update that was cut off between its two
+  renames is put back instead of deleted.
+
 ## [1.1.4] - 2026-12-27
 
 ### Changed

@@ -605,7 +605,7 @@ impl TelnetSession {
     /// it, or an FTP upload is on its way to that name.  An upload renames
     /// itself over whatever holds the name when it finishes, so a destination
     /// is asked about too, whether or not it exists yet.
-    pub(in crate::telnet) fn file_change_refusal(path: &std::path::Path) -> Option<&'static str> {
+    pub(crate) fn file_change_refusal(path: &std::path::Path) -> Option<&'static str> {
         crate::cpm::outside_change_refusal(path)
             .or_else(|| crate::ftp::store::is_being_written(path).then_some("Being uploaded by FTP."))
     }

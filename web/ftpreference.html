@@ -857,7 +857,7 @@
                 <p class="intro">FTP follows <em>Require Login</em>, exactly as telnet does.</p>
                 <table class="data-table">
                     <tr><th>Setting</th><th>Who may connect</th><th>Login</th></tr>
-                    <tr><td>Require Login <strong>off</strong></td><td>Private addresses only (RFC&nbsp;1918, loopback, link-local, ULA) &mdash; unless <em>IP Safety</em> is disabled. <em>Block gateway connections</em> refuses this network&rsquo;s router.</td><td>Anonymous: any username, any password.</td></tr>
+                    <tr><td>Require Login <strong>off</strong></td><td>Private addresses only (RFC&nbsp;1918, loopback, link-local, ULA) &mdash; unless <em>IP Safety</em> is disabled. <em>Block connections from the router</em> refuses this network&rsquo;s router.</td><td>Anonymous: any username, any password.</td></tr>
                     <tr><td>Require Login <strong>on</strong></td><td>Any address (the login is the gate).</td><td>The gateway&rsquo;s username and password. <code>anonymous</code> / <code>ftp</code> are refused at once, and that refusal is <em>not</em> counted against you &mdash; browsers and clients try it on their own.</td></tr>
                 </table>
                 <ul class="dim-text">

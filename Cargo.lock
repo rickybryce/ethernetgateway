@@ -1215,6 +1215,7 @@ dependencies = [
  "serialport",
  "sha2",
  "signal-hook",
+ "socket2",
  "tokio",
  "ureq",
  "url",

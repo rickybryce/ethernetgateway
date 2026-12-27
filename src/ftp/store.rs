@@ -113,9 +113,22 @@ fn writing() -> &'static Mutex<HashSet<PathBuf>> {
 
 /// By identity (`same_host_file`), so a session spelling the file in another
 /// case on a case-insensitive disk still sees the claim.
+///
+/// A name that does not exist yet is looked up through its folder: a claim is
+/// held under the folder's real path, and most callers have a relative one
+/// (`transfer_dir` is, by default), which matched nothing.
 pub(crate) fn is_being_written(p: &Path) -> bool {
     let held: Vec<PathBuf> = writing().lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
-    held.iter().any(|k| crate::cpm::same_host_file(k, p))
+    if held.is_empty() {
+        return false;
+    }
+    let in_folder = p.file_name().and_then(|leaf| {
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Some(dir.canonicalize().ok()?.join(leaf))
+    });
+    held.iter().any(|k| {
+        crate::cpm::same_host_file(k, p) || in_folder.as_ref().is_some_and(|q| crate::cpm::same_host_file(k, q))
+    })
 }
 
 /// Whether an upload is running into the folder `dir` or one below it.  Its
@@ -177,6 +190,8 @@ pub struct Upload {
     ends_here: bool,
     target: PathBuf,
     _claim: WriteClaim,
+    /// On the temporary file, which another session could otherwise delete.
+    _temp_claim: Option<WriteClaim>,
 }
 
 impl Upload {
@@ -547,7 +562,16 @@ impl LocalStore {
         .await?;
         let ends_here = matches!(mode, WriteMode::At(_));
         let unsaved_new = mode == WriteMode::New;
-        Ok(Upload { file: tokio::fs::File::from_std(file), temp, unsaved_new, target, ends_here, _claim: claim })
+        let temp_claim = temp.as_deref().and_then(|t| WriteClaim::take(t).ok());
+        Ok(Upload {
+            file: tokio::fs::File::from_std(file),
+            temp,
+            unsaved_new,
+            target,
+            ends_here,
+            _claim: claim,
+            _temp_claim: temp_claim,
+        })
     }
 
     /// The symlink a path names, if its last component is one: the link

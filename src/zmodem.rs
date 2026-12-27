@@ -1946,6 +1946,10 @@ where
                 continue;
             }
             ZABORT => return Err("ZMODEM: sender aborted".into()),
+            // Both end the session, as between files.  Asked to repeat, they
+            // ran the error budget out and ended in "too many errors".
+            ZFERR => return Err("ZMODEM: sender reported a file I/O error (ZFERR)".into()),
+            ZFIN => return Err("ZMODEM: sender ended the session inside a file".into()),
             other => {
                 if verbose {
                     glog!(
@@ -2240,6 +2244,9 @@ pub(crate) async fn zmodem_send_with(
     //     ZFILE + subpacket → ZRPOS (accept) or ZSKIP (skip)
     //     if accepted: ZDATA + subpackets → ZEOF → ZRINIT
     //   after last file: ZFIN → ZFIN → "OO"
+    //
+    // Files the receiver answered with ZSKIP -- its own "no" to them.
+    let mut refused: Vec<&str> = Vec::new();
     for f in files {
         let (filename, data) = (f.name, f.data);
         if verbose {
@@ -2399,6 +2406,7 @@ pub(crate) async fn zmodem_send_with(
         }
 
         if skipped {
+            refused.push(filename);
             continue;
         }
 
@@ -2411,14 +2419,18 @@ pub(crate) async fn zmodem_send_with(
         // zero-length files (or start_pos already at EOF) it sends no ZDATA
         // and returns immediately — jumping straight to ZEOF — since an
         // orphan ZDATA header with no subpacket desyncs the receiver.
-        if send_zdata_run(
+        match send_zdata_run(
             reader, writer, &mut state, data, start_pos, is_tcp, esc,
             rx_window, frame_timeout, max_retries, verbose,
         )
         .await?
-            == DataRun::Skipped
         {
-            continue;
+            DataRun::Sent => {}
+            DataRun::Refused => {
+                refused.push(filename);
+                continue;
+            }
+            DataRun::Finished => continue,
         }
 
         // ─── Phase 4: ZEOF → ZRINIT ──────────────────────────
@@ -2457,16 +2469,19 @@ pub(crate) async fn zmodem_send_with(
                     // recovery the same ACK-gating and retry discipline as the
                     // initial data phase instead of a divergent inline copy.
                     let resume = (h.position() as usize).min(data.len());
-                    if send_zdata_run(
+                    match send_zdata_run(
                         reader, writer, &mut state, data, resume, is_tcp, esc,
                         rx_window, frame_timeout, max_retries, verbose,
                     )
                     .await?
-                        == DataRun::Skipped
                     {
-                        break;
+                        DataRun::Sent => continue,
+                        DataRun::Refused => {
+                            refused.push(filename);
+                            break;
+                        }
+                        DataRun::Finished => break,
                     }
-                    continue;
                 }
                 Ok(Err(ref e)) if is_peer_cancel(e) => {
                     if verbose {
@@ -2527,6 +2542,11 @@ pub(crate) async fn zmodem_send_with(
     raw_write_bytes(writer, b"OO", is_tcp).await.ok();
     if verbose {
         glog!("ZMODEM send: sent 'OO' (over-and-out)");
+    }
+    // The session ended cleanly, but not everything was delivered: said as the
+    // Kermit sender says it, where this read "Download complete!".
+    if !refused.is_empty() {
+        return Err(format!("{}: {}", crate::kermit::REFUSED_BY_RECEIVER, refused.join(", ")));
     }
     Ok(())
 }
@@ -2734,7 +2754,7 @@ async fn send_zdata_run(
                         if verbose {
                             glog!("ZMODEM send: receiver skipped the file (frame 0x{:02X})", h.frame);
                         }
-                        return Ok(DataRun::Skipped);
+                        return Ok(if h.frame == ZSKIP { DataRun::Refused } else { DataRun::Finished });
                     }
                     // And ZFIN ends the session, as ZABORT does.
                     Ok(Ok(h)) if h.frame == ZFIN => {
@@ -2753,11 +2773,14 @@ async fn send_zdata_run(
 }
 
 /// How a file's data phase ended: all of it sent (ZEOF follows), or the
-/// receiver said it is finished with the file -- no ZEOF, on to the next.
+/// receiver said it is done with the file -- no ZEOF, on to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DataRun {
     Sent,
-    Skipped,
+    /// ZSKIP: it does not want the file.
+    Refused,
+    /// ZRINIT: ready for the next, which may mean it already has this one.
+    Finished,
 }
 
 async fn send_zeof(
@@ -3539,7 +3562,8 @@ mod tests {
         })
         .await
         .expect("the sender kept retransmitting after ZSKIP");
-        assert!(sent.is_ok(), "{sent:?}");
+        // Not delivered, so not "Download complete!".
+        assert_eq!(sent.unwrap_err(), "Refused by receiver: big.bin");
         let zdata = seen.windows(4).filter(|w| *w == b"*\x18A\x0a").count();
         assert_eq!(zdata, 1, "ZDATA was sent again after ZSKIP");
     }
@@ -3867,7 +3891,7 @@ mod tests {
         ];
         let (received, send_result) =
             zmodem_batch_round_trip(batch, |idx, _, _| idx != 0).await;
-        send_result.expect("sender failed");
+        assert_eq!(send_result.unwrap_err(), "Refused by receiver: reject_me.bin");
         assert_eq!(
             received.len(),
             1,
@@ -3890,7 +3914,7 @@ mod tests {
         ];
         let (received, send_result) =
             zmodem_batch_round_trip(batch, |_, _, _| false).await;
-        send_result.expect("sender failed");
+        assert_eq!(send_result.unwrap_err(), "Refused by receiver: one, two");
         assert!(received.is_empty());
     }
 
@@ -4030,6 +4054,23 @@ mod tests {
             Err(e) if e.contains("aborted") => {}
             Err(e) => panic!("expected 'aborted' error, got Err({:?})", e),
             Ok(_) => panic!("expected abort error, receiver returned Ok"),
+        }
+    }
+
+    /// ZFERR and ZFIN inside a file end the session at once, as between files;
+    /// they were answered with ZRPOS until the error budget ran out.
+    #[tokio::test]
+    async fn test_a_sender_that_gives_up_inside_a_file_is_believed() {
+        for (frame, says) in [(ZFERR, "file I/O error"), (ZFIN, "inside a file")] {
+            let mut wire = build_hex_header(ZFILE, [0; 4]);
+            wire.extend(build_subpacket(b"part.bin\x00300 0 0 0\x00", ZCRCW));
+            wire.extend(build_hex_header(frame, [0; 4]));
+            let mut said = Vec::new();
+            let got = zmodem_receive(&mut &wire[..], &mut said, false, false, |_, _, _| true).await;
+            let e = got.err().expect("nothing was received");
+            assert!(e.contains(says), "{e}");
+            let zrpos = said.windows(6).filter(|w| *w == b"**\x18B09").count();
+            assert_eq!(zrpos, 1, "it was asked to go on");
         }
     }
 
@@ -4355,7 +4396,7 @@ mod tests {
                 break;
             }
         }
-        sender.await.unwrap().expect("sender failed after ZCHALLENGE");
+        assert_eq!(sender.await.unwrap().unwrap_err(), "Refused by receiver: file.bin", "after ZCHALLENGE");
     }
 
     // ─── ZCRC (sender answers a verified-resume request) ─────
@@ -4460,7 +4501,7 @@ mod tests {
                 break;
             }
         }
-        sender.await.unwrap().expect("sender failed after ZCRC");
+        assert_eq!(sender.await.unwrap().unwrap_err(), "Refused by receiver: resume.bin", "after ZCRC");
     }
 
     #[tokio::test]
@@ -5804,7 +5845,7 @@ mod tests {
                 size.map(|s| s < 100).unwrap_or(true)
             })
             .await;
-        send_result.expect("sender failed");
+        assert_eq!(send_result.unwrap_err(), "Refused by receiver: huge");
         assert_eq!(received.len(), 2);
         assert_eq!(received[0].filename, "tiny");
         assert_eq!(received[1].filename, "also_tiny");
@@ -6335,7 +6376,7 @@ mod tests {
         let send_result =
             zmodem_send(&mut rz_stdout, &mut rz_stdin, &batch, false, true).await;
         let _ = rz.wait().await;
-        send_result.expect("zmodem_send against rz failed");
+        assert_eq!(send_result.unwrap_err(), "Refused by receiver: existing.dat");
 
         let existing_after = std::fs::read(tmp.join("existing.dat")).unwrap();
         assert_eq!(

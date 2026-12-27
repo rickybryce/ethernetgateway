@@ -2975,9 +2975,9 @@ fn save_bookmarks(bookmarks: &[Bookmark]) -> bool {
     static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = format!("{}.{}.{}.tmp", BOOKMARKS_FILE, std::process::id(), n);
-    if let Err(e) = std::fs::write(&tmp, &content).and_then(|()| std::fs::rename(&tmp, BOOKMARKS_FILE)) {
+    let (tmp, dst) = (std::path::Path::new(&tmp), std::path::Path::new(BOOKMARKS_FILE));
+    if let Err(e) = crate::durable::replace(tmp, dst, content.as_bytes(), false) {
         glog!("Warning: could not save bookmarks: {}", e);
-        let _ = std::fs::remove_file(&tmp);
         return false;
     }
     true

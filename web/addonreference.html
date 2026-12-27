@@ -889,7 +889,7 @@ ethernetgateway-data/AddOns/
                     <tr><td><code>idle_minutes</code></td><td>Ended after this long with nothing sent either way; <code>0</code> keeps the session&rsquo;s own idle timeout</td><td><code>0</code></td></tr>
                     <tr><td><code>max_minutes</code></td><td>Ended after this long in all</td><td><code>0</code> (none)</td></tr>
                     <tr><td><code>single_instance</code></td><td>Only one caller at a time on the terminal side</td><td><code>no</code></td></tr>
-                    <tr><td><code>gui_wait</code></td><td>A caller who opens the window waits for it to close (ESC twice closes it). The program must be the window itself: a launcher that hands off and exits counts as closed at once</td><td><code>no</code></td></tr>
+                    <tr><td><code>gui_wait</code></td><td>A caller who opens the window waits for it to close (ESC twice closes it), or until the session&rsquo;s idle timeout, which leaves it open. The program must be the window itself: a launcher that hands off and exits counts as closed at once</td><td><code>no</code></td></tr>
                 </table>
             </div>
 

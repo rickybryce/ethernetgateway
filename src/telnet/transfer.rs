@@ -258,11 +258,17 @@ impl TelnetSession {
     /// is already present (caller decides whether that's "skip" or a
     /// fatal upload error), or `SaveError::WriteFailed` for any other
     /// I/O failure.
-    pub(in crate::telnet) async fn save_received_file(
+    pub(crate) async fn save_received_file(
         path: &std::path::Path,
         data: &[u8],
         meta: Option<&crate::xmodem::YmodemReceiveMeta>,
     ) -> Result<(), SaveError> {
+        // Taken, though nothing is there yet: an FTP upload to this name
+        // renames itself over whatever holds it when it finishes, so a file
+        // saved here meanwhile was reported saved and then replaced.
+        if crate::ftp::store::is_being_written(path) {
+            return Err(SaveError::AlreadyExists);
+        }
         match tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -271,7 +277,12 @@ impl TelnetSession {
         {
             Ok(mut file) => {
                 use tokio::io::AsyncWriteExt;
-                if file.write_all(data).await.is_err() || file.flush().await.is_err() {
+                // Synced: MOVE erases the original next, and "saved" should
+                // still be true after a power cut.
+                if file.write_all(data).await.is_err()
+                    || file.flush().await.is_err()
+                    || file.sync_all().await.is_err()
+                {
                     // We created it, so the damaged copy is ours to remove: left
                     // behind, it holds the name and every later upload, COPY
                     // and MOVE refuses it as "already exists".
@@ -315,10 +326,9 @@ impl TelnetSession {
     ) -> Result<(), SaveError> {
         use std::io::Write;
         if replace_existing {
-            // Resume: write to <name>.kermit-resume.tmp, fsync,
-            // rename over the partial.  POSIX rename is atomic
-            // within a filesystem; on failure we leave .tmp behind
-            // but the original partial is untouched.
+            // Resume: write to <name>.kermit-resume.tmp, sync, rename over
+            // the partial.  Until the rename the partial is untouched, and
+            // on a failure it stays and the .tmp goes.
             let mut tmp_path = path.to_path_buf();
             let mut tmp_name = tmp_path
                 .file_name()
@@ -326,31 +336,15 @@ impl TelnetSession {
                 .unwrap_or_default();
             tmp_name.push(".kermit-resume.tmp");
             tmp_path.set_file_name(tmp_name);
-            // Clear a leftover first and then claim the name with
-            // `create_new`: a truncating open would follow a symlink
-            // sitting at this name and write through it.  `remove_file`
-            // removes a link itself, never its target.
-            let _ = std::fs::remove_file(&tmp_path);
-            let mut file = match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-            {
-                Ok(f) => f,
-                Err(_) => return Err(SaveError::WriteFailed),
-            };
-            if file.write_all(data).is_err() || file.flush().is_err() {
-                drop(file);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(SaveError::WriteFailed);
-            }
-            drop(file);
-            if std::fs::rename(&tmp_path, path).is_err() {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(SaveError::WriteFailed);
-            }
+            // `replace` clears a leftover and claims the name with
+            // `create_new`, so a symlink sitting there is not followed.
+            crate::durable::replace(&tmp_path, path, data, false).map_err(|_| SaveError::WriteFailed)?;
             Self::apply_ymodem_meta(path, meta);
             return Ok(());
+        }
+        // See `save_received_file`.
+        if crate::ftp::store::is_being_written(path) {
+            return Err(SaveError::AlreadyExists);
         }
         match std::fs::OpenOptions::new()
             .write(true)
@@ -459,8 +453,9 @@ impl TelnetSession {
         let filename = converted.as_str();
         if resumed {
             // Resume replaces the partial it pre-loaded — exact name only --
-            // unless that "partial" is a disk the CP/M emulator is using.
-            if crate::cpm::outside_change_refusal(&dir.join(filename)).is_some() {
+            // unless that "partial" is a disk the CP/M emulator is using, or a
+            // file an FTP client is writing.
+            if Self::file_change_refusal(&dir.join(filename)).is_some() {
                 return Err(SaveError::WriteFailed);
             }
             return Self::save_received_file_sync(&dir.join(filename), data, meta, true)
@@ -598,7 +593,8 @@ impl TelnetSession {
         let Some(name) = Self::safe_upload_name(sender) else {
             return Err((shown(), "no usable filename"));
         };
-        if dir.join(&name).exists() {
+        let path = dir.join(&name);
+        if path.exists() || crate::ftp::store::is_being_written(&path) {
             return Err((name, "already exists"));
         }
         // Keyed as the filesystem compares: on Windows and macOS `Readme.txt`
@@ -658,7 +654,7 @@ impl TelnetSession {
         Ok(())
     }
 
-    pub(in crate::telnet) async fn list_transfer_entries_in(
+    pub(crate) async fn list_transfer_entries_in(
         path: &std::path::Path,
     ) -> Result<Vec<(String, u64, bool)>, std::io::Error> {
         let mut dir = match tokio::fs::read_dir(&path).await {
@@ -672,6 +668,11 @@ impl TelnetSession {
                 Err(_) => continue,
             };
             if let Some(name) = entry.file_name().to_str() {
+                // An FTP upload on its way, not a file yet: `ERA *.*` here
+                // deleted it under the client.  FTP's own listing hides them.
+                if name.starts_with(crate::ftp::store::TEMP_PREFIX) {
+                    continue;
+                }
                 if metadata.is_dir() {
                     entries.push((name.to_string(), 0, true));
                 } else if metadata.is_file() {
@@ -969,15 +970,15 @@ impl TelnetSession {
                     save_name = name;
                     // Asked again at the save, not only at the prompt: a disk
                     // can be mounted or booted while the transfer runs.
-                    let in_use = if overwrite {
-                        crate::cpm::outside_change_refusal(&save_path)
-                    } else {
-                        None
-                    };
+                    let arriving = crate::ftp::store::is_being_written(&save_path);
+                    if arriving && ci < last {
+                        continue;
+                    }
+                    let in_use = if overwrite || arriving { Self::file_change_refusal(&save_path) } else { None };
                     failure = if overwrite && Self::is_symlink(&save_path).await {
                         Some(("That name is a link; not replaced.".into(), "a link; not replaced"))
                     } else if let Some(why) = in_use {
-                        Some((why.to_string(), "in use; not replaced"))
+                        Some((why.to_string(), "in use; not saved"))
                     } else {
                         // **An overwrite is written beside the file and renamed
                         // over it**, never truncated in place: a write that
@@ -1002,10 +1003,14 @@ impl TelnetSession {
                         opts.write(true).create_new(true);
                         match opts.open(target).await {
                             Ok(mut file) => {
-                                let written = match file.write_all(data).await {
-                                    Ok(()) => file.flush().await,
-                                    Err(e) => Err(e),
-                                };
+                                // Synced, so an overwrite never leaves an
+                                // empty file where the old one was.
+                                let written = async {
+                                    file.write_all(data).await?;
+                                    file.flush().await?;
+                                    file.sync_all().await
+                                }
+                                .await;
                                 drop(file);
                                 let placed = match (written, &temp) {
                                     (Ok(()), Some(t)) => tokio::fs::rename(t, &save_path).await,
@@ -1182,9 +1187,9 @@ impl TelnetSession {
             }
             // Before the transfer, not after it: overwriting a disk the CP/M
             // emulator is using loses the work saved to it (see
-            // `outside_change_refusal`), and nobody should sit through an
+            // `file_change_refusal`), and nobody should sit through an
             // upload only to be told so.  The save asks again.
-            if let Some(why) = crate::cpm::outside_change_refusal(&filepath) {
+            if let Some(why) = Self::file_change_refusal(&filepath) {
                 self.show_error(why).await?;
                 return Ok(());
             }

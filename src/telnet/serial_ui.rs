@@ -1872,6 +1872,7 @@ impl TelnetSession {
 
         // Create progress channel
         let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(16);
+        let mine = tx.downgrade();
 
         if !crate::serial::request_ring(id, tx) {
             self.send_line(&format!(
@@ -1981,7 +1982,7 @@ impl TelnetSession {
         // Drop the receiver to signal cancellation if we broke out early,
         // and clear the slot in case the serial thread never picked it up.
         drop(rx);
-        crate::serial::cancel_ring_request(id);
+        crate::serial::cancel_ring_request(id, &mine);
         // A command the user's client was half-way through stays ours, not
         // the "Press any key" prompt's (see `InboundTelnet::finish`).
         inbound.finish(&mut *self.reader).await;
@@ -2211,7 +2212,7 @@ impl TelnetSession {
                 "  ATVn       Numeric/verbose result codes",
                 "  ATQn       Quiet (Q1 suppresses results)",
                 "  ATXn       Result-code level 0-4 (see",
-                "             README for the table)",
+                "             the manual for the table)",
                 "  AT&Cn      DCD: 0=always on, 1=carrier",
                 "             (drives DTR->DCD when C is on)",
                 "  AT&Dn      DTR handling 0-3",

@@ -288,7 +288,10 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         Ok(())
     } else {
-        std::fs::copy(from, to).map(|_| ())
+        std::fs::copy(from, to)?;
+        // The folder it came from is removed once the new one is in place.
+        crate::durable::sync_file(to);
+        Ok(())
     }
 }
 
@@ -312,6 +315,11 @@ fn install_one(root: &Path, e: &Entry, get: &impl Fn(&File) -> Result<Vec<u8>, S
     let staging = root.join(format!(".{}.new", e.id));
     let old = root.join(format!(".{}.old", e.id));
     let _ = std::fs::remove_dir_all(&staging);
+    // Stopped between the two renames below, an update leaves the add-on under
+    // this name and nowhere else -- with what its users saved in it.
+    if !target.exists() && old.exists() {
+        std::fs::rename(&old, &target).map_err(|err| err.to_string())?;
+    }
     let _ = std::fs::remove_dir_all(&old);
     let built = (|| -> Result<(), String> {
         std::fs::create_dir_all(&staging).map_err(|err| err.to_string())?;
@@ -356,6 +364,7 @@ fn install_one(root: &Path, e: &Entry, get: &impl Fn(&File) -> Result<Vec<u8>, S
         let _ = std::fs::remove_dir_all(&staging);
         return Err(err.to_string());
     }
+    let _ = crate::cpm::image::sync_dir_of(&target);
     let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
@@ -626,6 +635,26 @@ mod tests {
         assert!(offers(&entries, &root, &[1, 1, 0]).is_empty(), "up to date now");
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// Stopped between its two renames, an update leaves the add-on, and all its
+    /// users saved, under the `.old` name only.  The next one put it back
+    /// instead of deleting it.
+    #[test]
+    fn test_an_update_cut_off_mid_swap_is_put_back() {
+        let root = tmp("cutoff");
+        let old = root.join(".cut.old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("scores.txt"), "999").unwrap();
+        super::super::fetch::mark(&old).unwrap();
+        let conf = b"version = 1.1\ncommand = c.sh\n".to_vec();
+        let list = format!("egw-addons 1\naddon\tcut\t1.1\t-\t-\n{}", file_line("cut/addon.conf", &conf, false));
+        let entry = parse(&list).unwrap().remove(0);
+        install_one(&root, &entry, &|_| Ok(conf.clone())).unwrap();
+        assert_eq!(std::fs::read(root.join("cut/addon.conf")).unwrap(), conf);
+        assert_eq!(std::fs::read_to_string(root.join("cut/scores.txt")).unwrap(), "999", "what it had saved is gone");
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// **Someone who starts the add-on while it downloads stops the swap.**
     /// The in-use check before the downloads is seconds old by the swap; asked
     /// again at the step that relies on it, the running copy is left alone.

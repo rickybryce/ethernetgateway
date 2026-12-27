@@ -364,6 +364,7 @@ impl TelnetSession {
     }
 
     pub(in crate::telnet) async fn clear_screen(&mut self) -> Result<(), std::io::Error> {
+        self.tell_of_a_failed_save().await?;
         match self.terminal_type {
             TerminalType::Petscii => self.send_raw(&[PETSCII_CLEAR]).await,
             TerminalType::Ansi => self.send_raw(ANSI_CLEAR.as_bytes()).await,
@@ -1465,7 +1466,7 @@ impl TelnetSession {
         self.send_line("").await?;
         self.send_line(&format!(
             "  {}",
-            self.green("ZMODEM upload detected — receiving...")
+            self.green("ZMODEM upload detected - receiving...")
         ))
         .await?;
         self.flush().await?;

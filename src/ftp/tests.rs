@@ -1763,3 +1763,37 @@ mod store_wire {
         assert_eq!(ch.read(&mut buf).await.unwrap(), 0, "the master hung up");
     }
 }
+
+/// **A name an FTP upload is on its way to is taken**, for every other way of
+/// saving a file, and its temporary file is nobody else's to see or delete.
+/// `transfer_dir` is a relative path by default, and is here.
+#[tokio::test]
+async fn test_an_upload_on_its_way_holds_its_name() {
+    use crate::telnet::{SaveError, TelnetSession};
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("claims", false);
+    let here = std::env::current_dir().unwrap();
+    let up: std::path::PathBuf = here.components().skip(1).map(|_| "..").collect();
+    let near = up.join(s.dir.strip_prefix("/").unwrap_or(&s.dir));
+    let store = super::store::LocalStore;
+    let upload = store.begin_write("/NEW.BIN", super::store::WriteMode::Replace).await.unwrap();
+    for dir in [&s.dir, &near] {
+        if !dir.is_dir() {
+            continue; // Windows: no `..` route between drives
+        }
+        let path = dir.join("NEW.BIN");
+        assert!(super::store::is_being_written(&path), "{}", path.display());
+        assert_eq!(TelnetSession::save_received_file(&path, b"x", None).await, Err(SaveError::AlreadyExists));
+        assert_eq!(TelnetSession::save_received_file_sync(&path, b"x", None, false), Err(SaveError::AlreadyExists));
+        let listed = TelnetSession::list_transfer_entries_in(dir).await.unwrap();
+        assert!(listed.is_empty(), "the temporary file is offered: {listed:?}");
+    }
+    let temp = std::fs::read_dir(&s.dir).unwrap().flatten().next().expect("the temporary file").path();
+    assert!(super::store::is_being_written(&temp), "{} can be deleted under the client", temp.display());
+    // Kermit numbers its copy, as for any name that is taken.
+    let kept = TelnetSession::save_received_file_collision_safe(&s.dir, "NEW.BIN", b"theirs", None, false);
+    assert_eq!(kept.as_deref(), Ok("NEW0.BIN"));
+    upload.finish().await.unwrap();
+    assert!(!super::store::is_being_written(&s.dir.join("NEW.BIN")), "the name was not given back");
+    assert_eq!(std::fs::read(s.dir.join("NEW.BIN")).unwrap(), b"");
+}

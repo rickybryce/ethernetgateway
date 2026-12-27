@@ -68,6 +68,8 @@ enum InterFileBlock0 {
     Invalid,
     /// The last file's EOT again: our ACK of it did not arrive.
     EotAgain,
+    /// CAN CAN: the sender cancelled the rest of the batch.
+    Cancelled,
     /// The peer sent something other than a block 0 (or nothing) — end the batch.
     NotBlock0,
 }
@@ -893,18 +895,22 @@ async fn receive_batch_into(
                     let outcome = tokio::time::timeout(
                         std::time::Duration::from_secs(inter_file_timeout),
                         async {
-                            // A stray byte or two is noise; more is a sender
-                            // that has gone back to its prompt, or a cancel.
+                            // A stray byte or two is noise -- a lone CAN too,
+                            // as everywhere else; more is a sender that has
+                            // gone back to its prompt.
                             const STRAY_BYTES: usize = 4;
                             let mut stray = 0;
                             // STX too: a 1K-framed block 0, as for file 1.
                             let b0_size = loop {
-                                match nvt_read_byte(reader, is_tcp, state).await? {
+                                let b = nvt_read_byte(reader, is_tcp, state).await?;
+                                if is_can_abort(b, state) {
+                                    return Ok(InterFileBlock0::Cancelled);
+                                }
+                                match b {
                                     SOH => break XMODEM_BLOCK_SIZE,
                                     STX => break XMODEM_1K_BLOCK_SIZE,
                                     // The ACK of the last one was lost.
                                     EOT => return Ok::<InterFileBlock0, String>(InterFileBlock0::EotAgain),
-                                    CAN => return Ok(InterFileBlock0::NotBlock0),
                                     _ if stray < STRAY_BYTES => stray += 1,
                                     _ => return Ok(InterFileBlock0::NotBlock0),
                                 }
@@ -996,6 +1002,8 @@ async fn receive_batch_into(
                         raw_write_byte(writer, ACK, is_tcp).await?;
                         if verbose { glog!("XMODEM recv: YMODEM end-of-batch ACKed"); }
                     }
+                    // The files already here are kept by the caller's receipt.
+                    InterFileBlock0::Cancelled => return Err("Transfer cancelled by sender".into()),
                     // NotBlock0 (incl. retries-exhausted): end without ACK.
                     // `Invalid` never reaches here — the loop always converts it
                     // to a NAK-retry or a `NotBlock0` break — but the arm is
@@ -6226,7 +6234,8 @@ mod tests {
 
         let mut rx = Command::new("rx")
             .arg("-c") // CRC-16 mode
-            .arg(&out_path)
+            .current_dir(&tmp) // `rx` refuses an absolute path when restricted
+            .arg("received.dat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -6297,7 +6306,8 @@ mod tests {
         let payload = b"checksum-mode round trip across legacy XMODEM\n".to_vec();
 
         let mut rx = Command::new("rx")
-            .arg(&out_path) // no -c: defaults to checksum
+            .current_dir(&tmp)
+            .arg("received.dat") // no -c: defaults to checksum
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -6370,7 +6380,8 @@ mod tests {
 
         let mut rx = Command::new("rx")
             .arg("-c") // CRC-16; rx auto-detects STX vs SOH
-            .arg(&out_path)
+            .current_dir(&tmp) // `rx` refuses an absolute path when restricted
+            .arg("received.dat")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -7339,6 +7350,30 @@ mod tests {
             err.contains("file-count"),
             "must reject for the file-count cap specifically, got: {err}"
         );
+    }
+
+    /// Between files, one CAN is line noise and two are the sender's cancel,
+    /// as everywhere else.  One ended the batch, and it was called a success.
+    #[tokio::test]
+    async fn test_a_can_between_files_needs_a_second_one() {
+        let one = |name: &str, body: &[u8]| {
+            let mut p = [SUB; XMODEM_BLOCK_SIZE];
+            p[..body.len()].copy_from_slice(body);
+            let mut w = ymodem_frame(0, &ymodem_block0_payload(name, body.len()));
+            w.extend(ymodem_frame(1, &p));
+            w.push(EOT);
+            w
+        };
+        let mut wire = one("a.txt", b"first");
+        wire.push(CAN);
+        wire.extend(one("b.txt", b"second"));
+        let files = replay_ymodem_batch(&wire).await.expect("noise is not a cancel");
+        assert_eq!(files.len(), 2, "one noise byte dropped the rest of the batch");
+
+        let mut wire = one("a.txt", b"first");
+        wire.extend([CAN, CAN]);
+        let e = replay_ymodem_batch(&wire).await.expect_err("a cancelled batch is not a success");
+        assert!(e.contains("cancelled by sender"), "{e}");
     }
 
     /// A corrupt inter-file block 0 (bad CRC) with no following retransmit must

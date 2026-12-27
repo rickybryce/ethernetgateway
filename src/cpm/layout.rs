@@ -80,6 +80,9 @@ fn write_roms_readme(roms: &Path) {
             }
         }
         Ok(_) => {}
+        // Only a file that is not there.  One that will not read as UTF-8 is
+        // the operator's own notes in another character set.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
         Err(_) => {
             if let Err(e) = std::fs::write(&path, &current) {
                 crate::glog!("CP/M: could not write {}: {}", path.display(), e);
@@ -197,6 +200,9 @@ fn write_images_readme(images: &Path) {
         }
         // Ours and already current, or somebody else's: leave it alone.
         Ok(_) => {}
+        // Only a file that is not there.  One that will not read as UTF-8 is
+        // the operator's own notes in another character set.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
         Err(_) => {
             if let Err(e) = std::fs::write(&path, &current) {
                 crate::glog!("CP/M: could not write {}: {}", path.display(), e);
@@ -647,6 +653,9 @@ fn write_repo_disks(images: &Path) {
             }
         }
         Ok(_) => {}
+        // Only a file that is not there.  One that will not read as UTF-8 is
+        // the operator's own notes in another character set.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
         Err(_) => {
             if let Err(e) = std::fs::write(&path, current) {
                 crate::glog!("CP/M: could not write {}: {}", path.display(), e);
@@ -1551,6 +1560,29 @@ mod tests {
             b"my own notes",
             "an annotated readme must survive"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Notes that are not UTF-8 are notes too: the arm meant for a missing
+    /// file ran for one that would not read, and replaced them.
+    #[test]
+    fn test_notes_in_another_character_set_are_left_alone() {
+        let dir = temp("latin1");
+        let t = dir.to_string_lossy().to_string();
+        ensure_cpm_tree(&t).unwrap();
+        let files = [
+            cpm_dir(&t).join(IMAGES_DIR).join("readme.txt"),
+            cpm_dir(&t).join(IMAGES_DIR).join("repodisks.txt"),
+            cpm_dir(&t).join(super::super::rom::ROMS_DIR).join("readme.txt"),
+        ];
+        for f in &files {
+            assert!(f.exists(), "the premise: {}", f.display());
+            std::fs::write(f, b"mes id\xe9es").unwrap();
+        }
+        ensure_cpm_tree(&t).unwrap();
+        for f in &files {
+            assert_eq!(std::fs::read(f).unwrap(), b"mes id\xe9es", "{}", f.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

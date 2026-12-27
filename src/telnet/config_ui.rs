@@ -119,6 +119,44 @@ impl TelnetSession {
     }
 
     pub(in crate::telnet) async fn configuration(&mut self) -> Result<(), std::io::Error> {
+        self.save_failures_seen = Some(config::failed_writes());
+        let left = self.configuration_menu().await;
+        // The last change made may be the one not saved.
+        if left.is_ok() {
+            self.tell_of_a_failed_save().await?;
+        }
+        self.save_failures_seen = None;
+        left
+    }
+
+    /// What a change that did not reach the file is answered with.
+    pub(in crate::telnet) const NOT_SAVED: &'static [&'static str] = &[
+        "NOT saved: the settings file could",
+        "not be written (see the log). The",
+        "change works until the gateway stops.",
+    ];
+
+    /// Say so when a save failed since the last look.  Called by
+    /// `clear_screen`, which every settings screen comes to right after a
+    /// change: there are some seventy places that save one, and each said
+    /// "Saved." or nothing at all.
+    pub(in crate::telnet) async fn tell_of_a_failed_save(&mut self) -> Result<(), std::io::Error> {
+        let now = config::failed_writes();
+        if self.save_failures_seen.is_none_or(|seen| seen == now) {
+            return Ok(());
+        }
+        self.save_failures_seen = Some(now);
+        self.send_line("").await?;
+        for line in Self::NOT_SAVED {
+            self.send_line(&format!("  {}", self.red(line))).await?;
+        }
+        self.send("  Press any key to continue.").await?;
+        self.flush().await?;
+        self.wait_for_key().await?;
+        Ok(())
+    }
+
+    async fn configuration_menu(&mut self) -> Result<(), std::io::Error> {
         loop {
             self.clear_screen().await?;
             let sep = self.separator();
@@ -2467,7 +2505,7 @@ impl TelnetSession {
                 "",
                 "  Credentials:",
                 "  One username/password covers",
-                "  telnet, SSH, and the web UI.",
+                "  telnet, SSH, FTP and the web UI.",
                 "  The password is stored as a",
                 "  PBKDF2 hash - it cannot be read",
                 "  back out of egateway.conf.",
@@ -3748,8 +3786,8 @@ impl TelnetSession {
                 "      screen behavior. Enable for",
                 "      cooperative telnet servers;",
                 "      disable for raw-TCP services.",
-                "    CR NUL - an SSH or serial",
-                "      caller's CR goes as CR NUL",
+                "    CR NUL - an SSH, serial or",
+                "      BINARY telnet CR goes as CR NUL",
                 "      to a remote that refuses",
                 "      BINARY (RFC 854). Only for",
                 "      strict servers; off by",
@@ -4121,7 +4159,13 @@ impl TelnetSession {
 
         if let Ok(v) = input.parse::<u64>() {
             // `conn_rate_max` is a u32, and a larger one was not stored.
-            if v >= min && (key != "conn_rate_max" || v <= u64::from(u32::MAX)) {
+            // More old logs than the loader keeps would be lowered unsaid.
+            let max = match key {
+                "conn_rate_max" => u64::from(u32::MAX),
+                "log_max_files" => u64::from(config::MAX_LOG_MAX_FILES),
+                _ => u64::MAX,
+            };
+            if (min..=max).contains(&v) {
                 let k = key.to_string();
                 let val = v.to_string();
                 tokio::task::spawn_blocking(move || {
@@ -4174,7 +4218,8 @@ impl TelnetSession {
                     "a session with no password.",
                     "",
                     "Disabled, anyone who can reach your",
-                    "telnet port can connect.",
+                    "telnet, FTP or web port can connect.",
+                    "The web page shows the API key.",
                     "",
                     "Do this only behind a firewall or",
                     "VPN, or with Require Login on. It",
@@ -4340,6 +4385,16 @@ impl TelnetSession {
         Ok(())
     }
 
+    /// What a reset takes away, beyond the settings themselves.
+    pub(in crate::telnet) const RESET_CLEARS: &'static [&'static str] =
+        &["The API key will be cleared, and the", "login turned OFF."];
+    /// What a reset changes without a restart.
+    pub(in crate::telnet) const RESET_AT_ONCE: &'static [&'static str] = &[
+        "Login is now off: anyone who can",
+        "reach this gateway gets in. The",
+        "login is admin / changeme.",
+    ];
+
     pub(in crate::telnet) async fn config_reset_defaults(&mut self) -> Result<(), std::io::Error> {
         self.send_line("").await?;
         self.send_line(&format!(
@@ -4352,11 +4407,9 @@ impl TelnetSession {
             self.red("settings to factory defaults.")
         ))
         .await?;
-        self.send_line(&format!(
-            "  {}",
-            self.red("The API key will be cleared.")
-        ))
-        .await?;
+        for line in Self::RESET_CLEARS {
+            self.send_line(&format!("  {}", self.red(line))).await?;
+        }
         self.send_line("").await?;
         self.send("  Reset all settings? (Y/N) ").await?;
         self.flush().await?;
@@ -4379,6 +4432,11 @@ impl TelnetSession {
                         self.green("All settings reset to defaults.")
                     ))
                     .await?;
+                    // Read at each login, so these do not wait for the restart
+                    // the next lines ask for.
+                    for line in Self::RESET_AT_ONCE {
+                        self.send_line(&format!("  {}", self.amber(line))).await?;
+                    }
                 }
                 Err(e) => {
                     self.send_line(&format!(
@@ -4465,8 +4523,9 @@ impl TelnetSession {
                 "",
                 "  Most changes are saved at once",
                 "  but require a server restart;",
-                "  IP safety and FTP passive",
-                "  ports apply immediately.",
+                "  IP safety, FTP passive ports",
+                "  and the connection limit",
+                "  apply immediately.",
             ]
         } else {
             &[
@@ -4528,9 +4587,9 @@ impl TelnetSession {
                 "",
                 "  Most changes are saved to the config file",
                 "  immediately but require a server restart to",
-                "  take effect; IP safety and the FTP passive",
-                "  ports are the exceptions and apply on the next",
-                "  connection or transfer.",
+                "  take effect; IP safety, the FTP passive ports",
+                "  and the connection limit are the exceptions",
+                "  and apply on the next connection or transfer.",
             ]
         }
     }
@@ -5256,7 +5315,7 @@ impl TelnetSession {
                         "punter_max_bad_rounds",
                         cfg.punter_max_bad_rounds as u64,
                         1,
-                        1000,
+                        u64::from(config::PUNTER_MAX_BAD_ROUNDS_MAX),
                         "rounds",
                     )
                     .await?;
@@ -5773,7 +5832,7 @@ impl TelnetSession {
                         "kermit_resume_max_age_hours",
                         cfg.kermit_resume_max_age_hours as u64,
                         1,
-                        8760,
+                        u64::from(config::KERMIT_RESUME_MAX_AGE_HOURS_MAX),
                         "hours",
                     )
                     .await?;
@@ -5901,7 +5960,8 @@ impl TelnetSession {
                 "  M  Max packet length",
                 "  W  Sliding window size",
                 "  C  Block check type 1/2/3",
-                "  L/S/T/A/E/I  toggles",
+                "  L/S/T/A/E/G  toggles",
+                "  I  Idle timeout (0 = none)",
                 "  8  cycle 8-bit quote mode",
                 "  F  locking-shift toggle",
                 "  U  resume partial files",
@@ -5939,7 +5999,7 @@ impl TelnetSession {
                 "     8-bit data over 7-bit links",
                 "",
                 "  U  Resume partial files, when the sender",
-                "     asks: add to the part already on disk",
+                "     asks; a cut-off binary upload is kept",
                 "  D  Resume max age in hours: ignore on-disk",
                 "     partials older than this when resuming",
                 "  K  Allow ATDT KERMIT from either serial",

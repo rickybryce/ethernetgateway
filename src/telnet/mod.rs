@@ -1325,17 +1325,123 @@ fn atomic_write(path: &str, content: &str) -> Result<(), std::io::Error> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = format!("{}.{}.{}.tmp", path, std::process::id(), seq);
-    std::fs::write(&tmp, content)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    crate::durable::replace(std::path::Path::new(&tmp), std::path::Path::new(path), content.as_bytes(), false)
 }
 
 // ─── SharedWriter ───────────────────────────────────────────
 pub(crate) type SharedWriter = Arc<tokio::sync::Mutex<Box<dyn tokio::io::AsyncWrite + Unpin + Send>>>;
 pub(crate) type SessionWriters = Arc<tokio::sync::Mutex<Vec<SharedWriter>>>;
+
+/// A session's writer that gives up on a caller who has stopped reading.
+///
+/// A caller still connected but taking no bytes (a held flow control, a
+/// suspended client) fills every buffer on the way, and the next write then
+/// waits with it for ever.  The idle timeout cannot end that: it is an arm of
+/// the very loop the write is holding up.  So the limit is on the write: a
+/// caller that takes nothing for as long as `idle_timeout_secs` is as idle as
+/// one that types nothing.  `0` is "never", as it is there.
+///
+/// Every session's writer goes through [`StallLimit::boxed`], so no single
+/// write has to remember to be bounded.
+pub(crate) struct StallLimit<W> {
+    inner: W,
+    limit: std::time::Duration,
+    /// Runs from the first refusal; cleared by any progress.
+    timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+    /// Set once the limit has passed: what follows (a goodbye, a menu) fails
+    /// at once instead of waiting out the limit again, line by line.
+    gave_up: bool,
+}
+
+/// How late the stall timer may be noticed and still count.  A write dropped
+/// while it was waiting leaves its timer behind; the next write, much later,
+/// must not be failed by it.
+const STALL_TIMER_STALE: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> StallLimit<W> {
+    pub(crate) fn new(inner: W, limit: std::time::Duration) -> Self {
+        StallLimit { inner, limit, timer: None, gave_up: false }
+    }
+
+    /// Limited by the configured idle timeout, as the session itself is.
+    pub(crate) fn boxed(inner: W) -> Box<dyn tokio::io::AsyncWrite + Unpin + Send> {
+        Box::new(Self::new(inner, std::time::Duration::from_secs(config::get_config().idle_timeout_secs)))
+    }
+
+    fn bound<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        polled: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        use std::future::Future;
+        if polled.is_ready() || self.limit.is_zero() {
+            self.timer = None;
+            return polled;
+        }
+        let limit = self.limit;
+        let timer = self.timer.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit)));
+        if timer.deadline() + STALL_TIMER_STALE < tokio::time::Instant::now() {
+            timer.as_mut().reset(tokio::time::Instant::now() + limit);
+        }
+        if timer.as_mut().poll(cx).is_pending() {
+            return std::task::Poll::Pending;
+        }
+        self.gave_up = true;
+        std::task::Poll::Ready(Err(Self::stalled()))
+    }
+
+    fn stalled() -> std::io::Error {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "the caller stopped reading")
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin + Send + 'static> tokio::io::AsyncWrite for StallLimit<W> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.gave_up {
+            return std::task::Poll::Ready(Err(Self::stalled()));
+        }
+        let polled = std::pin::Pin::new(&mut this.inner).poll_write(cx, buf);
+        this.bound(cx, polled)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.gave_up {
+            return std::task::Poll::Ready(Err(Self::stalled()));
+        }
+        let polled = std::pin::Pin::new(&mut this.inner).poll_flush(cx);
+        this.bound(cx, polled)
+    }
+
+    /// Passed on even after giving up: it is what closes the connection.
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let polled = std::pin::Pin::new(&mut this.inner).poll_shutdown(cx);
+        this.bound(cx, polled)
+    }
+}
+
+/// Have the system notice a caller that has gone without a word (power lost,
+/// cable pulled).  Nothing else does with `idle_timeout_secs = 0`: a session
+/// waiting for a key writes nothing, so the connection is never found dead and
+/// its slot was held until a restart.  SSH has its own keepalive.
+pub(crate) fn watch_for_dead_peer(stream: &tokio::net::TcpStream) {
+    let probes = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(60))
+        .with_interval(std::time::Duration::from_secs(30));
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&probes);
+}
 
 /// The notice sent to every live session when the server shuts down.  Kept
 /// as one constant so the central async broadcast (telnet/SSH/relay) and
@@ -1359,6 +1465,8 @@ pub(crate) const SHUTDOWN_GOODBYE: &str = "Server shutting down. Goodbye.";
 /// the session running.  A per-writer `try_lock` skips a session that is
 /// mid-write (holding its own writer lock) rather than blocking the whole
 /// broadcast on it — at shutdown such a session is being torn down anyway.
+/// One whose buffer is full takes no more than [`BROADCAST_WAIT`]: without a
+/// limit a single client that had stopped reading held up the shutdown.
 ///
 /// Serial sessions are **not** in this list — they run on blocking threads
 /// with a synchronous port and emit their own notice from
@@ -1367,14 +1475,20 @@ pub async fn broadcast_to_sessions(writers: &SessionWriters, msg: &[u8], close: 
     let writers = writers.lock().await;
     for w in writers.iter() {
         if let Ok(mut writer) = w.try_lock() {
-            let _ = writer.write_all(msg).await;
-            let _ = writer.flush().await;
-            if close {
-                let _ = writer.shutdown().await;
-            }
+            let _ = tokio::time::timeout(BROADCAST_WAIT, async {
+                let _ = writer.write_all(msg).await;
+                let _ = writer.flush().await;
+                if close {
+                    let _ = writer.shutdown().await;
+                }
+            })
+            .await;
         }
     }
 }
+
+/// How long one session may hold up [`broadcast_to_sessions`].
+const BROADCAST_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// How many connections a whole-server restart would cut off right now:
 /// telnet sessions, SSH shells, and every master-side relay task (menu
@@ -1568,6 +1682,9 @@ pub(crate) struct TelnetSession {
     /// Outcome of the last transfer, drawn once by `render_file_transfer`
     /// and cleared -- see `TransferNote`.
     pub(in crate::telnet) last_transfer_note: Option<TransferNote>,
+    /// How many failed settings writes this session has been told of, while it
+    /// is in Configuration -- see `tell_of_a_failed_save`.
+    pub(in crate::telnet) save_failures_seen: Option<u64>,
     /// `[printed ...]` notices for documents written while a CP/M guest owned
     /// the screen, shown once the gateway owns it again -- see
     /// `cpm::printer` and the two `*_spool_close` functions.  Writing one
@@ -1784,6 +1901,7 @@ impl TelnetSession {
             transfer_subdir: String::new(),
             xmodem_iac: false,
             last_transfer_note: None,
+            save_failures_seen: None,
             held_print_notices: Vec::new(),
             arm_next_prompt: false,
             web_lines: Vec::new(),
@@ -1872,6 +1990,7 @@ impl TelnetSession {
             transfer_subdir: String::new(),
             xmodem_iac: false,
             last_transfer_note: None,
+            save_failures_seen: None,
             held_print_notices: Vec::new(),
             arm_next_prompt: false,
             web_lines: Vec::new(),
@@ -1980,6 +2099,7 @@ impl TelnetSession {
             transfer_subdir: String::new(),
             xmodem_iac: false,
             last_transfer_note: None,
+            save_failures_seen: None,
             held_print_notices: Vec::new(),
             arm_next_prompt: false,
             web_lines: Vec::new(),
@@ -2518,12 +2638,11 @@ impl TelnetSession {
             "    Y  YMODEM, Z  ZMODEM and",
             "    K  Kermit ask no filename:",
             "       files keep the names your",
-            "       terminal sends.  Y and Z",
-            "       turn unusable characters",
-            "       into _ and skip a name that",
-            "       exists.  Kermit refuses a",
-            "       bad name and numbers one",
-            "       that exists (A0.TXT ...).",
+            "       terminal sends, unusable",
+            "       characters turned into _.",
+            "       Y and Z skip a name that",
+            "       exists; Kermit numbers it",
+            "       (A0.TXT ...).",
             "    P  Punter - Commodore C1",
             "       (CCGMS / Novaterm).",
             "",
@@ -2909,8 +3028,9 @@ pub fn start_server(
                             let lo = lockouts.clone();
                             tokio::spawn(async move {
                                 let _ = stream.set_nodelay(true);
+                                watch_for_dead_peer(&stream);
                                 let (read_half, write_half) = stream.into_split();
-                                let writer_box: Box<dyn tokio::io::AsyncWrite + Unpin + Send> = Box::new(write_half);
+                                let writer_box = StallLimit::boxed(write_half);
                                 let writer_arc: SharedWriter = Arc::new(tokio::sync::Mutex::new(writer_box));
                                 sw.lock().await.push(writer_arc.clone());
                                 // Counted for Save and Restart's warning.
@@ -2956,6 +3076,7 @@ pub fn start_server(
                                     // still lets the user override per-session.
                                     xmodem_iac: false,
                                     last_transfer_note: None,
+                                    save_failures_seen: None,
                                     held_print_notices: Vec::new(),
             arm_next_prompt: false,
                                     web_lines: Vec::new(),
@@ -3056,6 +3177,11 @@ pub fn start_kermit_server(
         return;
     }
     let port = cfg.kermit_server_port;
+    // Counted on its own, as FTP's are: each server allows this many.
+    let max_sessions = cfg.max_sessions;
+    let slots = Arc::new(tokio::sync::Semaphore::new(
+        max_sessions.min(tokio::sync::Semaphore::MAX_PERMITS),
+    ));
 
     crate::bindwatch::expect("Kermit", port);
     tokio::spawn(async move {
@@ -3081,8 +3207,15 @@ pub fn start_kermit_server(
                 result = listener.accept() => {
                     match result {
                         Ok((stream, addr)) => {
+                            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                                glog!("Kermit server: rejected {} (max {} sessions)", addr, max_sessions);
+                                continue;
+                            };
                             glog!("Kermit server: connection from {}", addr);
-                            tokio::spawn(serve_kermit_connection(stream, addr));
+                            tokio::spawn(async move {
+                                serve_kermit_connection(stream, addr).await;
+                                drop(slot);
+                            });
                         }
                         Err(e) => {
                             glog!("Kermit server: accept error: {}", e);
@@ -3107,7 +3240,13 @@ pub(crate) async fn serve_kermit_connection(stream: tokio::net::TcpStream, addr:
     // Counted for Save and Restart's warning.
     let _live = LiveConnection::new();
     let _ = stream.set_nodelay(true);
-    let (mut read_half, mut write_half) = stream.into_split();
+    watch_for_dead_peer(&stream);
+    let (mut read_half, write_half) = stream.into_split();
+    // By this server's own idle timeout, not the sessions' one.
+    let mut write_half = StallLimit::new(
+        write_half,
+        std::time::Duration::from_secs(config::get_config().kermit_idle_timeout),
+    );
     // Single snapshot of the config for this session — verbose flag and
     // transfer_dir are stable for the duration of one connection, and folding
     // the two independent get_config() calls into one avoids re-locking the

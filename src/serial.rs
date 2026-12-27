@@ -345,7 +345,7 @@ pub fn peer_outcome_code(outcome: PeerCallOutcome) -> &'static str {
 /// and the caller should hear BUSY now.  The pickup deadline used to be checked
 /// only after a progress byte arrived -- and a target that never picks up sends
 /// none, so it was never checked, and every busy line cost the caller its whole
-/// answer wait (50 s at the default `S7`) before BUSY.
+/// answer wait (15 s at the default `S7`) before BUSY.
 async fn await_peer_outcome(
     rx: &mut tokio::sync::mpsc::Receiver<u8>,
     answer_wait: Duration,
@@ -431,6 +431,25 @@ impl Drop for PeerSlotGuard {
             take_if_mine(&mut slot, &self.mine);
         }
     }
+}
+
+/// Tell a caller its call is ringing.  False when it has gone.
+///
+/// **Never waits, and leaves room for the answer.**  The caller may be another
+/// session of this gateway whose guest is sitting at a console read, where it
+/// hears nothing until a key is pressed.  Waiting for room to say "ringing"
+/// froze the *answering* session at the ninth ring -- no way out, no hang-up
+/// noticed, a booted disk unsaved (measured).  A ring it has not heard yet
+/// says nothing new, so with one place left it is not said again: that place
+/// is for the `1` that says the call was answered.
+pub(crate) fn tell_caller_ringing(progress: &tokio::sync::mpsc::Sender<u8>) -> bool {
+    if progress.is_closed() {
+        return false;
+    }
+    if progress.capacity() > 1 {
+        let _ = progress.try_send(0);
+    }
+    true
 }
 
 /// Empty `slot` if the call in it is the one whose progress channel `mine`
@@ -991,6 +1010,9 @@ fn ports_to_restart_given(
             let relayed = kermit_relayed_to_master(after, id);
             changed.contains(&id)
                 || kermit_relayed_to_master(before, id) != relayed
+                // A relayed Kermit port is one long bridge, with no idle wait
+                // that watches these: it went on filling the old master.
+                || (relayed && slave_master_fingerprint(before) != slave_master_fingerprint(after))
                 || applied[id.index()].as_ref().is_some_and(|(port, was_relayed)| {
                     *was_relayed != relayed || port_needs_restart(port, after.port(id))
                 })
@@ -1259,26 +1281,39 @@ struct ModemState {
 /// Spawned once per server cycle; stops on the shutdown flag.  A per-session
 /// announcer still exists for the case this one declines to run, and
 /// `cpm_announce_claim` arbitrates so only one ever holds the registration.
+///
+/// **Waits for the settings rather than looking once.**  A master named, or
+/// the emulator or its modem switched on, after start-up registered ports A
+/// and B within a second and this endpoint not until a restart.  The role
+/// itself still takes a restart, as it does for the ports.
 pub fn spawn_cpm_slave_announcer(shutdown: Arc<AtomicBool>) {
-    let cfg = config::get_config();
-    if cfg.gateway_role != "slave" || cfg.slave_master_host.is_empty() {
+    if config::get_config().gateway_role != "slave" {
         return;
     }
-    if !cfg.cpm_emu_enabled {
-        return; // the emulator is off; there is no endpoint to offer
-    }
-    // No virtual modem means nothing in the guest can ever answer, so an
-    // endpoint would be a listing that always fails.
-    if matches!(
-        crate::cpm::uart::resolve_access(&cfg.cpm_emu_uart),
-        crate::cpm::uart::ModemAccess::Off
-    ) {
-        return;
-    }
-    let Some(exit) = AnnouncerExit::claim() else {
-        return; // a session's announcer already holds it
-    };
-    tokio::spawn(cpm_slave_announce(shutdown, exit));
+    tokio::spawn(async move {
+        while !shutdown.load(Ordering::SeqCst) {
+            if cpm_endpoint_offered(&config::get_config())
+                && let Some(exit) = AnnouncerExit::claim()
+            {
+                // Returns when the settings stop asking for it.
+                cpm_slave_announce(shutdown.clone(), exit).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+/// Whether this slave has a CP/M endpoint to register with its master.
+fn cpm_endpoint_offered(cfg: &config::Config) -> bool {
+    cfg.gateway_role == "slave"
+        && !cfg.slave_master_host.is_empty()
+        && cfg.cpm_emu_enabled
+        // No virtual modem means nothing in the guest can ever answer, so an
+        // endpoint would be a listing that always fails.
+        && !matches!(
+            crate::cpm::uart::resolve_access(&cfg.cpm_emu_uart),
+            crate::cpm::uart::ModemAccess::Off
+        )
 }
 
 /// Start the serial modem managers — one dedicated thread per port.
@@ -1511,11 +1546,15 @@ pub fn request_ring(id: SerialPortId, sender: tokio::sync::mpsc::Sender<u8>) -> 
 /// Cancel a pending ring request on `id`.  Clears the slot so a new
 /// request can be made.  Safe to call even if the serial thread has
 /// already taken the request (the slot will already be None).
-pub fn cancel_ring_request(id: SerialPortId) {
-    RING_REQUEST[id.index()]
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+///
+/// Only the caller's own request, known by `mine`: once the port has taken
+/// one the slot is free for another user's, and clearing it blind threw that
+/// one away (as `PeerSlotGuard` once did).
+pub fn cancel_ring_request(id: SerialPortId, mine: &tokio::sync::mpsc::WeakSender<u8>) {
+    let mut slot = RING_REQUEST[id.index()].lock().unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().zip(mine.upgrade()).is_some_and(|(held, ours)| held.same_channel(&ours)) {
+        slot.take();
+    }
 }
 
 /// Validate that the named port's current config supports a console
@@ -1684,7 +1723,16 @@ pub async fn request_console_bridge(
 
     // The serial-manager loop polls CONSOLE_REQUEST on its idle tick;
     // it picks up the slot, opens the port, and replies on the oneshot.
-    match rx.await {
+    let Ok(reply) = tokio::time::timeout(CONSOLE_ACQUIRE_WAIT, rx).await else {
+        // Nobody is polling the slot: the port was switched to console mode by
+        // a save that did not restart it, and still runs as a modem.  The
+        // guard empties the slot.
+        return Err(format!(
+            "Port {} did not answer. Restart it so its new settings take effect.",
+            id.label()
+        ));
+    };
+    match reply {
         Ok(result) => {
             // Manager replied — slot is already empty.  Disarm the
             // guard so its drop doesn't run a no-op .take().
@@ -1699,6 +1747,10 @@ pub async fn request_console_bridge(
         }
     }
 }
+
+/// How long [`request_console_bridge`] waits for the port's manager, which
+/// looks every 150 ms; the rest is for a device that is slow to open.
+const CONSOLE_ACQUIRE_WAIT: Duration = Duration::from_secs(10);
 
 /// Drop guard for `request_console_bridge` — clears the request slot
 /// if the caller's await is cancelled before the manager picks it up.
@@ -2855,6 +2907,9 @@ fn modem_slave_announce_tick(
                 });
             }
             ActivateOutcome::Aborted => {
+                // As the console's: a port that is off says so, or its screen
+                // goes on reading "Connected".
+                crate::relay::set_slave_link(idx, crate::relay::SlaveLinkState::Down);
                 handle.block_on(async move {
                     drop(stream);
                     drop(_session);
@@ -3156,14 +3211,7 @@ pub async fn cpm_slave_announce(stop: Arc<AtomicBool>, _exit: AnnouncerExit) {
         // whose own master can't reach its CP/M endpoint is the case slave mode
         // exists to serve.  (The master still gates a *third party* reaching it
         // through the crossbar.)
-        if cfg.gateway_role != "slave"
-            || cfg.slave_master_host.is_empty()
-            || !cfg.cpm_emu_enabled
-            || matches!(
-                crate::cpm::uart::resolve_access(&cfg.cpm_emu_uart),
-                crate::cpm::uart::ModemAccess::Off
-            )
-        {
+        if !cpm_endpoint_offered(&cfg) {
             return; // config no longer makes this applicable (`_exit` releases)
         }
         let registered_as = slave_master_fingerprint(&cfg);
@@ -4064,7 +4112,8 @@ fn run_kermit_server_port(
     let verbose = cfg.verbose;
     let target_dir = std::path::PathBuf::from(&cfg.transfer_dir);
     // Ensure the transfer directory exists up front; the per-file hook
-    // also creates any requested subdir under it.
+    // also creates any requested subdir under it.  Read again at each
+    // exchange: the setting takes effect without restarting the port.
     if let Err(e) = std::fs::create_dir_all(&target_dir) {
         glog!(
             "Serial Kermit server (Port {}): cannot create transfer dir {:?}: {}",
@@ -4077,7 +4126,8 @@ fn run_kermit_server_port(
     let kermit_task = handle.spawn(async move {
         let (mut r, mut w) = tokio::io::split(async_stream);
         let stop = || sd.load(Ordering::SeqCst) || SERIAL_RESTART[idx].load(Ordering::SeqCst);
-        serve_kermit_on_wire(&mut r, &mut w, id.label(), &target_dir, verbose, stop).await;
+        let folder = || std::path::PathBuf::from(config::get_config().transfer_dir);
+        serve_kermit_on_wire(&mut r, &mut w, id.label(), folder, verbose, stop).await;
         let _ = w.shutdown().await;
     });
 
@@ -4126,7 +4176,7 @@ async fn serve_kermit_on_wire<R, W>(
     r: &mut R,
     w: &mut W,
     label: &str,
-    target_dir: &std::path::Path,
+    folder: impl Fn() -> std::path::PathBuf,
     verbose: bool,
     stop: impl Fn() -> bool,
 ) where
@@ -4135,6 +4185,7 @@ async fn serve_kermit_on_wire<R, W>(
 {
     let mut subdir = String::new();
     while !stop() {
+        let root = folder();
         // is_tcp = false: raw serial wire, no telnet IAC escaping.
         // is_petscii = false: Kermit packets are protocol bytes, terminal
         // type is irrelevant on a serial line.  The on_file hook commits
@@ -4142,7 +4193,8 @@ async fn serve_kermit_on_wire<R, W>(
         // so without it uploads are silently dropped).
         let served = crate::kermit::kermit_server_with_outcome_from(
             r, w, false, false, verbose,
-            |rx| commit_kermit_upload(label, target_dir, rx),
+            |rx| commit_kermit_upload(label, &root, rx),
+            &root,
             &mut subdir,
         )
         .await;
@@ -4386,7 +4438,7 @@ fn serial_thread(
         // can't be in the async `session_writers` broadcast list — it emits
         // the same shutdown notice itself here, from the shutdown flag.
         let notice = format!("\r\n{}\r\n", crate::telnet::SHUTDOWN_GOODBYE);
-        let _ = state.port.write_all(notice.as_bytes());
+        let _ = write_to_device(&mut state, notice.as_bytes(), Some(MODEM_WRITE_STALL));
         let _ = state.port.flush();
         glog!("Serial modem (Port {}): shutting down", id.label());
     }
@@ -4475,7 +4527,7 @@ fn is_paired_eol(byte: u8, prev: u8, cr: u8, lf: u8) -> bool {
 /// port and returns `false` so the manager reopens it.
 fn drain_serial_broadcasts(state: &mut ModemState) {
     for msg in collect_pending_broadcasts(&mut state.bc_rx) {
-        let _ = state.port.write_all(&msg);
+        let _ = write_to_device(state, &msg, Some(MODEM_WRITE_STALL));
         let _ = state.port.flush();
     }
 }
@@ -4523,7 +4575,7 @@ fn command_mode_tick(state: &mut ModemState) -> bool {
                     return true;
                 }
                 if state.echo {
-                    let _ = state.port.write_all(&[cr, lf]);
+                    let _ = write_to_device(state, &[cr, lf], Some(MODEM_WRITE_STALL));
                 }
                 let cmd = std::mem::take(&mut state.cmd_buffer);
                 let cmd = cmd.trim().to_string();
@@ -4548,9 +4600,9 @@ fn command_mode_tick(state: &mut ModemState) -> bool {
                         // erase key is a property of the keyboard in front of
                         // the user, not of what the far end speaks.
                         if byte == 0x14 {
-                            let _ = state.port.write_all(&[0x14]);
+                            let _ = write_to_device(state, &[0x14], Some(MODEM_WRITE_STALL));
                         } else {
-                            let _ = state.port.write_all(&[bs, b' ', bs]);
+                            let _ = write_to_device(state, &[bs, b' ', bs], Some(MODEM_WRITE_STALL));
                         }
                     }
                 }
@@ -4560,7 +4612,7 @@ fn command_mode_tick(state: &mut ModemState) -> bool {
                 // already echoed; finish the visual line with `/` + CR/LF.
                 state.cmd_buffer.clear();
                 if state.echo {
-                    let _ = state.port.write_all(&[b'/', cr, lf]);
+                    let _ = write_to_device(state, &[b'/', cr, lf], Some(MODEM_WRITE_STALL));
                 }
                 if !state.last_command.is_empty() {
                     let cmd = state.last_command.clone();
@@ -4574,7 +4626,7 @@ fn command_mode_tick(state: &mut ModemState) -> bool {
                 // the fold is for our parser, and a terminal should see back
                 // exactly what it sent.
                 if state.echo {
-                    let _ = state.port.write_all(&[byte]);
+                    let _ = write_to_device(state, &[byte], Some(MODEM_WRITE_STALL));
                 }
                 state.cmd_buffer.push(folded as char);
             }
@@ -6649,7 +6701,7 @@ fn dial_ethernet_gateway(state: &mut ModemState) {
     let SessionPipes { session_read: async_read, session_write: async_write, wire_read, wire_write } =
         SessionPipes::new(SESSION_INPUT_BUFSIZE, session_output_bufsize(state.baud));
 
-    let writer_box: Box<dyn tokio::io::AsyncWrite + Unpin + Send> = Box::new(async_write);
+    let writer_box = crate::telnet::StallLimit::boxed(async_write);
     let writer_arc: crate::telnet::SharedWriter =
         Arc::new(tokio::sync::Mutex::new(writer_box));
 
@@ -7097,7 +7149,7 @@ where
             } else {
                 &duplex_buf[..n]
             };
-            if !out.is_empty() && state.port.write_all(out).is_err() {
+            if !out.is_empty() && write_to_device(state, out, None).is_err() {
                 return OnlineExit::Disconnected;
             }
             let _ = state.port.flush();
@@ -7387,13 +7439,13 @@ fn online_mode_tcp(state: &mut ModemState, tcp: &mut std::net::TcpStream) -> Onl
                 if state.petscii_translate {
                     let translated = link.for_device(&tcp_buf[..n]);
                     if !translated.is_empty() {
-                        if state.port.write_all(&translated).is_err() {
+                        if write_to_device(state, &translated, None).is_err() {
                             return OnlineExit::Disconnected;
                         }
                         let _ = state.port.flush();
                     }
                 } else {
-                    if state.port.write_all(&tcp_buf[..n]).is_err() {
+                    if write_to_device(state, &tcp_buf[..n], None).is_err() {
                         return OnlineExit::Disconnected;
                     }
                     let _ = state.port.flush();
@@ -7776,7 +7828,7 @@ fn ring_loop(state: &mut ModemState, progress: &tokio::sync::mpsc::Sender<u8>) -
         }
 
         // Notify the caller of a ring; if it hung up (channel closed), abort.
-        if progress.try_send(0).is_err() {
+        if !tell_caller_ringing(progress) {
             return RingOutcome::Aborted;
         }
 
@@ -7997,21 +8049,46 @@ fn explain_master_failure(state: &mut ModemState, reason: Option<&str>) {
 /// (S4).  Internal `\r\n` or `\n` line breaks within `msg` are rewritten to
 /// use S3/S4 too, so every newline the modem produces honors the registers.
 fn send_response(state: &mut ModemState, msg: &str) {
-    let cr = state.s_regs[3];
-    let lf = state.s_regs[4];
-    let _ = state.port.write_all(&[cr, lf]);
-    let mut first = true;
-    for line in msg.split('\n') {
-        if !first {
-            let _ = state.port.write_all(&[cr, lf]);
-        }
-        // Trim a trailing '\r' from "\r\n" splits so we don't double-emit CR.
-        let trimmed = line.strip_suffix('\r').unwrap_or(line);
-        let _ = state.port.write_all(trimmed.as_bytes());
-        first = false;
-    }
-    let _ = state.port.write_all(&[cr, lf]);
+    let out = framed_response(msg, state.s_regs[3], state.s_regs[4]);
+    let _ = write_to_device(state, &out, Some(MODEM_WRITE_STALL));
     let _ = state.port.flush();
+}
+
+/// [`send_response`]'s bytes.
+fn framed_response(msg: &str, cr: u8, lf: u8) -> Vec<u8> {
+    let mut out = vec![cr, lf];
+    for line in msg.split('\n') {
+        // Trim a trailing '\r' from "\r\n" splits so we don't double-emit CR.
+        out.extend_from_slice(line.strip_suffix('\r').unwrap_or(line).as_bytes());
+        out.extend_from_slice(&[cr, lf]);
+    }
+    out
+}
+
+/// How long the modem's own words wait for a device that takes nothing.
+const MODEM_WRITE_STALL: Duration = Duration::from_secs(10);
+
+/// Write to the device behind a modem port, waiting for a slow line.
+///
+/// **Never a bare `port.write_all`**: with more than a line or two queued at a
+/// low baud rate the port is not writable within its 100 ms timeout, and the
+/// error was ignored -- `AT?` at 2400 baud lost its last two lines (measured
+/// on a Pi).  See [`write_all_patient`].  Given up on a shutdown, a restart of
+/// this port, or after `stall` with nothing taken; `None` waits as long as the
+/// device holds the line, which is what a call in progress does.
+fn write_to_device(state: &mut ModemState, bytes: &[u8], stall: Option<Duration>) -> std::io::Result<()> {
+    let shutdown = state.shutdown.clone();
+    let restart = &SERIAL_RESTART[state.port_id.index()];
+    write_all_patient(
+        &mut *state.port,
+        bytes,
+        |p| p.bytes_to_write().ok(),
+        |stuck| {
+            shutdown.load(Ordering::SeqCst)
+                || restart.load(Ordering::SeqCst)
+                || stall.is_some_and(|limit| stuck >= limit)
+        },
+    )
 }
 
 /// Numeric result code for a verbose message, honoring the current ATX level.
@@ -8108,16 +8185,16 @@ fn send_result(state: &mut ModemState, msg: &str) -> bool {
     let lf = state.s_regs[4];
     let x = state.x_code;
     let baud = state.baud;
-    let ok = if state.verbose {
-        let rendered = verbose_message(msg, x, baud);
-        state.port.write_all(&[cr, lf]).is_ok()
-            && state.port.write_all(rendered.as_bytes()).is_ok()
-            && state.port.write_all(&[cr, lf]).is_ok()
+    let mut out = Vec::new();
+    if state.verbose {
+        out.extend_from_slice(&[cr, lf]);
+        out.extend_from_slice(verbose_message(msg, x, baud).as_bytes());
+        out.extend_from_slice(&[cr, lf]);
     } else {
-        let code = numeric_code(msg, x, baud);
-        state.port.write_all(code.as_bytes()).is_ok()
-            && state.port.write_all(&[cr]).is_ok()
-    };
+        out.extend_from_slice(numeric_code(msg, x, baud).as_bytes());
+        out.push(cr);
+    }
+    let ok = write_to_device(state, &out, Some(MODEM_WRITE_STALL)).is_ok();
     let flushed = state.port.flush().is_ok();
     ok && flushed
 }
@@ -8271,6 +8348,41 @@ mod tests {
             "the stall limit is gone or no longer needs the keys backed up"
         );
         assert!(body.contains("|| session_to_port_rx.is_closed()"), "the session going away is not seen");
+    }
+
+    /// Nothing the modem writes goes out by a bare `write_all`, whose time-out
+    /// at a low baud rate was ignored: `AT?` lost its last lines at 2400.
+    #[test]
+    fn test_the_modem_never_writes_impatiently() {
+        let src = include_str!("serial.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("\nmod tests {").expect("the test module")];
+        let bare = concat!("state.port", ".write_all(");
+        assert_eq!(code.matches(bare).count(), 0, "a bare write to the device is back");
+        assert!(code.matches("write_to_device(state,").count() >= 10);
+    }
+
+    #[test]
+    fn test_a_response_is_framed_with_the_registers() {
+        assert_eq!(framed_response("one\r\ntwo\nthree", b'\r', b'\n'), b"\r\none\r\ntwo\r\nthree\r\n");
+        assert_eq!(framed_response("x\ny", b'!', b'?'), b"!?x!?y!?");
+    }
+
+    /// A Kermit port relayed to a master moves when the master does.
+    #[test]
+    fn test_a_relayed_kermit_port_restarts_for_a_new_master() {
+        let mut before = config::Config {
+            gateway_role: "slave".into(),
+            slave_master_host: "10.0.0.1".into(),
+            ..Default::default()
+        };
+        before.serial_a.enabled = true;
+        before.serial_a.mode = "kermit".into();
+        before.serial_a.port = "/dev/ttyX".into();
+        assert!(kermit_relayed_to_master(&before, SerialPortId::A), "the premise");
+        let mut after = before.clone();
+        assert!(ports_to_restart_given(&[None, None], &before, &after).is_empty());
+        after.slave_master_host = "10.0.0.2".into();
+        assert_eq!(ports_to_restart_given(&[None, None], &before, &after), vec![SerialPortId::A]);
     }
 
     /// Both bridge pumps that poll at [`BRIDGE_READ_TIMEOUT`] write to the
@@ -10552,6 +10664,26 @@ mod tests {
         // Take Port A's request to clean up
         assert!(take_ring_request(id).is_some());
         assert!(take_ring_request(id).is_none());
+    }
+
+    /// A ring request is cancelled by the caller that made it and no other.
+    #[test]
+    fn test_cancelling_a_ring_leaves_another_callers_alone() {
+        let _g = lock_global_state();
+        let id = SerialPortId::A;
+        let _ = take_ring_request(id);
+        let (first, _rx1) = tokio::sync::mpsc::channel::<u8>(8);
+        let (second, _rx2) = tokio::sync::mpsc::channel::<u8>(8);
+        let (mine, theirs) = (first.downgrade(), second.downgrade());
+        let _taken_by_the_port = first;
+        assert!(request_ring(id, second));
+        cancel_ring_request(id, &mine);
+        cancel_ring_request(id, &theirs);
+        assert!(take_ring_request(id).is_none(), "a caller could not cancel its own");
+        let (third, _rx3) = tokio::sync::mpsc::channel::<u8>(8);
+        assert!(request_ring(id, third));
+        cancel_ring_request(id, &mine);
+        assert!(take_ring_request(id).is_some(), "another caller's ring was thrown away");
     }
 
     /// **A call parked by `+++` holds the line against incoming calls.**
@@ -12861,7 +12993,7 @@ mod tests {
         let target = dir.clone();
         let server = tokio::spawn(async move {
             let (mut r, mut w) = tokio::io::split(server_end);
-            serve_kermit_on_wire(&mut r, &mut w, "T", &target, false, || stop_server.load(Ordering::SeqCst)).await;
+            serve_kermit_on_wire(&mut r, &mut w, "T", || target.clone(), false, || stop_server.load(Ordering::SeqCst)).await;
         });
         let pkt = |kind: u8, seq: u8, data: &[u8]| crate::kermit::build_packet(kind, seq, data, b'1', 0, 0, b'\r');
         // Read until a whole packet of `kind` has arrived, or give up.
@@ -12908,7 +13040,7 @@ mod tests {
         let target = guard.dir.clone();
         let server = tokio::spawn(async move {
             let (mut r, mut w) = tokio::io::split(server_end);
-            serve_kermit_on_wire(&mut r, &mut w, "T", &target, false, || stop_server.load(Ordering::SeqCst)).await;
+            serve_kermit_on_wire(&mut r, &mut w, "T", || target.clone(), false, || stop_server.load(Ordering::SeqCst)).await;
         });
         let (mut r, mut w) = tokio::io::split(peer);
         let pkt = |kind: u8, seq: u8, data: &[u8]| crate::kermit::build_packet(kind, seq, data, b'1', 0, 0, b'\r');

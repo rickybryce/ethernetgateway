@@ -221,13 +221,9 @@ pub fn start_ssh_server(
 // ─── Host key management ───────────────────────────────────
 
 /// Write a private-key PEM atomically with owner-only permissions
-/// from the moment of creation.  On Unix we open the tmp file with
-/// `O_CREAT|O_EXCL` and mode `0o600` in a single syscall — the file
-/// is never visible at default-umask permissions, even briefly, so
-/// a concurrent reader on a multi-user host cannot race the
-/// post-write `chmod` window that `fs::write` + `set_permissions`
-/// would leave.  On non-Unix targets we fall back to plain
-/// `fs::write` since file modes don't apply.
+/// from the moment of creation, synced before it is named (see
+/// [`crate::durable`]): a host key that a power cut left empty stops the SSH
+/// server for good, since a key that will not parse is never replaced.
 ///
 /// The per-process atomic counter in the tmp filename prevents two
 /// threads in the same process from clobbering each other's tmp
@@ -247,27 +243,7 @@ fn atomic_write_private_key(path: &str, contents: &[u8]) -> std::io::Result<()> 
     let seq = SEQ.fetch_add(1, Ordering::SeqCst);
     let tmp = format!("{}.{}.{}.tmp", path, std::process::id(), seq);
 
-    #[cfg(unix)]
-    let write_result = {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(contents))
-    };
-    #[cfg(not(unix))]
-    let write_result = std::fs::write(&tmp, contents);
-
-    if let Err(e) = write_result {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
+    crate::durable::replace(std::path::Path::new(&tmp), std::path::Path::new(path), contents, true)
 }
 
 /// On Unix, warn (but do not refuse) if a *pre-existing* private-key file is
@@ -367,10 +343,38 @@ fn load_or_generate_host_key() -> Result<russh::keys::PrivateKey, String> {
 /// every slave that was working, and a silently dropped line is a credential
 /// that stops working for no stated reason.
 pub(crate) fn load_relay_authorized_keys() -> Vec<russh::keys::PublicKey> {
+    match read_relay_authorized_keys() {
+        Ok(text) => parse_relay_authorized_keys(&text),
+        Err(e) => {
+            glog!("SSH: no slave can log in by key: {}", e);
+            Vec::new()
+        }
+    }
+}
+
+/// The key file's text, empty when there is no file yet.
+///
+/// **Any other failure is an error, never "no keys".**  A file with the wrong
+/// owner, or one byte that is not text, was read as empty -- and enrolment
+/// then wrote it back holding only the new slave's key.  A byte that is not
+/// text spoils its own line only, which is skipped by name like any other line
+/// that will not parse, so it is kept as a replacement character here;
+/// enrolment appends to the bytes themselves.
+fn read_relay_authorized_keys() -> Result<String, String> {
+    read_relay_authorized_key_bytes().map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+fn read_relay_authorized_key_bytes() -> Result<Vec<u8>, String> {
     let path = relay_authorized_keys_path();
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Vec::new();
-    };
+    match std::fs::read(&path) {
+        Ok(b) => Ok(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("cannot read {}: {}", path, e)),
+    }
+}
+
+fn parse_relay_authorized_keys(text: &str) -> Vec<russh::keys::PublicKey> {
+    let path = relay_authorized_keys_path();
     let mut keys = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();
@@ -424,7 +428,8 @@ pub(crate) fn enroll_relay_key(
         .map_err(|e| format!("not a usable public key: {}", e))?;
 
     let _serialised = ENROL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let existing = load_relay_authorized_keys();
+    let mut content = read_relay_authorized_key_bytes()?;
+    let existing = parse_relay_authorized_keys(&String::from_utf8_lossy(&content));
     if key_is_authorized(&existing, &key) {
         // Idempotent: a slave re-sending the key it already enrolled is the
         // normal case on every restart, and must not append a second line.
@@ -456,9 +461,8 @@ pub(crate) fn enroll_relay_key(
     let who = if safe.is_empty() { "slave".to_string() } else { safe };
     let from = peer.map(|i| i.to_string()).unwrap_or_else(|| "unknown".into());
     let path = relay_authorized_keys_path();
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
+    if !content.is_empty() && !content.ends_with(b"\n") {
+        content.push(b'\n');
     }
     // The key is re-rendered from the PARSED key, never echoed from the wire:
     // whatever arrives, what lands in the file is a key this gateway itself
@@ -470,18 +474,12 @@ pub(crate) fn enroll_relay_key(
     // a dependency for a comment.  The file's mtime says when it last changed
     // and the fingerprint says which device a line is, which is what an
     // operator removing one actually needs.
-    text.push_str(&format!("{} {} {}\n", rendered.trim(), who, from));
+    content.extend_from_slice(format!("{} {} {}\n", rendered.trim(), who, from).as_bytes());
 
     crate::config::ensure_parent_dir(&path);
     let tmp = format!("{}.new", path);
-    std::fs::write(&tmp, &text).map_err(|e| format!("cannot write {}: {}", tmp, e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("cannot replace {}: {}", path, e))?;
+    crate::durable::replace(std::path::Path::new(&tmp), std::path::Path::new(&path), &content, true)
+        .map_err(|e| format!("cannot write {}: {}", path, e))?;
 
     Ok(format!(
         "enrolled {} for {} from {}",
@@ -1277,11 +1275,12 @@ impl SshHandler {
         if !try_claim_slot(&self.session_count, self.max_sessions) {
             if let Some(ip) = self.peer_addr {
                 glog!(
-                    "SSH: {} authenticated by key but server at capacity ({}); rejecting",
+                    "SSH: {} authenticated by key but server at capacity ({}); disconnecting",
                     ip, self.max_sessions,
                 );
             }
-            return Ok(russh::server::Auth::reject());
+            // Hung up on, not rejected: see `auth_password`.
+            return Err(russh::Error::Disconnect);
         }
         self.mark_logged_in();
         Ok(russh::server::Auth::Accept)
@@ -1343,14 +1342,16 @@ impl SshHandler {
         glog!("SSH: accepted ftp-store from {:?}", self.peer_addr);
         let (gateway_stream, handler_stream) = tokio::io::duplex(256 * 1024);
         let (handler_read, handler_write) = tokio::io::split(handler_stream);
-        self.relay_inputs.insert(channel, spawn_input_pump(handler_write));
+        let (pump, pump_task) = spawn_input_pump(handler_write);
+        self.relay_inputs.retain(|_, p| !p.is_closed());
+        self.relay_inputs.insert(channel, pump);
         let slave = self.peer_addr.map(|a| a.to_string()).unwrap_or_else(|| "?".into());
         tokio::spawn(async move {
             let _slot = SlotGuard(store_count);
             let _live = telnet::LiveConnection::new();
             crate::ftp::remote::serve(gateway_stream, slave).await;
         });
-        spawn_channel_reader(session.handle(), channel, handler_read);
+        spawn_channel_reader(session.handle(), channel, handler_read, pump_task);
         Ok(())
     }
 
@@ -1471,8 +1472,10 @@ impl SshHandler {
         // reading from it yields the slave's bytes.
         let (gateway_stream, handler_stream) = tokio::io::duplex(65536);
         let (handler_read, handler_write) = tokio::io::split(handler_stream);
-        self.relay_inputs.insert(channel, spawn_input_pump(handler_write));
-        spawn_channel_reader(session.handle(), channel, handler_read);
+        let (pump, pump_task) = spawn_input_pump(handler_write);
+        self.relay_inputs.retain(|_, p| !p.is_closed());
+        self.relay_inputs.insert(channel, pump);
+        spawn_channel_reader(session.handle(), channel, handler_read, pump_task);
 
         let label = label.to_string();
         let generation = crate::relay::register_remote_port_as(
@@ -1543,10 +1546,13 @@ const INPUT_PUMP_PACKETS: usize = 16;
 /// queue without one would be unbounded memory instead.
 ///
 /// Dropping the sender is end-of-file: the pump writes what is queued, then
-/// shuts the duplex down.
-fn spawn_input_pump(mut writer: tokio::io::WriteHalf<tokio::io::DuplexStream>) -> InputPump {
+/// shuts the duplex down.  The handle is for [`spawn_channel_reader`], which
+/// ends the pump when the session does.
+fn spawn_input_pump(
+    mut writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) -> (InputPump, tokio::task::AbortHandle) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(INPUT_PUMP_PACKETS);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         while let Some(chunk) = rx.recv().await {
             if writer.write_all(&chunk).await.is_err() {
                 // The session has gone.  Returning drops the receiver, which
@@ -1557,17 +1563,24 @@ fn spawn_input_pump(mut writer: tokio::io::WriteHalf<tokio::io::DuplexStream>) -
         }
         let _ = writer.shutdown().await;
     });
-    tx
+    (tx, task.abort_handle())
 }
 
 /// Pump a duplex bridge's gateway-output half back to the SSH client
 /// channel, closing the channel when the session ends.  Shared by
 /// `shell_request` (interactive) and `exec_request` (relay) so the two
 /// can't drift (review finding: this loop was duplicated).
+///
+/// **Ends the channel's input pump too.**  When this side closes first, russh
+/// forgets the channel at once and the peer's own close reaches no handler, so
+/// `teardown_channel` never runs: the shell stayed on the books, and a second
+/// session over the same connection (OpenSSH's `ControlMaster`) was refused.
+/// A closed pump is how `shell_request` knows the last shell has gone.
 fn spawn_channel_reader(
     handle: russh::server::Handle,
     channel: russh::ChannelId,
     mut reader: tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    input: tokio::task::AbortHandle,
 ) {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
@@ -1586,6 +1599,7 @@ fn spawn_channel_reader(
                 Err(_) => break,
             }
         }
+        input.abort();
         let _ = handle.close(channel).await;
     });
 }
@@ -1678,12 +1692,17 @@ impl russh::server::Handler for SshHandler {
             if !try_claim_slot(&self.session_count, self.max_sessions) {
                 if let Some(ip) = self.peer_addr {
                     glog!(
-                        "SSH: {} authenticated but server at capacity ({}); rejecting",
+                        "SSH: {} authenticated but server at capacity ({}); disconnecting",
                         ip,
                         self.max_sessions,
                     );
                 }
-                return Ok(russh::server::Auth::reject());
+                // **Hung up on, never rejected.**  "Rejected" says the
+                // credential is wrong, and a slave believed it: it reported
+                // its key as revoked, asked for the master's password, and
+                // threw away a correct one as refused.  A dropped connection
+                // is a network fault to it, retried with nothing forgotten.
+                return Err(russh::Error::Disconnect);
             }
             self.mark_logged_in();
             Ok(russh::server::Auth::Accept)
@@ -1795,8 +1814,8 @@ impl russh::server::Handler for SshHandler {
             session.channel_failure(channel)?;
             return Ok(());
         }
-        // Only allow one shell per connection.
-        if self.shell_input.is_some() {
+        // Only one shell at a time per connection.
+        if self.shell_input.as_ref().is_some_and(|(_, p)| !p.is_closed()) {
             session.channel_failure(channel)?;
             return Ok(());
         }
@@ -1809,11 +1828,11 @@ impl russh::server::Handler for SshHandler {
         let (handler_read, handler_write) = tokio::io::split(handler_stream);
 
         // Store the handler-side pump so data() can forward SSH input.
-        self.shell_input = Some((channel, spawn_input_pump(handler_write)));
+        let (pump, pump_task) = spawn_input_pump(handler_write);
+        self.shell_input = Some((channel, pump));
 
         // Wrap the gateway write half as a SharedWriter for TelnetSession.
-        let writer_box: Box<dyn tokio::io::AsyncWrite + Unpin + Send> =
-            Box::new(gateway_write);
+        let writer_box = telnet::StallLimit::boxed(gateway_write);
         let writer_arc: telnet::SharedWriter =
             Arc::new(tokio::sync::Mutex::new(writer_box));
 
@@ -1858,7 +1877,7 @@ impl russh::server::Handler for SshHandler {
 
         // Reader task: forward TelnetSession output back to the SSH client
         // (shared with exec_request's relay path).
-        spawn_channel_reader(session.handle(), channel, handler_read);
+        spawn_channel_reader(session.handle(), channel, handler_read, pump_task);
 
         Ok(())
     }
@@ -2163,7 +2182,9 @@ impl russh::server::Handler for SshHandler {
         let (handler_read, handler_write) = tokio::io::split(handler_stream);
 
         // Route this channel's inbound data to the relay bridge.
-        self.relay_inputs.insert(channel, spawn_input_pump(handler_write));
+        let (pump, pump_task) = spawn_input_pump(handler_write);
+        self.relay_inputs.retain(|_, p| !p.is_closed());
+        self.relay_inputs.insert(channel, pump);
 
         let shutdown = self.shutdown.clone();
         let restart = self.restart.clone();
@@ -2223,7 +2244,7 @@ impl russh::server::Handler for SshHandler {
 
         // Forward relay-session output back to the SSH channel (shared
         // with shell_request).
-        spawn_channel_reader(session.handle(), channel, handler_read);
+        spawn_channel_reader(session.handle(), channel, handler_read, pump_task);
 
         Ok(())
     }
@@ -2295,7 +2316,7 @@ mod tests {
     async fn test_input_pump_queues_while_the_session_is_not_reading() {
         let (mut session_end, handler_end) = tokio::io::duplex(64);
         let (_unused_read, handler_write) = tokio::io::split(handler_end);
-        let pump = spawn_input_pump(handler_write);
+        let (pump, _task) = spawn_input_pump(handler_write);
         let mut sent = Vec::new();
         for i in 0..INPUT_PUMP_PACKETS {
             let chunk = vec![i as u8; 100];
@@ -2344,7 +2365,7 @@ mod tests {
     async fn test_input_pump_refuses_once_the_session_is_gone() {
         let (session_end, handler_end) = tokio::io::duplex(64);
         let (_unused_read, handler_write) = tokio::io::split(handler_end);
-        let pump = spawn_input_pump(handler_write);
+        let (pump, _task) = spawn_input_pump(handler_write);
         drop(session_end);
         let mut refused = false;
         for _ in 0..(INPUT_PUMP_PACKETS * 4) {
@@ -3459,6 +3480,25 @@ mod tests {
             "closing a refused exec channel ended the user's shell",
         );
 
+        // One shell at a time: a second is refused while the first is up.
+        async fn answered(ch: &mut russh::Channel<russh::client::Msg>) -> Option<bool> {
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    match ch.wait().await {
+                        Some(ChannelMsg::Success) => return Some(true),
+                        Some(ChannelMsg::Failure) | None => return Some(false),
+                        Some(_) => continue,
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        }
+        let mut second = session.channel_open_session().await.expect("third channel");
+        second.request_shell(true).await.expect("second shell request");
+        assert_eq!(answered(&mut second).await, Some(false), "two shells at once");
+
         shell.eof().await.expect("shell eof");
         assert!(
             ended_within(&mut shell, 10).await,
@@ -3556,6 +3596,38 @@ mod tests {
         let e = enroll_relay_key(&one_more.public_key().to_openssh().unwrap(), None, "x")
             .unwrap_err();
         assert!(e.contains("remove one"), "{e}");
+    }
+
+    /// **A key file that cannot be read is not an empty one.**  Enrolment read
+    /// it as empty and wrote it back with only the new key, so every other
+    /// slave lost its login.  One stray byte spoils its own line and no other.
+    #[test]
+    fn test_enrolment_never_drops_the_keys_already_there() {
+        let _lock = keys_test_lock();
+        let new = || {
+            let k = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
+            k.public_key().clone()
+        };
+        let path = relay_authorized_keys_path();
+        let (first, second) = (new(), new());
+        enroll_relay_key(&first.to_openssh().unwrap(), None, "first").unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"# caf\xe9\n");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(key_is_authorized(&load_relay_authorized_keys(), &first), "one byte hid every key");
+        enroll_relay_key(&second.to_openssh().unwrap(), None, "second").unwrap();
+        let keys = load_relay_authorized_keys();
+        assert!(key_is_authorized(&keys, &first) && key_is_authorized(&keys, &second));
+        assert!(std::fs::read(&path).unwrap().starts_with(&bytes), "the operator's own bytes were changed");
+
+        // Unreadable altogether (a folder stands in for the wrong owner, which
+        // a test running as root would not notice): refused, and left alone.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let e = enroll_relay_key(&second.to_openssh().unwrap(), None, "x").unwrap_err();
+        assert!(e.contains("cannot read"), "{e}");
+        assert!(std::path::Path::new(&path).is_dir());
+        std::fs::remove_dir(&path).unwrap();
     }
 
     /// Rubbish on the wire is refused, not written.
@@ -3796,10 +3868,9 @@ mod tests {
         assert_eq!(session_count.load(Ordering::SeqCst), 2);
 
         let mut h3 = make();
-        assert!(matches!(
-            h3.auth_password("admin", "secret").await.unwrap(),
-            Auth::Reject { .. }
-        ));
+        // Hung up on, not rejected: a slave takes a rejection for a wrong
+        // password and drops it.
+        assert!(h3.auth_password("admin", "secret").await.is_err());
         assert!(!h3.counted, "over-cap login must not be counted");
         assert_eq!(
             session_count.load(Ordering::SeqCst),

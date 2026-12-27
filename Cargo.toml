@@ -66,6 +66,9 @@ pbkdf2 = { version = "0.13", features = ["phc", "getrandom", "sha2"] }
 # compiled dependency and must be reflected in THIRD-PARTY-NOTICES at the next
 # release cut.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# TCP keepalive on callers' sockets (src/telnet/mod.rs `watch_for_dead_peer`),
+# which tokio has no call for.  Already in the tree via tokio, so no new crate.
+socket2 = "0.6"
 russh = "0.66"
 ureq = "3"
 # Checks the add-on catalogue's ed25519 signature (src/addons/update.rs).  Already

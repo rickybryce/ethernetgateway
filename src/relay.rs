@@ -109,7 +109,7 @@ pub async fn run_master_relay_session(
     use tokio::io::AsyncWriteExt;
 
     let writer: SharedWriter =
-        Arc::new(tokio::sync::Mutex::new(write_half));
+        Arc::new(tokio::sync::Mutex::new(crate::telnet::StallLimit::boxed(write_half)));
 
     // Register with the shutdown-broadcast list so the server-shutdown
     // goodbye is written toward the slave/device on this write half (the
@@ -1453,6 +1453,19 @@ pub enum RelayConnectError {
     Taken(String),
 }
 
+/// Was this "refusal" really the master hanging up in the middle of the login?
+///
+/// russh reports both as `Failure`.  A master that answers lists the methods
+/// still open to us, and one that hung up lists none.  The difference matters:
+/// a master with every session in use hangs up, and taking that for a refusal
+/// dropped a correct password as wrong.
+fn hung_up_on(result: &russh::client::AuthResult) -> bool {
+    matches!(result, russh::client::AuthResult::Failure { remaining_methods, .. } if remaining_methods.is_empty())
+}
+
+const HUNG_UP_IN_LOGIN: &str =
+    "the master closed the connection during login (it may have no free session)";
+
 /// Classify a relay `exec` request that could not be sent.
 ///
 /// **`Network`, not `Refused`.**  It was `Refused` -- a hard 60-second backoff
@@ -1879,7 +1892,10 @@ pub(crate) async fn connect_master_session(
                 // working, so the claim comes down here as well as going up
                 // above -- the configuration screens must not go on saying
                 // "using key" about a slave that is back on its password.
-                Ok(_) => {
+                Ok(refusal) => {
+                    if hung_up_on(&refusal) {
+                        return Err(RelayConnectError::Network(HUNG_UP_IN_LOGIN.to_string()));
+                    }
                     note_relay_key_auth(false);
                     // And an enrolment that no longer holds is offered again.
                     enrol_latch().revoked();
@@ -1939,6 +1955,9 @@ pub(crate) async fn connect_master_session(
         }
         match session.authenticate_password(username, password).await {
             Ok(russh::client::AuthResult::Success) => {}
+            Ok(refusal) if hung_up_on(&refusal) => {
+                return Err(RelayConnectError::Network(HUNG_UP_IN_LOGIN.to_string()));
+            }
             Ok(_) => {
                 note_refused_password(host, port, username, password);
                 let _ = session

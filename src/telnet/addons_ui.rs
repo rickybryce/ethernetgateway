@@ -125,11 +125,18 @@ async fn read_caller_keys(
                 // A pipe has no window to resize.
                 Ok(GatewayInboundEvent::NawsResize(..)) => {}
                 Ok(GatewayInboundEvent::Option(cmd, opt)) => {
-                    if let Some(reply) = bridge_option_reply(cmd, opt, &mut neg.0, &mut neg.1)
-                        && send_option_reply(&writer, &reply).await.is_err()
-                    {
-                        let _ = state.send(CallerState::Gone);
-                        break;
+                    if let Some(reply) = bridge_option_reply(cmd, opt, &mut neg.0, &mut neg.1) {
+                        // Told to stop, it stops here too: a caller who takes
+                        // nothing would otherwise hold the run's end up.
+                        let sent = tokio::select! {
+                            biased;
+                            _ = &mut stop => break,
+                            sent = send_option_reply(&writer, &reply) => sent,
+                        };
+                        if sent.is_err() {
+                            let _ = state.send(CallerState::Gone);
+                            break;
+                        }
                     }
                     fold_cr = fold_for(&neg);
                 }
@@ -498,6 +505,11 @@ impl TelnetSession {
         let local_telnet = self.speaks_telnet();
         let mut inbound = InboundTelnet::default();
         let mut esc = EscHold::new();
+        // A caller who walked away gives the session slot back, as everywhere
+        // else.  Only the waiting ends: the window belongs to whoever sits at
+        // the gateway.
+        let idle = self.idle_timeout;
+        let mut idle_at = tokio::time::Instant::now() + idle;
         let closed_by_caller = loop {
             // A placeholder while nothing is held; that branch is disabled.
             esc.grace(tokio::time::Instant::now());
@@ -505,6 +517,18 @@ impl TelnetSession {
                 .unwrap_or_else(|| tokio::time::Instant::now() + GW_ESC_KEY);
             tokio::select! {
                 _ = tokio::time::sleep_until(esc_at), if esc.held_until().is_some() => break true,
+                _ = tokio::time::sleep_until(idle_at), if !idle.is_zero() => {
+                    inbound.finish(&mut *self.reader).await;
+                    self.send_line("").await?;
+                    self.send_line(&format!("  {}", self.yellow("Idle; no longer waiting."))).await?;
+                    for row in crate::aichat::wrap_line(&format!("{name} is still open on {host}."), width) {
+                        self.send_line(&format!("  {}", self.yellow(&row))).await?;
+                    }
+                    self.send("  Press any key to continue.").await?;
+                    self.flush().await?;
+                    self.wait_for_key().await?;
+                    return Ok(());
+                }
                 changed = done.changed() => {
                     // A dropped sender is a waiter thread that has gone,
                     // which only happens once the window has.
@@ -514,6 +538,7 @@ impl TelnetSession {
                 event = read_gateway_event(&mut self.reader, local_telnet, &mut inbound) => {
                     match event {
                         Ok(GatewayInboundEvent::Data(b)) => {
+                            idle_at = tokio::time::Instant::now() + idle;
                             // The same rule as a run: ESC then an arrow key
                             // is not a pair.
                             if esc.key(b, is_petscii, tokio::time::Instant::now()) == EscStep::Leave {
@@ -1048,8 +1073,12 @@ impl TelnetSession {
                 _ = tokio::time::sleep_until(max_at_or_far), if max_at.is_some() => break Ended::TimeUp(m.max_minutes),
                 // Room in the queue again: hand over what was held back.
                 permit = to_addon_tx.reserve(), if !backlog.is_empty() => {
+                    let held = std::mem::take(&mut backlog);
+                    // An error is an add-on that has closed its input: the
+                    // keys have nowhere to go.  Kept, they made this branch
+                    // ready at once, for ever.
                     if let Ok(permit) = permit {
-                        permit.send(std::mem::take(&mut backlog));
+                        permit.send(held);
                     }
                 }
                 // The key reader saw ESC twice, or the connection close.
@@ -1212,21 +1241,9 @@ impl TelnetSession {
                 let _ = send_to_caller(&self.writer, &out_buf, local_telnet, stall, None).await;
             }
         }
-        // The reader back from its task.  A task that failed has lost it:
-        // the session then reads end-of-file and closes, which is the honest
-        // outcome for a connection whose state is unknown.
+        // The add-on first, then the caller's reader: whatever holds the reader
+        // up must not keep the add-on running.
         let _ = stop_tx.send(());
-        match keys.await {
-            Ok((reader, mut inbound, neg)) => {
-                self.reader = reader;
-                (self.neg_sent_will, self.neg_sent_do) = neg;
-                // A telnet command the caller was half-way through must not
-                // be read as the key that answers "Press any key" below.
-                inbound.finish(&mut *self.reader).await;
-            }
-            Err(e) => glog!("Add-on \"{}\": the key reader failed: {}", m.id, e),
-        }
-
         // An add-on that closed its output is given a moment to exit with its
         // own status; then it, and anything it started, is ended regardless
         // (`Tree` holds the group from the start, so a reaped add-on's
@@ -1240,6 +1257,19 @@ impl TelnetSession {
         };
         tree.kill(&mut child);
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+        // The reader back from its task.  A task that failed has lost it:
+        // the session then reads end-of-file and closes, which is the honest
+        // outcome for a connection whose state is unknown.
+        match keys.await {
+            Ok((reader, mut inbound, neg)) => {
+                self.reader = reader;
+                (self.neg_sent_will, self.neg_sent_do) = neg;
+                // A telnet command the caller was half-way through must not
+                // be read as the key that answers "Press any key" below.
+                inbound.finish(&mut *self.reader).await;
+            }
+            Err(e) => glog!("Add-on \"{}\": the key reader failed: {}", m.id, e),
+        }
         glog!("Add-on \"{}\" ended ({:?})", m.id, ended);
         if ended == Ended::Disconnected {
             return Ok(());

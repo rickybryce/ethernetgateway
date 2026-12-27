@@ -228,7 +228,7 @@ impl SaveAction {
 /// `security_enabled` is intentionally IGNORED (it's a parameter only so a
 /// test can assert it makes no difference): unlike the telnet listener, which
 /// drops the allowlist once `security_enabled` is on, the web server keeps it
-/// because its page renders the password + API key. Keeping this decision in
+/// because its page can change every setting, the login included. Keeping this decision in
 /// one named, tested function guards against a silent revert that re-couples
 /// the allowlist to `security_enabled`.
 fn web_ip_rejection(
@@ -272,7 +272,7 @@ async fn handle_connection(
     // (`telnet::start_server`), which still couples the allowlist to
     // `security_enabled`: telnet echoes no secrets and is the retro-hardware
     // path where "enable auth to expose it" is a legitimate deployment,
-    // whereas this page renders the password + API key. See the matching note
+    // whereas this page can change every setting, the login included. See the matching note
     // there.
     let (live_security, live_disable_safety, live_block_gw) = config::get_security_flags();
     if let Some(reason) =
@@ -1399,7 +1399,7 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
             SaveAction::Save,
         );
     }
-    let action = SaveAction::from_form(fields.get("action").map(String::as_str));
+    let mut action = SaveAction::from_form(fields.get("action").map(String::as_str));
     let old_cfg = config::get_config();
     // Only what was edited on the page is saved.  It submits every field, so a
     // page left open put back each setting changed since from telnet, the
@@ -1615,6 +1615,29 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
              web, Kermit and FTP server settings were left as they were."
         );
         notice = format!("{notice} {msg}");
+        // Nor restarted for, as on the desktop: it would drop every caller
+        // without the change that was asked for.
+        if matches!(action, SaveAction::SaveAndRestart | SaveAction::SaveAndRestartSerial) {
+            notice.push_str(" Nothing was restarted.");
+            action = SaveAction::Save;
+        }
+    }
+    // A number out of range is dropped or lowered by the writer; said here, as
+    // the desktop says it.  A clash has already said why its ports stand.
+    for (key, typed, kept, unchanged) in config::numbers_not_taken(&old_cfg, &updates) {
+        if clash.is_some() && key.ends_with("_port") {
+            continue;
+        }
+        let still = if unchanged { "still" } else { "set to" };
+        notice.push_str(&format!(" {}: \u{201c}{typed}\u{201d} is not allowed; {still} {kept}.", key.replace('_', " ")));
+    }
+    if let Some((_, typed)) = updates.iter().find(|(k, _)| k == "addon_display")
+        && !config::valid_addon_display(typed.trim())
+    {
+        notice.push_str(&format!(
+            " GUI display: \u{201c}{}\u{201d} is not allowed; use an X display name such as :0, or leave it empty.",
+            typed.trim()
+        ));
     }
 
     if let Some(why) = unwritten {
@@ -2118,9 +2141,9 @@ fn serial_ports_json(ports: &[crate::serial::DetectedPort]) -> String {
 // One caveat is worth stating rather than discovering: this page authenticates
 // the *administrator*, while the person typing at the guest is on telnet or
 // SSH.  Anyone who can open the config page can watch a booted session's
-// screen.  On a gateway whose web UI already renders the password and the API
-// key that is not a new privilege, but it is a different sentence from "the
-// operator can see their own screen".
+// screen.  On a gateway whose web UI can already change every setting that is
+// not a new privilege, but it is a different sentence from "the operator can
+// see their own screen".
 
 /// The live screen list, for the picker.
 fn vdm_list_json(screens: &[crate::cpm::screen::Listing]) -> String {
@@ -2680,8 +2703,14 @@ function joyBit(e) {
   return VDM_JOY_KEYS[k] || 0;
 }
 
+/* One report at a time, the newest state next: two on the wire can arrive in
+   the other order, and an old hold after the release kept the stick over. */
+var joyBusy = false;
+var joyAgain = false;
 function joySend() {
   if (vdmCurrent === null) { return; }
+  if (joyBusy) { joyAgain = true; return; }
+  joyBusy = true;
   fetch('/vdm/joy', {
     method: 'POST',
     headers: {'Content-Type': 'application/x-www-form-urlencoded'},
@@ -2695,7 +2724,10 @@ function joySend() {
       joyStopBeat();
       joyNote();
     }
-  }).catch(function() {});
+  }).catch(function() {}).then(function() {
+    joyBusy = false;
+    if (joyAgain) { joyAgain = false; joySend(); }
+  });
 }
 
 /* While anything is held, keep saying so: the gateway lets go on silence, and
@@ -3757,7 +3789,8 @@ fn render_warning_popups() -> String {
         "warn-ip-safety", sec,
         "Disabling IP safety removes the private-IP allowlist entirely. Anyone \
          on the public internet who can reach your telnet port will be able to \
-         connect \u{2014} and without Require Login, without a password. Enable only \
+         connect \u{2014} and without Require Login, without a password. The same goes \
+         for this page, which shows the API key, and for FTP. Enable only \
          when a separate control fronts the listener (LAN-only firewall, VPN, port \
          not exposed) or you are about to turn Require Login on.",
         "Continue", true,
@@ -4323,7 +4356,7 @@ fn render_more_popups(cfg: &Config) -> String {
         // same save-side skip.
         tcrnul = checkbox_with_attr(
             "telnet_gateway_cr_nul",
-            "Send CR as CR NUL to a non-BINARY remote (SSH / serial callers)",
+            "Send CR as CR NUL to a non-BINARY remote (SSH, serial or BINARY telnet callers)",
             cfg.telnet_gateway_cr_nul,
             if cfg.telnet_gateway_raw { "disabled" } else { "" },
         ),
@@ -4748,7 +4781,7 @@ fn render_more_popups(cfg: &Config) -> String {
         cpmverb = checkbox("cpm_emu_verbose", "Verbose (V1)", cfg.cpm_emu_modem.verbose),
         cpmquiet = checkbox("cpm_emu_quiet", "Quiet (Q1)", cfg.cpm_emu_modem.quiet),
         cpmx = numfield("cpm_emu_x_code", "Result-code level (X)", cfg.cpm_emu_modem.x_code),
-        cpmdcd = numfield("cpm_emu_dcd_mode", "DCD mode (&amp;C)", cfg.cpm_emu_modem.dcd_mode),
+        cpmdcd = numfield("cpm_emu_dcd_mode", "DCD mode (&C)", cfg.cpm_emu_modem.dcd_mode),
         cpmsregs = textfield(
             "cpm_emu_s_regs",
             "S-registers S0..S27 (blank = power-on)",
@@ -7299,6 +7332,24 @@ mod tests {
         assert_eq!(live.web_port, base.web_port, "the clashing port was saved");
         assert_eq!(live.max_sessions, 7, "the rest of the page was thrown away");
 
+        // Nor is anything restarted for it: that would drop every caller
+        // without the change that was asked for.  A free port still is.
+        let both = |web| format!("{}&action=save_and_restart", form(web, "7"));
+        assert_eq!(SaveAction::from_form(Some("save_and_restart")), SaveAction::SaveAndRestart, "the premise");
+        let (notice, action) = apply_form_post(both(base.telnet_port).as_bytes());
+        assert_eq!(action, SaveAction::Save, "restarted after a clash");
+        assert!(notice.contains("Nothing was restarted."), "{notice}");
+        assert_eq!(apply_form_post(both(base.web_port).as_bytes()).1, SaveAction::SaveAndRestart);
+
+        // A number that was not taken is named, with what stands instead.
+        let (notice, _) = apply_form_post(b"kermit_window_size=99&log_max_files=500&max_sessions=8&addon_display=foo bar");
+        let window = base.kermit_window_size;
+        assert!(notice.contains(&format!("kermit window size: \u{201c}99\u{201d} is not allowed; still {window}.")), "{notice}");
+        assert!(notice.contains("log max files: \u{201c}500\u{201d} is not allowed; set to 99."), "{notice}");
+        assert!(notice.contains("GUI display: \u{201c}foo bar\u{201d}"), "{notice}");
+        assert!(!notice.contains("max sessions"), "a value that was taken is reported: {notice}");
+        config::update_config_values(&[("max_sessions", "7")]);
+
         // A page drawn before a change elsewhere does not put it back.
         let old_page = config::get_config();
         let id = remember_drawn(&old_page);
@@ -9832,7 +9883,7 @@ mod tests {
     fn test_web_ip_rejection_ignores_security_enabled() {
         // The whole point of the named helper: unlike the telnet listener,
         // the web allowlist stays on regardless of `security_enabled`
-        // (the page renders the password + API key). Toggling
+        // (the page can change every setting). Toggling
         // `security_enabled` must not change the decision either way.
         let public: IpAddr = "8.8.8.8".parse().unwrap();
         let private: IpAddr = "192.168.1.10".parse().unwrap();
