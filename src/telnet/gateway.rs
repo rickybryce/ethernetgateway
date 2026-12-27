@@ -1384,6 +1384,11 @@ impl TelnetSession {
     /// Gateway timeout for SSH connection attempts.
     pub(in crate::telnet) const GATEWAY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+    /// How long a remote may take over the login.  Nothing else ends one that
+    /// hangs there: the keepalive starts after the login, and the caller is not
+    /// read meanwhile.  As long as OpenSSH's own `LoginGraceTime`.
+    const GATEWAY_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
     /// Which filter this session's terminal and the operator's setting choose.
     ///
     /// One function so the two network gateways cannot disagree, and so a
@@ -1851,7 +1856,10 @@ impl TelnetSession {
                     }
                 }
             };
-            match session.authenticate_password(&username, &password).await {
+            match tokio::time::timeout(Self::GATEWAY_LOGIN_TIMEOUT, session.authenticate_password(&username, &password))
+                .await
+                .unwrap_or(Err(russh::Error::ConnectionTimeout))
+            {
                 Ok(russh::client::AuthResult::Success) => {
                     authed = true;
                     glog!(
@@ -1876,21 +1884,26 @@ impl TelnetSession {
                     //   outer Option = "server doesn't specify a preference",
                     //   inner Option = "preference is 'no hash' (i.e., not RSA)".
                     // Two flattens collapse both to Option<HashAlg>.
-                    let hash_alg = session
-                        .best_supported_rsa_hash()
+                    let login = async {
+                        let hash_alg = session
+                            .best_supported_rsa_hash()
+                            .await
+                            .ok()
+                            .flatten()
+                            .flatten();
+                        session
+                            .authenticate_publickey(
+                                &username,
+                                russh::keys::PrivateKeyWithHashAlg::new(
+                                    std::sync::Arc::new(key),
+                                    hash_alg,
+                                ),
+                            )
+                            .await
+                    };
+                    match tokio::time::timeout(Self::GATEWAY_LOGIN_TIMEOUT, login)
                         .await
-                        .ok()
-                        .flatten()
-                        .flatten();
-                    match session
-                        .authenticate_publickey(
-                            &username,
-                            russh::keys::PrivateKeyWithHashAlg::new(
-                                std::sync::Arc::new(key),
-                                hash_alg,
-                            ),
-                        )
-                        .await
+                        .unwrap_or(Err(russh::Error::ConnectionTimeout))
                     {
                         Ok(russh::client::AuthResult::Success) => {
                             authed = true;
@@ -1907,6 +1920,11 @@ impl TelnetSession {
                         Ok(russh::client::AuthResult::Failure { .. }) => {}
                         Err(e) => {
                             glog!("SSH gateway: pubkey auth error: {}", e);
+                            let _ = session
+                                .disconnect(russh::Disconnect::ByApplication, "auth error", "")
+                                .await;
+                            self.show_error(&format!("Auth error: {}", e)).await?;
+                            return Ok(());
                         }
                     }
                 }

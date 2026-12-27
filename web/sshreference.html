@@ -856,9 +856,9 @@
                     <tr><td>Default port</td><td>2222 (<code>ssh_port</code>).</td></tr>
                     <tr><td>Implementation</td><td>russh server (<code>src/ssh.rs</code>).</td></tr>
                     <tr><td>Host key</td><td>Ed25519, auto-generated on first run, persisted to <code>ethernetgateway-data/ethernet_ssh_host_key</code> (OpenSSH PEM, <code>0o600</code> on Unix).</td></tr>
-                    <tr><td>Authentication</td><td>The unified <code>username</code> / <code>password</code> (shared with telnet and the web UI), compared in constant time &mdash; <em>plus</em> public-key login for an enrolled <strong>slave</strong>, against <code>relay_authorized_keys</code>. Key auth is refused outright when that file is absent, so an installation that has never used it is unchanged.</td></tr>
-                    <tr><td>Brute-force lockout</td><td>Shared per-IP map with telnet: 3 failures &rarr; 5-minute ban. <code>auth_rejection_time</code> is 1&nbsp;s.</td></tr>
-                    <tr><td>Capacity</td><td>Bounded by <code>max_sessions</code>; connections over the cap are rejected at auth.</td></tr>
+                    <tr><td>Authentication</td><td>The unified <code>username</code> / <code>password</code> (shared with telnet, FTP and the web UI), compared in constant time &mdash; <em>plus</em> public-key login for an enrolled <strong>slave</strong>, against <code>relay_authorized_keys</code>. Key auth is refused outright when that file is absent, so an installation that has never used it is unchanged.</td></tr>
+                    <tr><td>Brute-force lockout</td><td>Shared per-IP map with telnet: 3 failures &rarr; 5-minute ban, during which a login is disconnected, not rejected. <code>auth_rejection_time</code> is 1&nbsp;s.</td></tr>
+                    <tr><td>Capacity</td><td>Bounded by <code>max_sessions</code>; a login over the cap is disconnected.</td></tr>
                 </table>
 
                 <div class="cat">How a session is served</div>
@@ -870,7 +870,7 @@
                     <h3>Connection lifecycle</h3>
                     <ol>
                         <li>The client connects; the server presents the Ed25519 <strong>host key</strong> so the client can verify it (and pin it in their own <code>~/.ssh/known_hosts</code>).</li>
-                        <li><code>auth_password</code> runs the per-IP lockout check, then a constant-time compare of the username and password, and &mdash; only on a successful match &mdash; claims a session slot, rejecting if the server is already at <code>max_sessions</code>. Claiming the slot at successful login (rather than at connect) means an unauthenticated peer that opens many connections and stalls can't exhaust the session cap. The credentials are <strong>snapshotted at connect time</strong>, so saving a new password mid-session never invalidates an already-authenticated connection.</li>
+                        <li><code>auth_password</code> runs the per-IP lockout check, then a constant-time compare of the username and password, and &mdash; only on a successful match &mdash; claims a session slot, disconnecting if the server is already at <code>max_sessions</code>. Claiming the slot at successful login (rather than at connect) means an unauthenticated peer that opens many connections and stalls can't exhaust the session cap. The credentials are <strong>snapshotted at connect time</strong>, so saving a new password mid-session never invalidates an already-authenticated connection.</li>
                         <li>On a <code>shell_request</code> the server opens <strong>one</strong> shell per connection and builds a <strong>duplex bridge</strong> to a <code>TelnetSession</code> (its terminal type taken from the client's <code>TERM</code> in the pty request; ANSI when no pty was requested). SSH input is forwarded into the bridge; the session's output is read back out and sent to the client as channel data.</li>
                         <li>The session writer joins the shared broadcast list, so a server-wide shutdown notice reaches SSH clients too.</li>
                         <li>Client EOF (or disconnect) tears the bridge down and the session count is released.</li>
@@ -954,9 +954,10 @@
                 </div>
 
                 <p class="dim-text">
-                    The outbound client uses a 600-second inactivity timeout and a bounded
-                    connect timeout, so a dead or unreachable host fails cleanly rather than
-                    hanging the session.
+                    A host that does not answer is given up after 15 seconds, and one that
+                    does not finish the login after two minutes. A keepalive every 30 seconds
+                    finds a connection that has died; how long a quiet one may last is
+                    <code>idle_timeout_secs</code>.
                 </p>
             </div>
 
@@ -1213,7 +1214,7 @@ example.com:22 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA...
                     <tr><td><code>ssh_port</code></td><td>2222</td><td>Port the SSH server listens on.</td></tr>
                     <tr><td><code>ssh_gateway_auth</code></td><td>password</td><td>Outbound auth method: <code>password</code> (prompt each dial) or <code>key</code> (gateway client key, no fallback).</td></tr>
                     <tr><td><code>username</code> / <code>password</code></td><td>admin / changeme</td><td>Unified credentials for telnet, SSH, FTP and the web UI. Change the password before exposing the gateway.</td></tr>
-                    <tr><td><code>max_sessions</code></td><td>50</td><td>Concurrent session cap, applied independently to telnet and SSH (each protocol allows up to this many; only the per-IP lockout map is shared between them).</td></tr>
+                    <tr><td><code>max_sessions</code></td><td>50</td><td>Concurrent session cap, applied independently to telnet, SSH, FTP and the Kermit listener (each allows up to this many; only the per-IP lockout map is shared between them).</td></tr>
                 </table>
                 <div class="callout callout-tip">
                     <strong>File reminder:</strong> <code>ssh_*</code> config keys control

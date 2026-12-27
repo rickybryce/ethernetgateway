@@ -19,7 +19,7 @@ pub enum Source {
 
 /// Where an upload's bytes go.
 pub enum Sink {
-    Local(Upload),
+    Local(Box<Upload>),
     Remote(RemoteWrite),
 }
 
@@ -65,7 +65,7 @@ impl Store {
     }
     pub async fn begin_write(&self, path: &str, mode: WriteMode) -> Result<Sink, StoreError> {
         match self {
-            Store::Local(s) => s.begin_write(path, mode).await.map(Sink::Local),
+            Store::Local(s) => s.begin_write(path, mode).await.map(|u| Sink::Local(Box::new(u))),
             Store::Remote(s) => s.begin_write(path, mode).await.map(Sink::Remote),
         }
     }

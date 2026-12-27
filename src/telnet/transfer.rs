@@ -352,7 +352,9 @@ impl TelnetSession {
             .open(path)
         {
             Ok(mut file) => {
-                if file.write_all(data).is_err() || file.flush().is_err() {
+                // Synced as there: Kermit's sender may erase its copy once the
+                // file is acknowledged.
+                if file.write_all(data).is_err() || file.sync_all().is_err() {
                     // Ours to remove -- see `save_received_file`.
                     drop(file);
                     let _ = std::fs::remove_file(path);

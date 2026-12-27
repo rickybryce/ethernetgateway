@@ -327,9 +327,8 @@ impl CpmModem {
     ///
     /// **No dial outlives its pump.**  A dial is a future polled once per pump
     /// cycle; left in place when the program ends (a double ESC breaks out to
-    /// `A>` with the modem still dialling), nothing polls it, and a CP/M
-    /// session that took the call would block on the ninth RING to a caller
-    /// that never reads them.  It is abandoned instead, as the dial awaited in
+    /// `A>` with the modem still dialling), nothing polls it, and the session
+    /// that took the call would ring for a caller that never hears it.  It is abandoned instead, as the dial awaited in
     /// place used to end with its program.
     ///
     /// **No ring outlives it either.**  A call ringing in when the program
@@ -852,8 +851,8 @@ impl CpmModem {
         // Generous buffer: the guest drains its RX ring a batch at a time.
         let (session_side, modem_side) = tokio::io::duplex(65536);
         let (session_read, session_write) = tokio::io::split(session_side);
-        let boxed: Box<dyn AsyncWrite + Unpin + Send> = Box::new(session_write);
-        let writer: super::SharedWriter = std::sync::Arc::new(tokio::sync::Mutex::new(boxed));
+        let writer: super::SharedWriter =
+            std::sync::Arc::new(tokio::sync::Mutex::new(super::StallLimit::boxed(session_write)));
 
         tokio::spawn(menu_session(
             Box::new(session_read),
@@ -1073,7 +1072,7 @@ impl CpmModem {
         }
         let Some(call) = self.incoming.as_ref() else { return };
         if !crate::serial::tell_caller_ringing(&call.progress) {
-            // Caller gave up / cancelled — stop ringing.
+            // Caller gave up, cancelled or not listening — stop ringing.
             self.incoming = None;
             self.ring_at = None;
             self.rings = 0;
@@ -2201,7 +2200,7 @@ mod tests {
         let mut m = CpmModem::new(true);
         m.accept_incoming(CpmIncomingCall { bridge: far, progress: tx });
         let wait = std::time::Duration::from_secs(5);
-        for ring in 1..=20 {
+        for ring in 1..=7 {
             m.ring_at = Some(Instant::now());
             let out = tokio::time::timeout(wait, m.service(vec![], 65536, false))
                 .await
@@ -2218,6 +2217,17 @@ mod tests {
         }
         assert_eq!(heard.last(), Some(&1), "the caller was never told: {heard:?}");
         assert!(heard[..heard.len() - 1].iter().all(|b| *b == 0));
+
+        // Not answered, it does not ring for ever either: the line is free.
+        let (_near, far) = tokio::io::duplex(1024);
+        let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(8);
+        let mut m = CpmModem::new(true);
+        m.accept_incoming(CpmIncomingCall { bridge: far, progress: tx });
+        for _ in 0..12 {
+            m.ring_at = Some(Instant::now());
+            tokio::time::timeout(wait, m.service(vec![], 65536, false)).await.expect("blocked");
+        }
+        assert!(m.can_answer(), "still ringing for a caller that does not listen");
     }
 
     #[tokio::test]

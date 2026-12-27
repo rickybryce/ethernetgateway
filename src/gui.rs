@@ -1578,9 +1578,11 @@ impl App {
             (&mut self.kermit_packet_timeout_buf, c.kermit_packet_timeout),
             (&mut self.kermit_idle_timeout_buf, c.kermit_idle_timeout),
             (&mut self.kermit_max_retries_buf, c.kermit_max_retries as u64),
+            (&mut self.kermit_resume_max_age_hours_buf, c.kermit_resume_max_age_hours as u64),
             (&mut self.punter_negotiation_timeout_buf, c.punter_negotiation_timeout),
             (&mut self.punter_block_timeout_buf, c.punter_block_timeout),
             (&mut self.punter_max_retries_buf, c.punter_max_retries as u64),
+            (&mut self.punter_max_bad_rounds_buf, c.punter_max_bad_rounds as u64),
             (&mut self.punter_negotiation_retry_interval_buf, c.punter_negotiation_retry_interval),
         ] {
             if buf.parse::<u64>().is_ok_and(|typed| typed > now) {
@@ -4547,9 +4549,9 @@ impl App {
     /// or a port typed and not yet copied over would never be looked at.
     fn refuse_port_clash(&mut self) -> bool {
         self.sync_numeric_fields();
-        let live = config::get_config();
-        let merged = config::merge_edits(&self.cfg, &self.last_synced_cfg, &live);
-        match config::new_port_clash(&live, &merged) {
+        let before = config::settings_to_save_over();
+        let merged = config::merge_edits(&self.cfg, &self.last_synced_cfg, &before);
+        match config::new_port_clash(&before, &merged) {
             Some(clash) => {
                 logger::log(format!(
                     "Configuration NOT saved: {clash}; two listeners can't share a port. \
@@ -4617,8 +4619,13 @@ impl App {
             return Err(e);
         }
         // A number out of range was never copied into `cfg`.  Say so; the box
-        // goes back to the stored value below.
-        for (name, typed, kept) in self.number_boxes(&config::get_config()) {
+        // goes back to the stored value below.  Not for a box nobody touched:
+        // it differs when the setting was changed elsewhere meanwhile.
+        let shown = self.number_boxes(&self.last_synced_cfg);
+        for ((name, typed, kept), (_, _, drawn)) in self.number_boxes(&config::get_config()).into_iter().zip(shown) {
+            if *typed == drawn {
+                continue;
+            }
             if typed.trim().parse::<u64>().ok() != kept.parse().ok() {
                 logger::log(format!("{name}: {typed:?} is not allowed; still {kept}."));
             }
@@ -4940,7 +4947,9 @@ impl App {
             return;
         }
         let saved = config::get_config();
-        let merged = config::merge_edits(&self.cfg, &self.last_synced_cfg, &saved);
+        // Over the file's lines, as the save does: a port edited there by hand
+        // is restarted by it too.
+        let merged = config::merge_edits(&self.cfg, &self.last_synced_cfg, &config::settings_to_save_over());
         let live = serial_ports_to_ask_about(&saved, &merged);
         if live.is_empty() {
             self.save_and_restart_serial();

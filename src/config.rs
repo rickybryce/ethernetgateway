@@ -1231,8 +1231,8 @@ pub struct Config {
     pub kermit_locking_shifts: bool,
     /// On a Kermit download, wait for the receiver's initiating NAK before
     /// sending our Send-Init (avoids on-screen garbage before the client is
-    /// in receive mode).  On by default; only the interactive telnet
-    /// download honors it.
+    /// in receive mode).  On by default; the interactive telnet download
+    /// waits about ten seconds, a server-mode GET a second and a half.
     pub kermit_wait_for_receiver: bool,
     /// Allow `ATDT KERMIT` to drop callers directly into Kermit server
     /// mode from the serial modem emulator, bypassing any telnet-menu
@@ -3332,8 +3332,8 @@ impl std::fmt::Display for SaveError {
 }
 
 /// Save a full `Config` to disk and update the global singleton.
-/// Used by Reset Defaults and the setup wizard, which mean the whole of it;
-/// the desktop editor's Save is [`save_edits`].
+/// Used by Reset Defaults, which means the whole of it; the desktop editor and
+/// its setup wizard save through [`save_edits`].
 ///
 /// Holds the `CONFIG` mutex across the write so that a concurrent
 /// `update_config_values` (from a session-side toggle, e.g. the Telnet
@@ -3352,7 +3352,9 @@ pub fn save_config(cfg: &Config) -> Result<(), SaveError> {
     // already-hashed value neither double-hashes it nor re-salts it.
     let mut cfg = cfg.clone();
     crate::credential::hash_if_cleartext(&mut cfg.password);
-    store_config(cfg, CONFIG.lock().unwrap_or_else(|e| e.into_inner()))
+    let guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    let before = guard.clone();
+    store_config(cfg, before.as_ref(), guard)
 }
 
 /// Save what `edited` changes since `base`, over the settings **as the file has
@@ -3364,26 +3366,36 @@ pub fn save_edits(edited: &Config, base: &Config) -> Result<(), SaveError> {
     let mut edited = edited.clone();
     crate::credential::hash_if_cleartext(&mut edited.password);
     let guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
-    let mut cfg = merge_edits(&edited, base, &base_for_save(guard.as_ref()));
+    let before = base_for_save(guard.as_ref());
+    let mut cfg = merge_edits(&edited, base, &before);
     // A password typed into the file by hand arrives with the rest of it.
     crate::credential::hash_if_cleartext(&mut cfg.password);
-    store_config(cfg, guard)
+    store_config(cfg, Some(&before), guard)
+}
+
+/// The settings the next save will be applied to: [`base_for_save`].  For an
+/// editor that asks something before it saves.
+pub fn settings_to_save_over() -> Config {
+    let guard = CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    base_for_save(guard.as_ref())
 }
 
 /// The end of [`save_config`] and [`save_edits`]: the checks, the write and
-/// what follows a change, all under the caller's lock.
-fn store_config(mut cfg: Config, mut guard: std::sync::MutexGuard<'_, Option<Config>>) -> Result<(), SaveError> {
+/// what follows a change, all under the caller's lock.  `before` is what `cfg`
+/// was made from: a clash it already has is not this save's.
+fn store_config(
+    mut cfg: Config,
+    before: Option<&Config>,
+    mut guard: std::sync::MutexGuard<'_, Option<Config>>,
+) -> Result<(), SaveError> {
     cfg.clamp_transfer_limits();
     let cfg = &cfg;
-    // Refused whole, under the lock: this is the desktop editor's save, and
-    // this refusal is the answer that counts (the editor looks earlier only so
+    // Refused whole, under the lock: for the desktop editor's save this refusal is the answer that counts (the editor looks earlier only so
     // it never asks to drop sessions for a save that would be refused) --
     // nothing is written, so the edits stay in their boxes to be corrected.
     // See `update_config_values` for why the rule lives in the writer.
-    if let Some(current) = guard.as_ref() {
-        if let Some(clash) = new_port_clash(current, cfg) {
-            return Err(SaveError::PortClash(clash));
-        }
+    if let Some(clash) = before.and_then(|b| new_port_clash(b, cfg)) {
+        return Err(SaveError::PortClash(clash));
     }
     let was_cpm_enabled = guard.as_ref().map(|c| c.cpm_emu_enabled).unwrap_or(false);
     let result = write_config_file(&config_file_path(), cfg).map_err(SaveError::Write);
@@ -3508,11 +3520,17 @@ pub fn numbers_not_taken(before: &Config, pairs: &[(String, String)]) -> Vec<(St
         .filter_map(|(key, typed)| {
             let kept = now.get(key)?;
             let number: u64 = kept.parse().ok()?;
-            let typed = typed.trim();
-            (typed.parse::<u64>().ok() != Some(number))
-                .then(|| (key.clone(), typed.to_string(), kept.clone(), was.get(key) == Some(kept)))
+            (typed.trim().parse::<u64>().ok() != Some(number))
+                .then(|| (key.clone(), typed.clone(), kept.clone(), was.get(key) == Some(kept)))
         })
         .collect()
+}
+
+/// The `pairs` whose text is not what `base` has: what was typed into a form
+/// drawn from it, taken by the writer or not.
+pub fn pairs_typed(base: &Config, pairs: &[(String, String)]) -> Vec<(String, String)> {
+    let was: HashMap<String, String> = written_pairs(base).into_iter().collect();
+    pairs.iter().filter(|(k, v)| was.get(k).map(String::as_str) != Some(v.trim())).cloned().collect()
 }
 
 /// The `pairs` that would change `base`: what a form drawn from `base` was
@@ -6393,6 +6411,19 @@ mod tests {
         assert_eq!((now.weather_location.as_str(), now.max_sessions), ("Rome", 7));
         let kept = std::fs::read_to_string(config_file_path()).unwrap();
         assert!(kept.contains("\nweather_location = Rome\n"), "the hand edit was written over");
+
+        // A clash made by hand does not refuse every other save; a new one is.
+        let port = |key, n: u16| format!("\n{key} = {n}\n");
+        let clash = kept.replace(&port("ssh_port", now.ssh_port), &port("ssh_port", now.telnet_port));
+        let clash = clash.replace("\nssh_enabled = false\n", "\nssh_enabled = true\n");
+        std::fs::write(config_file_path(), clash).unwrap();
+        assert_eq!(port_clashes(&settings_to_save_over()).len(), 1, "the premise");
+        let base = get_config();
+        save_edits(&Config { max_sessions: 8, ..base.clone() }, &base).expect("refused for a clash it did not make");
+        assert_eq!(get_config().max_sessions, 8);
+        let base = get_config();
+        let worse = Config { web_enabled: true, web_port: base.telnet_port, ..base.clone() };
+        assert!(matches!(save_edits(&worse, &base), Err(SaveError::PortClash(_))));
         swap_config_for_test(saved);
     }
 

@@ -1404,7 +1404,7 @@ async fn test_a_failed_write_is_reported_as_one() {
     let done = session::run_job(
         session::DataPlan::Passive(listener),
         "127.0.0.1".parse().unwrap(),
-        session::Job::Stor(super::backend::Sink::Local(up)),
+        session::Job::Stor(super::backend::Sink::Local(Box::new(up))),
         Arc::new(std::sync::atomic::AtomicU64::new(0)),
         "STOR /F.BIN".into(),
         Arc::new(AtomicBool::new(false)),
@@ -1783,6 +1783,8 @@ async fn test_an_upload_on_its_way_holds_its_name() {
         }
         let path = dir.join("NEW.BIN");
         assert!(super::store::is_being_written(&path), "{}", path.display());
+        let other_case = super::store::is_being_written(&dir.join("new.bin"));
+        assert_eq!(other_case, cfg!(any(windows, target_os = "macos")), "a new name in another case");
         assert_eq!(TelnetSession::save_received_file(&path, b"x", None).await, Err(SaveError::AlreadyExists));
         assert_eq!(TelnetSession::save_received_file_sync(&path, b"x", None, false), Err(SaveError::AlreadyExists));
         let listed = TelnetSession::list_transfer_entries_in(dir).await.unwrap();

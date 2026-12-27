@@ -404,7 +404,7 @@ pub async fn request_peer_call(
     } else {
         // The guard's drop reclaims the request if the target never took it;
         // if it already did, dropping `rx`/`caller_end` here signals its ring
-        // to abort (its next `progress.try_send` fails).
+        // to abort: it sees the channel closed.
         Err(outcome)
     }
 }
@@ -433,23 +433,19 @@ impl Drop for PeerSlotGuard {
     }
 }
 
-/// Tell a caller its call is ringing.  False when it has gone.
+/// Tell a caller its call is ringing.  False when it has gone, or has not
+/// listened for so many rings that it is given up on.
 ///
 /// **Never waits, and leaves room for the answer.**  The caller may be another
 /// session of this gateway whose guest is sitting at a console read, where it
 /// hears nothing until a key is pressed.  Waiting for room to say "ringing"
 /// froze the *answering* session at the ninth ring -- no way out, no hang-up
-/// noticed, a booted disk unsaved (measured).  A ring it has not heard yet
-/// says nothing new, so with one place left it is not said again: that place
-/// is for the `1` that says the call was answered.
+/// noticed, a booted disk unsaved (measured).  The last place
+/// is for the `1` that says the call was answered, so with only that one left
+/// the ringing ends: such a caller cannot run out its own wait, and would keep
+/// the line busy for as long as it sat there.
 pub(crate) fn tell_caller_ringing(progress: &tokio::sync::mpsc::Sender<u8>) -> bool {
-    if progress.is_closed() {
-        return false;
-    }
-    if progress.capacity() > 1 {
-        let _ = progress.try_send(0);
-    }
-    true
+    progress.capacity() > 1 && progress.try_send(0).is_ok()
 }
 
 /// Empty `slot` if the call in it is the one whose progress channel `mine`
@@ -945,13 +941,13 @@ pub fn ports_changed(before: &config::Config, after: &config::Config) -> Vec<Ser
         .collect()
 }
 
-/// What each port is running with -- its settings, and whether its Kermit
-/// server is the master's -- recorded by its manager when it starts and by the
+/// What each port is running with -- its settings, and which master's Kermit
+/// server it is on, if any -- recorded by its manager when it starts and by the
 /// AT commands that save what the modem already has.
 static APPLIED_PORT: [std::sync::Mutex<Option<AppliedPort>>; 2] =
     [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
 
-type AppliedPort = (config::SerialPortConfig, bool);
+type AppliedPort = (config::SerialPortConfig, Option<String>);
 
 /// Change what `id` is recorded as running with, if it has been started.
 fn update_applied(id: SerialPortId, f: impl FnOnce(&mut config::SerialPortConfig)) {
@@ -1007,14 +1003,11 @@ fn ports_to_restart_given(
     SERIAL_PORT_IDS
         .into_iter()
         .filter(|&id| {
-            let relayed = kermit_relayed_to_master(after, id);
+            let master = kermit_master(after, id);
             changed.contains(&id)
-                || kermit_relayed_to_master(before, id) != relayed
-                // A relayed Kermit port is one long bridge, with no idle wait
-                // that watches these: it went on filling the old master.
-                || (relayed && slave_master_fingerprint(before) != slave_master_fingerprint(after))
-                || applied[id.index()].as_ref().is_some_and(|(port, was_relayed)| {
-                    *was_relayed != relayed || port_needs_restart(port, after.port(id))
+                || kermit_master(before, id) != master
+                || applied[id.index()].as_ref().is_some_and(|(port, running)| {
+                    *running != master || port_needs_restart(port, after.port(id))
                 })
         })
         .collect()
@@ -1626,6 +1619,25 @@ pub fn kermit_relayed_to_master(cfg: &config::Config, id: SerialPortId) -> bool 
         && !port.port.is_empty()
 }
 
+/// Which master a Kermit port is relayed to, or `None` for one served here.
+///
+/// A relayed Kermit port is one long bridge with no idle wait that watches the
+/// master settings, as the other modes have, so whoever changes them restarts
+/// it: it went on filling the old master.
+pub fn kermit_master(cfg: &config::Config, id: SerialPortId) -> Option<String> {
+    kermit_relayed_to_master(cfg, id).then(|| slave_master_fingerprint(cfg))
+}
+
+/// Move the Kermit ports to the master `after` names, where it is another than
+/// `before`'s.  For a screen that changes the master and nothing else.
+pub fn move_kermit_ports(before: &config::Config, after: &config::Config) {
+    for id in SERIAL_PORT_IDS {
+        if kermit_master(before, id) != kermit_master(after, id) {
+            restart_serial(id);
+        }
+    }
+}
+
 /// Combined gate for `request_console_bridge`: eligibility first
 /// (so a misconfigured port produces a specific error), then the
 /// "another session" check.  Pure function — exercised by tests
@@ -1834,7 +1846,7 @@ fn serial_manager(
         let cfg = config::get_config();
         let port = cfg.port(id).clone();
         *APPLIED_PORT[idx].lock().unwrap_or_else(|e| e.into_inner()) =
-            Some((port.clone(), kermit_relayed_to_master(&cfg, id)));
+            Some((port.clone(), kermit_master(&cfg, id)));
         // Set where a slave's loop can return on its own because the role or
         // the master changed; the port is then dispatched again at once.
         let mut redispatch = false;
@@ -3145,10 +3157,12 @@ where
             return CpmActivate::Aborted;
         }
         ticks = ticks.wrapping_add(1);
-        if ticks.is_multiple_of(4)
-            && slave_master_fingerprint(&config::get_config()) != registered_as
-        {
-            return CpmActivate::Reconfigured;
+        if ticks.is_multiple_of(4) {
+            let cfg = config::get_config();
+            // The emulator or its modem switched off withdraws it too.
+            if slave_master_fingerprint(&cfg) != registered_as || !cpm_endpoint_offered(&cfg) {
+                return CpmActivate::Reconfigured;
+            }
         }
         match tokio::time::timeout(Duration::from_millis(250), stream.read(&mut b)).await {
             Ok(Ok(0)) => return CpmActivate::Closed,
@@ -4113,7 +4127,7 @@ fn run_kermit_server_port(
     let target_dir = std::path::PathBuf::from(&cfg.transfer_dir);
     // Ensure the transfer directory exists up front; the per-file hook
     // also creates any requested subdir under it.  Read again at each
-    // exchange: the setting takes effect without restarting the port.
+    // command: the setting takes effect without restarting the port.
     if let Err(e) = std::fs::create_dir_all(&target_dir) {
         glog!(
             "Serial Kermit server (Port {}): cannot create transfer dir {:?}: {}",
@@ -4123,9 +4137,13 @@ fn run_kermit_server_port(
 
     let (async_stream, serial_stream) = tokio::io::duplex(65536);
     let sd = shutdown.clone();
-    let kermit_task = handle.spawn(async move {
+    let gone = Arc::new(AtomicBool::new(false));
+    let wire_gone = gone.clone();
+    let mut kermit_task = handle.spawn(async move {
         let (mut r, mut w) = tokio::io::split(async_stream);
-        let stop = || sd.load(Ordering::SeqCst) || SERIAL_RESTART[idx].load(Ordering::SeqCst);
+        let stop = || {
+            sd.load(Ordering::SeqCst) || SERIAL_RESTART[idx].load(Ordering::SeqCst) || wire_gone.load(Ordering::SeqCst)
+        };
         let folder = || std::path::PathBuf::from(config::get_config().transfer_dir);
         serve_kermit_on_wire(&mut r, &mut w, id.label(), folder, verbose, stop).await;
         let _ = w.shutdown().await;
@@ -4140,9 +4158,14 @@ fn run_kermit_server_port(
     run_kermit_bridge_inline(id, port, serial_stream, handle.clone(), shutdown.clone());
 
     // The bridge is done; dropping serial_stream inside the pump EOFs the
-    // server task's reader so its loop exits.  Abort as a backstop in case
-    // it's parked mid-await between sessions.
-    kermit_task.abort();
+    // server task's reader so its loop exits.  Waited for, because an upload
+    // that broke off with the wire is kept for a RESEND on the way out; the
+    // abort is a backstop.
+    gone.store(true, Ordering::SeqCst);
+    let ended = handle.block_on(async { tokio::time::timeout(Duration::from_secs(2), &mut kermit_task).await });
+    if ended.is_err() {
+        kermit_task.abort();
+    }
 
     // If neither shutdown nor a per-port restart was requested, the bridge
     // ended because the wire closed — signal the manager to reopen.
@@ -4176,7 +4199,7 @@ async fn serve_kermit_on_wire<R, W>(
     r: &mut R,
     w: &mut W,
     label: &str,
-    folder: impl Fn() -> std::path::PathBuf,
+    folder: impl Fn() -> std::path::PathBuf + Sync,
     verbose: bool,
     stop: impl Fn() -> bool,
 ) where
@@ -4184,8 +4207,14 @@ async fn serve_kermit_on_wire<R, W>(
     W: tokio::io::AsyncWrite + Unpin,
 {
     let mut subdir = String::new();
+    // The folder the server took for the command at hand: uploads go there.
+    let root = std::sync::Mutex::new(std::path::PathBuf::new());
+    let take_folder = || {
+        let now = folder();
+        *root.lock().unwrap_or_else(|e| e.into_inner()) = now.clone();
+        now
+    };
     while !stop() {
-        let root = folder();
         // is_tcp = false: raw serial wire, no telnet IAC escaping.
         // is_petscii = false: Kermit packets are protocol bytes, terminal
         // type is irrelevant on a serial line.  The on_file hook commits
@@ -4193,8 +4222,11 @@ async fn serve_kermit_on_wire<R, W>(
         // so without it uploads are silently dropped).
         let served = crate::kermit::kermit_server_with_outcome_from(
             r, w, false, false, verbose,
-            |rx| commit_kermit_upload(label, &root, rx),
-            &root,
+            |rx| {
+                let root = root.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                commit_kermit_upload(label, &root, rx)
+            },
+            take_folder,
             &mut subdir,
         )
         .await;
@@ -12735,7 +12767,7 @@ mod tests {
             p.port = "/dev/null".into();
         }
         cfg.serial_b.mode = "kermit".into();
-        let running = [Some((cfg.serial_a.clone(), false)), Some((cfg.serial_b.clone(), false))];
+        let running = [Some((cfg.serial_a.clone(), None)), Some((cfg.serial_b.clone(), None))];
         // `before` is `after`: the change was stored by an earlier plain Save.
         let behind = |cfg: &config::Config| ports_to_restart_given(&running, cfg, cfg);
         assert_eq!(behind(&cfg), []);
@@ -12752,6 +12784,13 @@ mod tests {
         let mut c = cfg.clone();
         c.slave_master_host = "192.0.2.1".into();
         assert_eq!(behind(&c), [B], "the Kermit port goes on serving here");
+        // On a master already, and another one named by an earlier plain Save.
+        let mut on_first = running.clone();
+        on_first[1] = Some((c.serial_b.clone(), kermit_master(&c, B)));
+        assert_eq!(ports_to_restart_given(&on_first, &c, &c), []);
+        let mut second = c.clone();
+        second.slave_master_host = "192.0.2.2".into();
+        assert_eq!(ports_to_restart_given(&on_first, &second, &second), [B], "still on the old master");
 
         // `AT&W`: the modem has those already.
         let mut stored = cfg.serial_a.clone();
@@ -12770,7 +12809,7 @@ mod tests {
         // And the running code records it.
         let src = include_str!("serial.rs").replace("\r\n", "\n");
         let code = &src[..src.find("\nmod tests {").unwrap()];
-        assert!(code.contains("Some((port.clone(), kermit_relayed_to_master(&cfg, id)));"));
+        assert!(code.contains("Some((port.clone(), kermit_master(&cfg, id)));"));
         assert_eq!(code.matches("update_applied(").count(), 5, "the fn, a reopened device, AT&W, ATZ, AT+PETSCII");
     }
 
@@ -13190,6 +13229,125 @@ mod tests {
             assert!(!lost, "a shutdown read as a lost port");
             drop(guard);
         });
+    }
+
+    /// An upload broken off because the port went away is kept for a RESEND.
+    /// The server task was aborted the moment the wire closed, before or after
+    /// it had saved the part, as it happened.
+    #[cfg(unix)]
+    #[test]
+    fn test_an_upload_cut_off_by_a_lost_port_is_kept() {
+        use std::io::{Read, Write};
+        let _g = lock_global_state();
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+        let guard = rt.block_on(crate::kermit::server_drill::DrillGuard::acquire("lostport"));
+        config::update_config_value("kermit_resume_partial", "true");
+        for round in 0..20 {
+            let (mut client, server) = std::os::unix::net::UnixStream::pair().expect("a socket pair");
+            let (h, stop) = (rt.handle().clone(), Arc::new(AtomicBool::new(false)));
+            let port = std::thread::spawn(move || {
+                run_kermit_server_port(SerialPortId::A, Box::new(SocketPort(server)), h, stop)
+            });
+            let mut wire = crate::kermit::server_drill::upload_begun(b"LOST.BIN", b"B8", 300);
+            wire.extend(crate::kermit::build_packet(b'D', 3, b"first part", b'1', 0, 0, b'\r'));
+            client.write_all(&wire).unwrap();
+            // Until the data packet is acknowledged: sequence 3.
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut said = Vec::new();
+            while !said.windows(4).any(|w| w[0] == 1 && w[2] == b'#' && w[3] == b'Y') {
+                let mut b = [0u8; 256];
+                let n = client.read(&mut b).expect("no answer");
+                said.extend_from_slice(&b[..n]);
+            }
+            drop(client);
+            assert!(port.join().unwrap(), "a lost port");
+            let kept = guard.dir.join("LOST.BIN");
+            assert_eq!(std::fs::read(&kept).ok().as_deref(), Some(&b"first part"[..]), "round {round}");
+            std::fs::remove_file(kept).unwrap();
+        }
+        config::update_config_value("kermit_resume_partial", "false");
+    }
+
+    /// Naming another master moves a relayed Kermit port to it, from the telnet
+    /// screens too: they save one setting at a time and restart nothing else.
+    #[test]
+    fn test_naming_another_master_moves_a_kermit_port() {
+        let _g = lock_global_state();
+        let mut before = config::Config { gateway_role: "slave".into(), slave_master_host: "192.0.2.1".into(), ..Default::default() };
+        before.serial_b.enabled = true;
+        before.serial_b.mode = "kermit".into();
+        before.serial_b.port = "/dev/none".into();
+        let moved = |after: &config::Config| {
+            move_kermit_ports(&before, after);
+            [0, 1].map(|i| SERIAL_RESTART[i].swap(false, Ordering::SeqCst))
+        };
+        assert_eq!(moved(&before.clone()), [false, false]);
+        let host = config::Config { slave_master_host: "192.0.2.2".into(), ..before.clone() };
+        assert_eq!(moved(&host), [false, true]);
+        let port = config::Config { slave_master_port: before.slave_master_port + 1, ..before.clone() };
+        assert_eq!(moved(&port), [false, true]);
+        let user = config::Config { slave_master_username: "other".into(), ..before.clone() };
+        assert_eq!(moved(&user), [false, true]);
+        let ui = include_str!("telnet/config_ui.rs");
+        assert_eq!(ui.matches("move_kermit_ports(&cfg, &config::get_config());").count(), 3, "host, port, user");
+    }
+
+    /// Switching the emulator off withdraws the slave's `CPM` from the master.
+    #[tokio::test]
+    async fn test_the_cpm_endpoint_is_withdrawn_when_the_emulator_goes_off() {
+        let guard = crate::kermit::server_drill::DrillGuard::acquire("withdraw").await;
+        let was = config::get_config();
+        config::update_config_values(&[
+            ("gateway_role", "slave"), ("slave_master_host", "192.0.2.1"), ("cpm_emu_enabled", "true"),
+            ("cpm_emu_uart", crate::cpm::uart::DEFAULT_UART),
+        ]);
+        assert!(cpm_endpoint_offered(&config::get_config()), "the premise");
+        let registered_as = slave_master_fingerprint(&config::get_config());
+        let (mut line, _master) = tokio::io::duplex(16);
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut wait = Box::pin(cpm_wait_activate(&mut line, &stop, &registered_as));
+        assert!(tokio::time::timeout(Duration::from_millis(1500), &mut wait).await.is_err(), "withdrawn while on");
+        config::update_config_value("cpm_emu_enabled", "false");
+        let ended = tokio::time::timeout(Duration::from_secs(5), &mut wait).await;
+        config::update_config_values(&[
+            ("gateway_role", &was.gateway_role), ("slave_master_host", &was.slave_master_host),
+            ("cpm_emu_enabled", if was.cpm_emu_enabled { "true" } else { "false" }), ("cpm_emu_uart", &was.cpm_emu_uart),
+        ]);
+        drop(guard);
+        assert!(matches!(ended, Ok(CpmActivate::Reconfigured)), "still registered with the emulator off");
+    }
+
+    /// **A changed transfer folder counts from the next command.**  Read once
+    /// for each session, it stayed the old one for as long as the peer kept
+    /// the port busy, and with no idle timeout until the port was restarted.
+    #[tokio::test]
+    async fn test_a_changed_folder_reaches_a_server_that_is_running() {
+        use crate::kermit::{kermit_client_cwd, kermit_client_mkdir, kermit_send, KermitSendFile};
+        let guard = crate::kermit::server_drill::DrillGuard::acquire("folder").await;
+        let (one, two) = (guard.dir.join("one"), guard.dir.join("two"));
+        std::fs::create_dir_all(one.join("work")).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let (server_end, peer) = tokio::io::duplex(4096);
+        let now = Arc::new(std::sync::Mutex::new(one.clone()));
+        let folder = now.clone();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(server_end);
+            serve_kermit_on_wire(&mut r, &mut w, "T", || folder.lock().unwrap().clone(), false, || false).await;
+        });
+        let (mut r, mut w) = tokio::io::split(peer);
+        let drill = async {
+            kermit_client_cwd(&mut r, &mut w, "work", false, false, false).await.unwrap();
+            kermit_client_mkdir(&mut r, &mut w, "old", false, false, false).await.unwrap();
+            *now.lock().unwrap() = two.clone();
+            kermit_client_mkdir(&mut r, &mut w, "new", false, false, false).await.unwrap();
+            let up = [KermitSendFile { name: "up.bin", data: b"uploaded", modtime: None, mode: None }];
+            kermit_send(&mut r, &mut w, &up, false, false, false).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(60), drill).await.expect("the server stopped answering");
+        server.abort();
+        assert!(one.join("work").join("old").is_dir());
+        assert!(two.join("new").is_dir(), "the old folder, or the old folder's subfolder");
+        assert_eq!(std::fs::read(two.join("up.bin")).unwrap(), b"uploaded");
     }
 
     /// The client's end of the wire, pumped to and from a pipe the async

@@ -20247,6 +20247,7 @@ fn test_every_session_writer_is_stall_limited() {
         ("ssh.rs", include_str!("../ssh.rs")),
         ("relay.rs", include_str!("../relay.rs")),
         ("serial.rs", include_str!("../serial.rs")),
+        ("telnet/cpm_modem.rs", include_str!("cpm_modem.rs")),
     ] {
         assert_eq!(src.matches("StallLimit::boxed(").count(), 1, "{name}");
     }

@@ -4034,6 +4034,8 @@ async fn kermit_receive_committing(
     .await;
     match ended {
         Ok(()) => Ok(incoming.files),
+        // Cancelled on purpose, like a `Z` with `D`: nothing to go on with.
+        Err(e) if is_cancel(&e) => Err(e),
         Err(e) => Err(match commit_off_worker(|| keep_incomplete(incoming, save_dir)) {
             Some(kept) => format!("{e} ({kept} bytes kept)"),
             None => e,
@@ -4053,6 +4055,40 @@ struct Incoming {
     /// Whether that one is worth keeping if it never gets its Z: the operator
     /// turned resuming on, this sender can resume, and it is a binary file.
     keep: bool,
+    /// The path the last of `files` is for.
+    receiving: Option<Receiving>,
+}
+
+/// The paths uploads are arriving for now, one entry for each upload.
+static RECEIVING: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// An entry in [`RECEIVING`] for as long as it lives.
+///
+/// A session whose network went away silently gives up a minute later.  By then
+/// its user can be sending the file again: a partial kept at that moment took
+/// the name, and the complete file was stored as `NAME0.EXT`.
+struct Receiving(std::path::PathBuf);
+
+impl Receiving {
+    fn new(path: std::path::PathBuf) -> Self {
+        RECEIVING.lock().unwrap_or_else(|e| e.into_inner()).push(path.clone());
+        Receiving(path)
+    }
+
+    /// Is another upload arriving for the same path?
+    fn shared(&self) -> bool {
+        let all = RECEIVING.lock().unwrap_or_else(|e| e.into_inner());
+        all.iter().filter(|p| **p == self.0).count() > 1
+    }
+}
+
+impl Drop for Receiving {
+    fn drop(&mut self) {
+        let mut all = RECEIVING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = all.iter().position(|p| *p == self.0) {
+            all.swap_remove(i);
+        }
+    }
 }
 
 /// Put the file an upload broke off in under its own name, for the sender's
@@ -4068,12 +4104,19 @@ struct Incoming {
 /// upload was adding to.  Its date is left as now, not the sender's: that is
 /// what `kermit_resume_max_age_hours` is measured from.
 fn keep_incomplete(incoming: Incoming, save_dir: &std::path::Path) -> Option<usize> {
-    let Incoming { mut files, open: true, keep: true } = incoming else { return None };
+    let Incoming { mut files, open: true, keep: true, receiving } = incoming else { return None };
     let part = files.pop().filter(|f| !f.data.is_empty())?;
     let shown = sanitize_for_terminal(&part.filename);
-    // On Windows the saver would store it under another name (`NUL`, `A.`),
-    // where no RESEND would look.
-    if !is_safe_server_filename(&part.filename) {
+    // A saver would store it under another name (`NUL`, `A.`), where no RESEND
+    // would look -- the Upload menu's does so on every system.
+    let stem = part.filename.split('.').next().unwrap_or("");
+    if !is_safe_server_filename(&part.filename) || crate::cpm::is_host_device_name(stem) {
+        return None;
+    }
+    // The name belongs to a complete file: one of this batch, which the Upload
+    // menu has not written yet, or one another session is receiving.
+    if files.iter().any(|f| f.filename.eq_ignore_ascii_case(&part.filename)) || receiving.is_some_and(|r| r.shared()) {
+        glog!("Kermit recv: the incomplete '{shown}' was not kept: another upload has that name");
         return None;
     }
     let path = save_dir.join(&part.filename);
@@ -4121,7 +4164,7 @@ async fn receive_batch(
     end: &mut Option<UploadEnd>,
     incoming: &mut Incoming,
 ) -> Result<(), String> {
-    let Incoming { files: received, open: file_open, keep } = incoming;
+    let Incoming { files: received, open: file_open, keep, receiving } = incoming;
     let cfg = config::get_config();
     let save_dir_str = save_dir.to_string_lossy().into_owned();
     if verbose {
@@ -4151,6 +4194,11 @@ async fn receive_batch(
         None => {
             let mut damaged = 0u32;
             loop {
+                // What follows a damaged packet is read as its leftover, ESC
+                // included, until the line is quiet: bounded as the server's.
+                let quiet = tokio::time::Instant::now()
+                    + tokio::time::Duration::from_secs(cfg.kermit_packet_timeout.max(1));
+                let settling = state.resync && quiet < neg_deadline;
                 let read = read_packet(
                     reader,
                     is_tcp,
@@ -4159,10 +4207,11 @@ async fn receive_batch(
                     CR,
                     verbose,
                     &mut state,
-                    Some(neg_deadline),
+                    Some(if settling { quiet } else { neg_deadline }),
                 )
                 .await;
                 let why = match read {
+                    Err(e) if settling && e == "Kermit: read timeout" => continue,
                     Ok(p) if p.kind == TYPE_SEND_INIT => break p,
                     Ok(p) if p.kind == TYPE_ERROR => {
                         let msg = decode_error_message(&p.payload, command_quoting());
@@ -4725,6 +4774,7 @@ async fn receive_batch(
                     subdir: String::new(),
                 });
                 *file_open = true;
+                *receiving = Some(Receiving::new(save_dir.join(&fname)));
                 *keep = pkt.kind == TYPE_FILE
                     && cfg.kermit_resume_partial
                     && session.attribute_packets
@@ -4957,8 +5007,9 @@ async fn receive_batch(
                 let this_file = last.data.len() + raw.len();
                 let batch_full = crate::tnio::batch_is_full(std::iter::once(held), this_file);
                 if batch_full || this_file > MAX_FILE_SIZE as usize {
-                    // Resumed, it would meet the same limit.
-                    *keep = false;
+                    // Too large by itself, it would meet the same limit when
+                    // resumed.  Sent alone, one the batch had no room for fits.
+                    *keep &= this_file <= MAX_FILE_SIZE as usize;
                     send_error(
                         writer,
                         pkt.seq,
@@ -5760,7 +5811,7 @@ pub(crate) async fn kermit_server(
         Ok(())
     };
     let mut subdir = String::new();
-    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, hook, true, &root, &mut subdir, || false)
+    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, hook, true, || root.clone(), &mut subdir, || false)
         .await
         .map(|outcome| outcome.files)
 }
@@ -5812,12 +5863,13 @@ pub(crate) async fn kermit_server_with_outcome(
 ) -> Result<KermitServerOutcome, String> {
     let root = std::path::PathBuf::from(config::get_config().transfer_dir);
     let mut subdir = String::new();
-    kermit_server_with_outcome_from(reader, writer, is_tcp, is_petscii, verbose, on_file, &root, &mut subdir).await
+    kermit_server_with_outcome_from(reader, writer, is_tcp, is_petscii, verbose, on_file, || root.clone(), &mut subdir).await
 }
 
 /// [`kermit_server_with_outcome`] starting in `subdir` of `root`, the folder
 /// `on_file` saves under -- one value for both, or a transfer folder changed
-/// between exchanges has GET read the new one while uploads go to the old --
+/// meanwhile has GET read the new one while uploads go to the old.  It is asked
+/// for at each command, since a session can last as long as the port is open --
 /// and leaving in `subdir` the folder the peer had moved to when it returned.  For
 /// the always-on serial port, which runs one exchange after another: a failed
 /// transfer started the next one back at the root, so the peer's next
@@ -5830,7 +5882,7 @@ pub(crate) async fn kermit_server_with_outcome_from(
     is_petscii: bool,
     verbose: bool,
     on_file: impl FnMut(&KermitReceive) -> Result<(), &'static str>,
-    root: &std::path::Path,
+    root: impl Fn() -> std::path::PathBuf,
     subdir: &mut String,
 ) -> Result<KermitServerOutcome, String> {
     let disk_low = crate::telnet::TelnetSession::is_disk_full;
@@ -5858,7 +5910,7 @@ pub(crate) async fn kermit_server_with_outcome_in(
 ) -> Result<KermitServerOutcome, String> {
     let mut subdir = String::new();
     let disk_low = crate::telnet::TelnetSession::is_disk_full;
-    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, false, base, &mut subdir, disk_low).await
+    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, false, || base.to_path_buf(), &mut subdir, disk_low).await
 }
 
 /// Shared server-mode dispatch loop behind `kermit_server` and
@@ -5882,7 +5934,7 @@ async fn kermit_server_dispatch(
     verbose: bool,
     mut on_file: impl FnMut(&KermitReceive) -> Result<(), &'static str>,
     retain_data: bool,
-    base: &std::path::Path,
+    base: impl Fn() -> std::path::PathBuf,
     subdir: &mut String,
     disk_low: fn() -> bool,
 ) -> Result<KermitServerOutcome, String> {
@@ -5900,7 +5952,7 @@ async fn kermit_server_dispatch(
         is_tcp,
         is_petscii,
         verbose,
-        base,
+        base: base(),
         subdir,
         disk_low,
         state: ReadState::default(),
@@ -5947,6 +5999,12 @@ async fn kermit_server_dispatch(
         {
             Ok(p) => {
                 damaged = 0;
+                let folder = base();
+                if folder != server.base {
+                    // The folder the peer had moved to was in the old one.
+                    server.subdir.clear();
+                    server.base = folder;
+                }
                 p
             }
             Err(e) if settling && e == "Kermit: read timeout" => {
@@ -6110,7 +6168,7 @@ struct KermitServer<'a, R, W> {
     /// The server's whole world: it starts here, `remote cd /` returns
     /// here, and `remote cd ..` stops here.  Chosen by the caller and never
     /// validated against the wire rule -- only what a peer sends is.
-    base: &'a std::path::Path,
+    base: std::path::PathBuf,
     /// Per-session working subdir under `base`, settled by G C (CWD).  All
     /// R-pulls, S-receives, and G D / G $ replies resolve paths relative to
     /// `base / subdir`.  The caller's, so it can outlive the session
@@ -6124,7 +6182,7 @@ struct KermitServer<'a, R, W> {
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
     /// The folder every file command resolves against.
     fn dir(&self) -> std::path::PathBuf {
-        session_dir(self.base, self.subdir)
+        session_dir(&self.base, self.subdir)
     }
 
     /// Why `path` may not be deleted, renamed or replaced just now: the CP/M
@@ -6336,7 +6394,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         // (ensure_transfer_dir).  If it is removed while
         // the session runs, nothing panics: DIR comes
         // back empty and saves fail as write errors.
-        if !new_subdir.is_empty() && !session_dir(self.base, &new_subdir).is_dir() {
+        if !new_subdir.is_empty() && !session_dir(&self.base, &new_subdir).is_dir() {
             self.refuse(seq, "Directory not found").await?;
             if self.verbose {
                 glog!(
@@ -6347,7 +6405,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             return Ok(());
         }
         if !new_subdir.is_empty()
-            && !resolves_inside(self.base, &session_dir(self.base, &new_subdir))
+            && !resolves_inside(&self.base, &session_dir(&self.base, &new_subdir))
         {
             self.refuse(seq, "Access denied").await?;
             if self.verbose {
@@ -6630,7 +6688,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         let path = resolve_get_path(&self.dir(), &fname)
             .await
             .unwrap_or_else(|| self.dir().join(&fname));
-        if path.exists() && !resolves_inside(self.base, &path) {
+        if path.exists() && !resolves_inside(&self.base, &path) {
             self.refuse(seq, "Access denied").await?;
             if self.verbose {
                 glog!("Kermit server: G T '{}' refused (links outside the base)", fname);
@@ -6896,7 +6954,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         };
         // `exists()` follows the link, so a dangling one falls through to
         // the read below and is "File not found", as for TYPE.
-        if path.exists() && !resolves_inside(self.base, &path) {
+        if path.exists() && !resolves_inside(&self.base, &path) {
             self.refuse(pkt.seq, "Access denied").await?;
             if self.verbose {
                 glog!("Kermit server: refused R '{}' (links outside the base)", fname);
@@ -7749,6 +7807,22 @@ pub(crate) mod server_drill {
         }
     }
 
+    /// The start of an upload by a peer that offers attributes and RESEND:
+    /// Send-Init, file header, and an A packet with the type and length.
+    pub(crate) fn upload_begun(name: &[u8], kind: &[u8; 2], length: usize) -> Vec<u8> {
+        let caps = Capabilities {
+            chkt: b'1', maxl: 80, attribute_packets: true, resend: true, window: 1, ..Capabilities::default()
+        };
+        let mut attrs = vec![b'"', tochar(2), kind[0], kind[1], b'1', tochar(length.to_string().len() as u8)];
+        attrs.extend_from_slice(length.to_string().as_bytes());
+        [
+            build_packet(TYPE_SEND_INIT, 0, &build_send_init_payload(&caps), b'1', 0, 0, CR),
+            build_packet(TYPE_FILE, 1, name, b'1', 0, 0, CR),
+            build_packet(TYPE_ATTRIBUTE, 2, &attrs, b'1', 0, 0, CR),
+        ]
+        .concat()
+    }
+
     /// Every byte value, several times over: NUL, the control range, 0xFF,
     /// and the prefix characters `#`, `&` and `~`.
     fn binary() -> Vec<u8> {
@@ -8532,21 +8606,7 @@ mod tests {
         (got, said)
     }
 
-    /// The start of an upload by a peer that offers attributes and RESEND:
-    /// Send-Init, file header, and an A packet with the type and length.
-    fn upload_begun(name: &[u8], kind: &[u8; 2], length: usize) -> Vec<u8> {
-        let caps = Capabilities {
-            chkt: b'1', maxl: 80, attribute_packets: true, resend: true, window: 1, ..Capabilities::default()
-        };
-        let mut attrs = vec![b'"', tochar(2), kind[0], kind[1], b'1', tochar(length.to_string().len() as u8)];
-        attrs.extend_from_slice(length.to_string().as_bytes());
-        [
-            build_packet(TYPE_SEND_INIT, 0, &build_send_init_payload(&caps), b'1', 0, 0, CR),
-            build_packet(TYPE_FILE, 1, name, b'1', 0, 0, CR),
-            build_packet(TYPE_ATTRIBUTE, 2, &attrs, b'1', 0, 0, CR),
-        ]
-        .concat()
-    }
+    use super::server_drill::upload_begun;
 
     /// **An upload cut short leaves what had arrived, for RESEND to finish**
     /// -- when the operator turned resuming on, and only a binary file, one
@@ -8571,6 +8631,19 @@ mod tests {
         // Text: its length says nothing about where to go on.
         receive_wire(&dir, cut(b"CUT.TXT", b"AM")).await;
         assert!(!dir.join("CUT.TXT").exists(), "an incomplete text file was kept");
+        // Cancelled by the user's ESC or the sender's CAN x2, on purpose.
+        for (name, end) in [(&b"ESC.BIN"[..], &[0x1Bu8][..]), (b"CAN.BIN", &[0x18, 0x18])] {
+            let (got, _) = receive_wire(&dir, [cut(name, b"B8"), end.to_vec()].concat()).await;
+            assert!(is_cancel(&got.error.unwrap()));
+            assert!(!dir.join(std::str::from_utf8(name).unwrap()).exists(), "a cancelled file was kept");
+        }
+        // Another session is receiving the file again.
+        let again = Receiving::new(dir.join("AGAIN.BIN"));
+        receive_wire(&dir, cut(b"AGAIN.BIN", b"B8")).await;
+        assert!(!dir.join("AGAIN.BIN").exists(), "the partial took the name of a file on its way");
+        drop(again);
+        receive_wire(&dir, cut(b"AGAIN.BIN", b"B8")).await;
+        assert!(dir.join("AGAIN.BIN").exists(), "the entry outlived its upload");
         // Cancelled by the sender: not retained (manual 6.4).
         let cancelled = [cut(b"GONE.BIN", b"B8"), build_packet(TYPE_EOF, 5, b"D", b'1', 0, 0, CR)].concat();
         receive_wire(&dir, cancelled).await;
@@ -8650,6 +8723,23 @@ mod tests {
         assert_eq!(got.files.len(), 1);
         assert_eq!(got.files[0].data, b"ok");
         assert_eq!((said[0], said[3]), (SOH, TYPE_NAK), "the damaged packet was not NAKed");
+        // The user can still cancel: the line has gone quiet, so ESC is a key.
+        config::update_config_value("kermit_packet_timeout", "1");
+        let mut hit = build_packet(TYPE_SEND_INIT, 0, b"~* @-#N1", b'1', 0, 0, CR);
+        hit[5] ^= 1;
+        let (mut keys, mut r) = tokio::io::duplex(1024);
+        let dir = std::env::temp_dir();
+        let upload = async {
+            kermit_receive_with_init_in(&mut r, &mut tokio::io::sink(), false, false, false, None, &dir).await
+        };
+        let typing = async {
+            keys.write_all(&hit).await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            keys.write_all(&[0x1B]).await.unwrap();
+        };
+        let both = async { tokio::join!(upload, typing).0 };
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), both).await.expect("ESC did nothing");
+        assert!(is_cancel(&ended.err().unwrap()));
         // Not for ever.
         let junk = build_packet(TYPE_NAK, 0, b"", b'1', 0, 0, CR).repeat(100);
         let (got, _) = receive_wire(&std::env::temp_dir(), junk).await;
@@ -9481,7 +9571,7 @@ mod tests {
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
         let dir_fn = &prod[prod.find("    fn dir(&self)").expect("dir()")..];
         let dir_fn = &dir_fn[..dir_fn.find("\n    }\n").expect("end of dir()")];
-        assert!(dir_fn.contains("session_dir(self.base, self.subdir)"), "dir() lost the subdir");
+        assert!(dir_fn.contains("session_dir(&self.base, self.subdir)"), "dir() lost the subdir");
     }
 
     #[test]
@@ -9958,7 +10048,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut subdir = String::new();
             kermit_server_dispatch(
-                &mut s_read, &mut s_write, false, false, false, |_| Ok(()), true, &base, &mut subdir, || false,
+                &mut s_read, &mut s_write, false, false, false, |_| Ok(()), true, || base.clone(), &mut subdir, || false,
             )
             .await
         });
@@ -16715,7 +16805,7 @@ mod tests {
         let server = tokio::spawn(async move {
             let mut subdir = String::new();
             kermit_server_dispatch(
-                &mut s_read, &mut s_write, false, false, false, hook, false, &base, &mut subdir, disk_low,
+                &mut s_read, &mut s_write, false, false, false, hook, false, || base.clone(), &mut subdir, disk_low,
             )
             .await
         });
@@ -17181,7 +17271,7 @@ mod tests {
             };
             let full = || std::path::Path::new(&config::get_config().transfer_dir).join("filler.bin").exists();
             kermit_server_dispatch(
-                &mut r, &mut w, false, false, false, hook, false, &base, &mut String::new(), full,
+                &mut r, &mut w, false, false, false, hook, false, || base.clone(), &mut String::new(), full,
             )
             .await
         });

@@ -11,8 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Kermit resume:** with *Resume partial files* on, a binary upload that
   breaks off is kept under its own name, so the sender's `RESEND` can finish
-  it. Text files, and uploads the sender cancels, are not kept, and a file
-  that already exists is never replaced by an incomplete one.
+  it. Text files and cancelled uploads are not kept, and a file that already
+  exists is never replaced by an incomplete one.
 
 ### Changed
 
@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Limits:** the Kermit server listener takes at most `max_sessions` callers;
   `punter_max_bad_rounds` is at most 1000 and `kermit_resume_max_age_hours` at
   most 8760. A number the web page does not take is named after the save.
+- **SSH login:** an address that is locked out, and a login when the server is
+  full, are disconnected instead of rejected: the password is not what is wrong.
 - **Reset Defaults** says that it turns the login off, and what it clears.
 
 ### Fixed
@@ -31,19 +33,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   session, and the remote host behind it, for as long as it stayed connected,
   whatever the idle timeout. Idle telnet connections use TCP keepalive.
 - **SSH gateway:** a quiet session is no longer closed after ten minutes; a
-  dead one still is. A second shell on one SSH connection works after the
-  first ends.
+  dead one still is, and so is a login the remote does not finish in two
+  minutes. A second shell on one SSH connection works after the first ends.
 - **SSH keys:** a key file that cannot be read is no longer taken for an empty
   one and written over. Keys, settings and finished files are synced to disk
   before they replace the old ones.
-- **Relay:** a slave whose master is full, or hangs up during the login, no
-  longer reports its key as refused and drops the stored password. A lost
-  relay shows as down. A relayed Kermit port follows a change of master.
+- **Relay:** a slave whose master is full, has locked its address out, or
+  hangs up during the login, no longer reports its key as refused and drops
+  the stored password. A lost relay shows as down. A relayed Kermit port
+  follows a change of master. A slave's CP/M endpoint registers when the
+  emulator is switched on after start-up, and is withdrawn when it is
+  switched off.
 - **Settings:** a change that did not reach the file (a full disk) is reported
-  on the telnet screens. The desktop's Save keeps lines edited in the file by
-  hand.
-- **Serial modem:** the end of a long reply (`AT?`) is not lost at low speeds,
-  and a call nobody answers any more stops ringing.
+  on the telnet Configuration screens. The desktop's Save keeps lines edited
+  in the file by hand.
+- **Serial ports:** the end of a long reply (`AT?`) is not lost at low speeds,
+  and a call stops ringing when the caller no longer listens. The Serial
+  Gateway gives up after 10 seconds on a console port that does not answer.
 - **CP/M:** a program that does not read the modem no longer blocks the caller
   who is ringing it. Notes in the `images` and `roms` folders that are not
   UTF-8 are left alone. The modem and the screen are given back before the
@@ -51,7 +57,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Kermit:** a line that echoes ends an upload instead of going on for ever.
   The Upload menu asks again for a damaged first packet. A server-mode `GET`
   sends the file's permissions, as the menu does. A changed transfer folder
-  applies to uploads on an always-on serial port at once, as it did to `GET`.
+  applies on an always-on serial port from the next command, for uploads and
+  `GET` alike.
+- **Web joystick:** releasing a direction is always noticed; the stick could
+  stay over.
 - **ZMODEM:** a file the receiver skips is reported as refused, not as
   complete, and a sender that gives up in the middle of a file is believed at
   once.

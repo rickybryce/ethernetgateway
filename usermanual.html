@@ -660,7 +660,7 @@ is rewritten so that future editors see the full set of keys and comments.
 <aside class="note">
 <span class="label">Unix permissions</span>
 <code>egateway.conf</code> holds the login credentials (shared by telnet, SSH,
-and the web UI) and the Groq API key. The password is stored as a
+FTP and the web UI) and the Groq API key. The password is stored as a
 <strong>PBKDF2 hash</strong>: a cleartext one &mdash; from a release before
 1.0.0, or the shipped <code>changeme</code> default &mdash; is rewritten as a
 hash the next time the gateway starts, and cannot be read back out of the file
@@ -984,7 +984,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>kermit_attribute_packets</code></td><td>bool</td><td><code>true</code></td><td>Send/accept A-packets carrying size, mtime, mode, resume.</td></tr>
         <tr><td><code>kermit_repeat_compression</code></td><td>bool</td><td><code>true</code></td><td>Encode runs of identical bytes with the repeat-prefix.</td></tr>
         <tr><td><code>kermit_8bit_quote</code></td><td>string</td><td><code>auto</code></td><td>8th-bit quoting policy: <code>auto</code> (when the peer asks), <code>on</code> (ask for it; used if the peer agrees), or <code>off</code> (never, even if the peer asks).</td></tr>
-        <tr><td><code>kermit_resume_partial</code></td><td>bool</td><td><code>false</code></td><td>Resume a partly sent file, in either direction, when both sides agree. The sending Kermit has to ask for it (C-Kermit: <code>RESEND</code>); a plain <code>SEND</code> sends the whole file, under a numbered name if the part is still there. With this on, a <em>binary</em> upload that breaks off is kept under its own name, for the sender&rsquo;s <code>RESEND</code> to finish; text files and uploads the sender cancels are not, and a file already there is never replaced by an incomplete one. Off by default &mdash; the part already on disk is trusted, not compared.</td></tr>
+        <tr><td><code>kermit_resume_partial</code></td><td>bool</td><td><code>false</code></td><td>Resume a partly sent file, in either direction, when both sides agree. The sending Kermit has to ask for it (C-Kermit: <code>RESEND</code>); a plain <code>SEND</code> sends the whole file, under a numbered name if the part is still there. With this on, a <em>binary</em> upload that breaks off is kept under its own name, for the sender&rsquo;s <code>RESEND</code> to finish; text files and cancelled uploads (C-Kermit: <kbd>X</kbd> or <kbd>Z</kbd>; <kbd>ESC</kbd> in the Upload menu) are not, but one the sender ends with an Error packet is, and a file already there is never replaced by an incomplete one. Off by default &mdash; the part already on disk is trusted, not compared.</td></tr>
         <tr><td><code>kermit_resume_max_age_hours</code></td><td>u32</td><td><code>168</code></td><td>Maximum age of a partial file we'll resume (default one week, at most 8760: one year).</td></tr>
         <tr><td><code>kermit_locking_shifts</code></td><td>bool</td><td><code>false</code></td><td>Use SO/SI region markers instead of a prefix on every 8-bit byte when the peer advertises CAPAS_LOCKING_SHIFT. Needs 8th-bit quoting negotiated too, so set <code>kermit_8bit_quote = on</code>. Two gateways using it must both be 1.1.4 or later, or both older.</td></tr>
         <tr><td><code>kermit_server_enabled</code></td><td>bool</td><td><code>false</code></td><td>Run the standalone Kermit-server TCP listener at startup.</td></tr>
@@ -2994,8 +2994,8 @@ Appendix&nbsp;A and on <code>kermit.html</code>.
 Each key can be changed from the telnet <em>Configuration &rarr; F
 File Transfer &rarr; X / Y / Z / K / P</em> menus, from the GUI <em>File
 Transfer &rarr; More&#8230;</em> popup, or by editing
-<code>egateway.conf</code> directly. Changes take effect on the next
-file transfer — no restart required.
+<code>egateway.conf</code> directly. A change made on a screen takes effect
+on the next file transfer; after editing the file, restart the gateway.
 </p>
 
 <h3>XMODEM family (XMODEM / XMODEM-1K / YMODEM)</h3>
@@ -6992,7 +6992,8 @@ gateway's listening surface, and <code>kermit_wait_for_receiver</code>) is docum
 <code>kermit.html</code> reference, and §3.3 of this manual carries one-line
 summaries of the entire family for at-a-glance scanning. The parser is
 case-sensitive on keys but not on booleans, where <code>yes</code>,
-<code>on</code> and <code>1</code> mean <code>true</code>; any other word is
+<code>on</code> and <code>1</code> mean <code>true</code>; <code>no</code>,
+<code>off</code> and <code>0</code> mean <code>false</code>. Any other word is
 <code>false</code>, but for <code>security_enabled</code> it means
 <code>true</code>. Unknown keys are silently ignored. A numeric value
 that does not parse, or is below its minimum, falls back to the default; one

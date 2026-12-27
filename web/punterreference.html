@@ -1183,7 +1183,7 @@ for b in bytes[4..end]:
             <!-- ══════════════════════════════════════════════ -->
             <div class="section" id="tunables">
                 <div class="section-title">Tunables</div>
-                <p class="intro">Punter has its own independent settings (separate from the XMODEM and ZMODEM families). Editable from the telnet <em>Configuration &rarr; File Transfer</em> menu, the GUI / web <em>File Transfer</em> popup, or <code>egateway.conf</code> &mdash; changes apply on the next transfer, no restart.</p>
+                <p class="intro">Punter has its own independent settings (separate from the XMODEM and ZMODEM families). Editable from the telnet <em>Configuration &rarr; File Transfer</em> menu, the GUI / web <em>File Transfer</em> popup, or <code>egateway.conf</code>. A change made on a screen applies to the next transfer; after editing the file, restart the gateway.</p>
                 <table class="data-table">
                     <tr><th>Key</th><th>Default</th><th>Range / Meaning</th></tr>
                     <tr><td><code>punter_block_size</code></td><td>255</td><td>8&ndash;255 bytes total block size. Lower toward ~40 on a noisy line so a corrupt block costs fewer bytes to resend.</td></tr>

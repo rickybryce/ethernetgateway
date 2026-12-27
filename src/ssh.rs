@@ -739,6 +739,9 @@ pub(crate) enum PreLoginFull {
 pub(crate) struct PreLogin {
     logged_in: AtomicBool,
     released: AtomicBool,
+    /// The connection is to end now -- see [`PreLogin::cut`].
+    cut: AtomicBool,
+    reader: std::sync::Mutex<Option<std::task::Waker>>,
     pool: SharedPreLoginPool,
     key: std::net::IpAddr,
 }
@@ -766,6 +769,8 @@ impl PreLogin {
         Ok(Arc::new(PreLogin {
             logged_in: AtomicBool::new(false),
             released: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            reader: std::sync::Mutex::new(None),
             pool: pool.clone(),
             key,
         }))
@@ -774,6 +779,16 @@ impl PreLogin {
     pub(crate) fn logged_in(&self) {
         self.logged_in.store(true, Ordering::SeqCst);
         self.release();
+    }
+
+    /// End the connection by failing its next read, which is always waiting.
+    /// The only way to end one whose peer takes no output: russh reads no
+    /// request of ours, a close or a disconnect included, until it does.
+    fn cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+        if let Some(w) = self.reader.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            w.wake();
+        }
     }
 
     fn release(&self) {
@@ -807,7 +822,8 @@ impl PreLogin {
 /// is not blocked is never polled again.
 ///
 /// Once logged in the timer is never looked at again: an idle session is the
-/// session idle timeout's business, not this one's.
+/// session idle timeout's business, not this one's.  Only [`PreLogin::cut`]
+/// still ends it.
 pub(crate) struct PreLoginStream<S> {
     inner: S,
     pre: Arc<PreLogin>,
@@ -844,6 +860,16 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PreLoginStream<S>
         let this = self.get_mut();
         if this.waiting() && this.deadline.as_mut().poll(cx).is_ready() {
             return std::task::Poll::Ready(Err(Self::refused()));
+        }
+        // Registered before the flag is read, so a cut in between is not missed.
+        {
+            let mut reader = this.pre.reader.lock().unwrap_or_else(|e| e.into_inner());
+            if !reader.as_ref().is_some_and(|w| w.will_wake(cx.waker())) {
+                *reader = Some(cx.waker().clone());
+            }
+        }
+        if this.pre.cut.load(Ordering::SeqCst) {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
         }
         std::pin::Pin::new(&mut this.inner).poll_read(cx, buf)
     }
@@ -1246,8 +1272,10 @@ impl SshHandler {
         if let Some(ip) = self.peer_addr
             && telnet::is_locked_out(&self.lockouts, ip)
         {
-            glog!("SSH: key auth from {} rejected (locked out)", ip);
-            return Ok(russh::server::Auth::reject());
+            // Hung up on, not rejected -- see the capacity check in
+            // `auth_password`: the key is not what is wrong.
+            glog!("SSH: key auth from {} refused (locked out); disconnecting", ip);
+            return Err(russh::Error::Disconnect);
         }
         // The same rule as the password path: a blanked username must not
         // become an accept-anything server.  The password being empty is fine
@@ -1581,7 +1609,7 @@ fn spawn_channel_reader(
     channel: russh::ChannelId,
     mut reader: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     input: tokio::task::AbortHandle,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
@@ -1601,8 +1629,11 @@ fn spawn_channel_reader(
         }
         input.abort();
         let _ = handle.close(channel).await;
-    });
+    })
 }
+
+/// How long the client may take over the last output of a shell that has ended.
+const LAST_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 impl russh::server::Handler for SshHandler {
     type Error = russh::Error;
@@ -1628,8 +1659,8 @@ impl russh::server::Handler for SshHandler {
         // succeeds (see the fetch_add + rollback in the accept branch) — so
         // an unauthenticated/stalled peer can't occupy a slot.
         //
-        // Reject immediately if this IP is locked out from too many
-        // failures (map is shared with the telnet server so bouncing
+        // Hang up at once if this IP is locked out from too many failures --
+        // not "rejected", for the reason given at the capacity check (map is shared with the telnet server so bouncing
         // protocols doesn't help an attacker).
         if self.rate_limited {
             return Ok(russh::server::Auth::reject());
@@ -1637,8 +1668,8 @@ impl russh::server::Handler for SshHandler {
         if let Some(ip) = self.peer_addr
             && telnet::is_locked_out(&self.lockouts, ip)
         {
-            glog!("SSH: auth from {} rejected (locked out)", ip);
-            return Ok(russh::server::Auth::reject());
+            glog!("SSH: auth from {} refused (locked out); disconnecting", ip);
+            return Err(russh::Error::Disconnect);
         }
         // Refuse auth outright if the *configured* username or password is
         // empty (N2).  SSH deliberately ignores `security_enabled` and has no
@@ -1663,8 +1694,8 @@ impl russh::server::Handler for SshHandler {
         if let Some(ip) = self.peer_addr
             && telnet::is_locked_out(&self.lockouts, ip)
         {
-            glog!("SSH: auth from {} rejected (locked out)", ip);
-            return Ok(russh::server::Auth::reject());
+            glog!("SSH: auth from {} refused (locked out); disconnecting", ip);
+            return Err(russh::Error::Disconnect);
         }
         // Constant-time comparison to prevent timing attacks.
         // In each form one may have been stored in (`credential_forms`):
@@ -1849,7 +1880,7 @@ impl russh::server::Handler for SshHandler {
         let writer_for_task = writer_arc.clone();
         let lockouts_for_task = self.lockouts.clone();
         let pty_term = self.pty_term.clone();
-        tokio::spawn(async move {
+        let ended = tokio::spawn(async move {
             // Counted for Save and Restart's warning.
             let _live = telnet::LiveConnection::new();
             let mut sess = telnet::TelnetSession::new_ssh(
@@ -1877,7 +1908,21 @@ impl russh::server::Handler for SshHandler {
 
         // Reader task: forward TelnetSession output back to the SSH client
         // (shared with exec_request's relay path).
-        spawn_channel_reader(session.handle(), channel, handler_read, pump_task);
+        let output = spawn_channel_reader(session.handle(), channel, handler_read, pump_task);
+
+        // A client that stopped reading ends its session (`StallLimit`), but
+        // that output is still waiting for it, and with it the connection and
+        // its place in `max_sessions`, for as long as it answers keepalives.
+        let connection = self.pre_login.clone();
+        tokio::spawn(async move {
+            let _ = ended.await;
+            if tokio::time::timeout(LAST_OUTPUT_WAIT, output).await.is_err()
+                && let Some(connection) = connection
+            {
+                glog!("SSH: {:?} takes no output; disconnecting", peer_addr);
+                connection.cut();
+            }
+        });
 
         Ok(())
     }
@@ -2817,6 +2862,23 @@ mod tests {
         Arc::new(russh::server::Config { keys: vec![host_key], ..Default::default() })
     }
 
+    /// A connection that is cut ends though its peer is still there, logged in
+    /// and silent: the read that is waiting is woken and fails.
+    #[tokio::test]
+    async fn test_a_cut_connection_ends_its_waiting_read() {
+        let pool: SharedPreLoginPool = Default::default();
+        let pre = PreLogin::claim(&pool, "192.0.2.7".parse().unwrap(), 1, 1).unwrap();
+        let (near, _peer) = tokio::io::duplex(16);
+        let mut stream = PreLoginStream::new(near, pre.clone(), std::time::Duration::from_secs(60));
+        pre.logged_in();
+        let read = tokio::spawn(async move { stream.read(&mut [0u8; 1]).await });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!read.is_finished(), "the premise");
+        pre.cut();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), read).await.expect("not woken");
+        assert!(ended.unwrap().is_err());
+    }
+
     /// **A peer that never logs in is cut off at the deadline** -- here the
     /// worst one, which sends nothing at all and so never gets past russh's
     /// wait for a version string, where no handler exists to time it out.
@@ -3410,6 +3472,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handler = loopback_handler(addr, None);
+        let writers = handler.session_writers.clone();
         let config = loopback_config();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -3498,6 +3561,14 @@ mod tests {
         let mut second = session.channel_open_session().await.expect("third channel");
         second.request_shell(true).await.expect("second shell request");
         assert_eq!(answered(&mut second).await, Some(false), "two shells at once");
+
+        // Ended by the gateway, as at a logout, it leaves room for the next.
+        let first = writers.lock().await[0].clone();
+        tokio::io::AsyncWriteExt::shutdown(&mut *first.lock().await).await.unwrap();
+        assert!(ended_within(&mut shell, 10).await, "the first shell did not end");
+        let mut shell = session.channel_open_session().await.expect("fourth channel");
+        shell.request_shell(true).await.expect("next shell request");
+        assert_eq!(answered(&mut shell).await, Some(true), "no second shell after the first ended");
 
         shell.eof().await.expect("shell eof");
         assert!(
@@ -3721,7 +3792,6 @@ mod tests {
     /// guessing must not get a second door.
     #[tokio::test]
     async fn test_key_refusals_and_the_lockout() {
-        use russh::server::Auth;
         let session_count = Arc::new(AtomicUsize::new(0));
         let key = russh::keys::PrivateKey::random(
             &mut rand::rng(),
@@ -3746,9 +3816,9 @@ mod tests {
         let mut h2 = test_handler(session_count.clone(), vec![key.public_key().clone()]);
         h2.lockouts = h.lockouts.clone();
         assert!(matches!(
-            h2.key_auth("admin", key.public_key()).await.unwrap(),
-            Auth::Reject { .. }
-        ), "a locked-out IP must not get in with a key either");
+            h2.key_auth("admin", key.public_key()).await,
+            Err(russh::Error::Disconnect)
+        ), "a locked-out IP must not get in with a key either, nor be told the key is wrong");
     }
 
     /// The comment on an OpenSSH line is not part of the identity.
@@ -4178,7 +4248,7 @@ mod tests {
     /// rejection claims no session slot.
     #[tokio::test]
     async fn test_auth_password_rejects_locked_out_ip() {
-        use russh::server::{Auth, Handler};
+        use russh::server::Handler;
         let ip: std::net::IpAddr = "10.0.0.7".parse().unwrap();
         let lockouts: telnet::LockoutMap =
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
@@ -4209,10 +4279,11 @@ mod tests {
             rate_limited: false,
             pre_login: None,
         };
-        // Correct credentials, but locked out → reject, no slot claimed.
+        // Correct credentials, but locked out: hung up on, no slot claimed,
+        // and never told they are wrong -- a slave would throw them away.
         assert!(matches!(
-            h.auth_password("admin", "secret").await.unwrap(),
-            Auth::Reject { .. }
+            h.auth_password("admin", "secret").await,
+            Err(russh::Error::Disconnect)
         ));
         assert!(!h.counted);
         assert_eq!(session_count.load(Ordering::SeqCst), 0);

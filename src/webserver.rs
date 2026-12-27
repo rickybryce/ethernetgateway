@@ -1407,6 +1407,9 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     let drawn = drawn_config(&fields);
     let shown = drawn.as_ref().map_or(&old_cfg, |d| &d.cfg);
     let (mut updates, mut notice) = collect_form_updates(&fields, shown);
+    // Before the next step drops what changes nothing: a refused number does
+    // not, and it has to be named in the answer.
+    let typed = drawn.as_ref().map_or_else(|| updates.clone(), |d| config::pairs_typed(&d.cfg, &updates));
     if let Some(drawn) = &drawn {
         updates = config::pairs_changing(&drawn.cfg, updates);
         // One setting, many boxes: only the boxes that were changed.
@@ -1624,14 +1627,14 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     }
     // A number out of range is dropped or lowered by the writer; said here, as
     // the desktop says it.  A clash has already said why its ports stand.
-    for (key, typed, kept, unchanged) in config::numbers_not_taken(&old_cfg, &updates) {
+    for (key, typed, kept, unchanged) in config::numbers_not_taken(&old_cfg, &typed) {
         if clash.is_some() && key.ends_with("_port") {
             continue;
         }
         let still = if unchanged { "still" } else { "set to" };
         notice.push_str(&format!(" {}: \u{201c}{typed}\u{201d} is not allowed; {still} {kept}.", key.replace('_', " ")));
     }
-    if let Some((_, typed)) = updates.iter().find(|(k, _)| k == "addon_display")
+    if let Some((_, typed)) = typed.iter().find(|(k, _)| k == "addon_display")
         && !config::valid_addon_display(typed.trim())
     {
         notice.push_str(&format!(
@@ -7348,6 +7351,17 @@ mod tests {
         assert!(notice.contains("log max files: \u{201c}500\u{201d} is not allowed; set to 99."), "{notice}");
         assert!(notice.contains("GUI display: \u{201c}foo bar\u{201d}"), "{notice}");
         assert!(!notice.contains("max sessions"), "a value that was taken is reported: {notice}");
+        // The same from a page as a browser sends it, with what it was drawn from.
+        let live = config::get_config();
+        let id = remember_drawn(&live);
+        let body = format!("kermit_window_size=99&addon_display=foo bar&max_sessions={}&drawn={id}", live.max_sessions);
+        let (notice, _) = apply_form_post(body.as_bytes());
+        assert!(notice.contains(&format!("kermit window size: \u{201c}99\u{201d} is not allowed; still {window}.")), "{notice}");
+        assert!(notice.contains("GUI display: \u{201c}foo bar\u{201d}"), "{notice}");
+        assert!(!notice.contains("max sessions"), "an untouched box is reported: {notice}");
+        let (notice, _) = apply_form_post(format!("weather_location=90210 &drawn={id}").as_bytes());
+        assert_eq!(config::get_config().weather_location.trim(), "90210");
+        assert!(!notice.contains("not allowed"), "{notice}");
         config::update_config_values(&[("max_sessions", "7")]);
 
         // A page drawn before a change elsewhere does not put it back.

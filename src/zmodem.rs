@@ -1949,7 +1949,14 @@ where
             // Both end the session, as between files.  Asked to repeat, they
             // ran the error budget out and ended in "too many errors".
             ZFERR => return Err("ZMODEM: sender reported a file I/O error (ZFERR)".into()),
-            ZFIN => return Err("ZMODEM: sender ended the session inside a file".into()),
+            // Answered as between files, or the sender says it again to
+            // whatever reads the line next.
+            ZFIN => {
+                if send_zfin(writer, is_tcp, verbose).await.is_ok() {
+                    drain_oo_trailer(reader, is_tcp, state).await;
+                }
+                return Err("ZMODEM: sender ended the session inside a file".into());
+            }
             other => {
                 if verbose {
                     glog!(
@@ -2460,8 +2467,13 @@ pub(crate) async fn zmodem_send_with(
             )
             .await
             {
-                // ZSKIP after ZEOF: the receiver is finished with it too.
-                Ok(Ok(h)) if h.frame == ZRINIT || h.frame == ZSKIP => break,
+                Ok(Ok(h)) if h.frame == ZRINIT => break,
+                // Its "no" can come this late: a short file is all sent
+                // before a skip is read.
+                Ok(Ok(h)) if h.frame == ZSKIP => {
+                    refused.push(filename);
+                    break;
+                }
                 Ok(Ok(h)) if h.frame == ZRPOS => {
                     // Data got lost — resend from the requested (absolute)
                     // position via the shared data-send helper, then loop to
@@ -4071,6 +4083,8 @@ mod tests {
             assert!(e.contains(says), "{e}");
             let zrpos = said.windows(6).filter(|w| *w == b"**\x18B09").count();
             assert_eq!(zrpos, 1, "it was asked to go on");
+            let zfin = said.windows(6).filter(|w| *w == b"**\x18B08").count();
+            assert_eq!(zfin, usize::from(frame == ZFIN), "a ZFIN is answered with one");
         }
     }
 
@@ -5688,6 +5702,20 @@ mod tests {
             data.len() * 2,
             data.len()
         );
+    }
+
+    /// A short file is all sent before the receiver's skip is read, so the skip
+    /// answers the ZEOF.  It is a refusal there too.
+    #[tokio::test]
+    async fn test_a_zskip_after_zeof_is_a_refusal() {
+        let mut wire = build_hex_header(ZRINIT, [0, 0, 0, CANFDX | CANOVIO | CANFC32]);
+        wire.extend(build_hex_header(ZRPOS, [0; 4]));
+        wire.extend(build_hex_header(ZSKIP, [0; 4]));
+        wire.extend(build_hex_header(ZFIN, [0; 4]));
+        let mut said = Vec::new();
+        let sent = zmodem_send(&mut &wire[..], &mut said, &[("short.bin", b"few bytes")], false, false).await;
+        assert!(said.windows(9).any(|w| w == b"few bytes"), "the premise: it was sent");
+        assert_eq!(sent.unwrap_err(), "Refused by receiver: short.bin");
     }
 
     /// **The ZEOF offset is the length, not the ZFILE size.**  ZMODEM data is

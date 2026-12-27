@@ -481,9 +481,11 @@ fn place_one_terminal(dir: &std::path::Path, where_: &str, name: &str, bytes: &[
     // both find the file absent and both write it; a plain write would let a
     // CP/M program load a half-written image.  A rename is atomic, so every
     // reader sees either no file or the whole one.  The temporary name carries
-    // the process id so two gateways sharing a transfer directory cannot
-    // collide either.
-    let tmp = path.with_extension(format!("t{}", std::process::id()));
+    // the process id, so two gateways sharing a transfer directory cannot
+    // collide, and a count, so two sessions of one cannot.
+    static PLACED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = PLACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("t{}-{nth}", std::process::id()));
     // Synced before the rename: a file already there is never placed again, so
     // one a power cut left empty would stay empty for good.
     match crate::durable::replace(&tmp, &path, bytes, false) {
@@ -696,8 +698,7 @@ impl Drop for CpmPeerReg {
 /// slave with peer-dial + a master, exactly one pool member (the announce-owner)
 /// announces `CPM` to the master so a remote `CPM@<this-slave-ip>` dial reaches
 /// the gateway via the crossbar; if that member exits while others remain,
-/// remote reachability pauses until a new session re-announces (local answering
-/// is unaffected).
+/// the server's own announcer takes over within about a second.
 ///
 /// Shared by the emulator and the booted-disk driver: a guest with a virtual
 /// modem is dialable whichever of the two it is running under, and having one

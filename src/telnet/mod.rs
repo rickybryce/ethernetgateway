@@ -1341,6 +1341,10 @@ pub(crate) type SessionWriters = Arc<tokio::sync::Mutex<Vec<SharedWriter>>>;
 /// caller that takes nothing for as long as `idle_timeout_secs` is as idle as
 /// one that types nothing.  `0` is "never", as it is there.
 ///
+/// Over TCP, a slow reader shows as progress each time it has emptied its own
+/// receive buffer (measured; the size of our send buffer makes no difference):
+/// some 6 KB for a WiFi modem, 200 s at 300 baud.
+///
 /// Every session's writer goes through [`StallLimit::boxed`], so no single
 /// write has to remember to be bounded.
 pub(crate) struct StallLimit<W> {
@@ -3003,8 +3007,8 @@ pub fn start_server(
                             // OPPOSITE of the web server (M-9,
                             // `webserver.rs::handle_connection`), which now
                             // applies the allowlist regardless of login.  The
-                            // asymmetry is intentional: the web page echoes the
-                            // password + API key into `value="…"` attributes,
+                            // asymmetry is intentional: the web page can change
+                            // the password and echoes the API key,
                             // so widening its IP exposure on auth is dangerous;
                             // telnet echoes no secrets and is the retro-hardware
                             // path where "turn on auth to expose it" is a

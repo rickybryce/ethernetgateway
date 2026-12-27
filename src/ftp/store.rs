@@ -111,8 +111,17 @@ fn writing() -> &'static Mutex<HashSet<PathBuf>> {
     W.get_or_init(Default::default)
 }
 
-/// By identity (`same_host_file`), so a session spelling the file in another
-/// case on a case-insensitive disk still sees the claim.
+/// Whether a claim on `held` covers `p`: the same file, or -- when there is no
+/// file yet to compare -- the same name, whatever its case where the disk
+/// usually ignores it.
+fn claim_covers(held: &Path, p: &Path) -> bool {
+    crate::cpm::same_host_file(held, p)
+        || (cfg!(any(windows, target_os = "macos"))
+            && held.to_string_lossy().to_lowercase() == p.to_string_lossy().to_lowercase())
+}
+
+/// By [`claim_covers`], so a session spelling the file in another case on a
+/// case-insensitive disk still sees the claim.
 ///
 /// A name that does not exist yet is looked up through its folder: a claim is
 /// held under the folder's real path, and most callers have a relative one
@@ -127,7 +136,7 @@ pub(crate) fn is_being_written(p: &Path) -> bool {
         Some(dir.canonicalize().ok()?.join(leaf))
     });
     held.iter().any(|k| {
-        crate::cpm::same_host_file(k, p) || in_folder.as_ref().is_some_and(|q| crate::cpm::same_host_file(k, q))
+        claim_covers(k, p) || in_folder.as_ref().is_some_and(|q| claim_covers(k, q))
     })
 }
 
@@ -160,7 +169,7 @@ impl WriteClaim {
         // Compared under the lock, so two claims can't both pass; the set
         // holds a handful of paths.
         let mut w = writing().lock().unwrap_or_else(|e| e.into_inner());
-        if w.iter().any(|k| crate::cpm::same_host_file(k, p)) || !w.insert(p.to_path_buf()) {
+        if w.iter().any(|k| claim_covers(k, p)) || !w.insert(p.to_path_buf()) {
             return Err(StoreError::Busy);
         }
         Ok(WriteClaim(p.to_path_buf()))

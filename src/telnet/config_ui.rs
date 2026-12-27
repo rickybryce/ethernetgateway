@@ -131,9 +131,10 @@ impl TelnetSession {
 
     /// What a change that did not reach the file is answered with.
     pub(in crate::telnet) const NOT_SAVED: &'static [&'static str] = &[
-        "NOT saved: the settings file could",
-        "not be written (see the log). The",
-        "change works until the gateway stops.",
+        "A setting was NOT saved: the settings",
+        "file could not be written (see the",
+        "log). The change works until the",
+        "gateway stops.",
     ];
 
     /// Say so when a save failed since the last look.  Called by
@@ -2544,7 +2545,7 @@ impl TelnetSession {
                 "",
                 "  Credentials:",
                 "  One username/password pair covers telnet,",
-                "  SSH, and the web configuration UI.  The",
+                "  SSH, FTP and the web configuration UI.  The",
                 "  password is stored as a PBKDF2 hash, so it",
                 "  cannot be read back out of egateway.conf.",
                 "",
@@ -3281,16 +3282,8 @@ impl TelnetSession {
                         .await?;
                         // `other_set_field` confirms the save itself. A relaying
                         // port re-registers within a second by itself; a
-                        // Kermit port that was serving locally, because no
-                        // master was set, has to change over.
-                        let after = config::get_config();
-                        for id in config::SERIAL_PORT_IDS {
-                            if crate::serial::kermit_relayed_to_master(&cfg, id)
-                                != crate::serial::kermit_relayed_to_master(&after, id)
-                            {
-                                crate::serial::restart_serial(id);
-                            }
-                        }
+                        // Kermit port has to be moved, here and below.
+                        crate::serial::move_kermit_ports(&cfg, &config::get_config());
                     }
                 }
                 "p" => {
@@ -3303,6 +3296,7 @@ impl TelnetSession {
                         // Not `config_set_port`: that one is for this
                         // gateway's own listeners, which do need a restart.
                         self.relay_master_port_prompt(cfg.slave_master_port).await?;
+                        crate::serial::move_kermit_ports(&cfg, &config::get_config());
                     }
                 }
                 "u" => {
@@ -3322,7 +3316,8 @@ impl TelnetSession {
                         // `other_set_field` confirms the save itself. Nothing
                         // more to say: a relaying port's registration
                         // fingerprint includes the master's address and user,
-                        // so it re-registers within a second -- no restart.
+                        // so it re-registers within a second.
+                        crate::serial::move_kermit_ports(&cfg, &config::get_config());
                     }
                 }
                 "w" => {
@@ -4432,11 +4427,6 @@ impl TelnetSession {
                         self.green("All settings reset to defaults.")
                     ))
                     .await?;
-                    // Read at each login, so these do not wait for the restart
-                    // the next lines ask for.
-                    for line in Self::RESET_AT_ONCE {
-                        self.send_line(&format!("  {}", self.amber(line))).await?;
-                    }
                 }
                 Err(e) => {
                     self.send_line(&format!(
@@ -4444,7 +4434,14 @@ impl TelnetSession {
                         self.amber(&format!("Reset applied in memory but NOT saved: {}", e))
                     ))
                     .await?;
+                    // Said here, so not again by the next screen.
+                    self.save_failures_seen = Some(config::failed_writes());
                 }
+            }
+            // Read at each login, so these do not wait for the restart the
+            // next lines ask for -- nor for a file that was written.
+            for line in Self::RESET_AT_ONCE {
+                self.send_line(&format!("  {}", self.amber(line))).await?;
             }
             self.config_restart_notice().await?;
         }
