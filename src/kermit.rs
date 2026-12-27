@@ -16707,6 +16707,72 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
+    fn ckermit_and_script_found() -> bool {
+        for tool in ["kermit", "script"] {
+            let found = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("command -v {tool}"))
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            if !found {
+                crate::interop::skipping("ckermit and script on PATH");
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Run real C-Kermit on the commands in `take`, under `script` so it has a
+    /// terminal (it refuses REMOTE commands without one), and return its
+    /// screen.  Files go in `local`.
+    #[cfg(unix)]
+    async fn run_ckermit_script(local: &std::path::Path, take: &str) -> String {
+        use std::process::Stdio;
+        let take_path = local.join("drill.ksc");
+        std::fs::write(&take_path, take).unwrap();
+        let log = local.join("screen.log");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            tokio::process::Command::new("script")
+                .arg("-qec")
+                .arg(format!("kermit {} -Y", take_path.display()))
+                .arg(&log)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await
+        .expect("C-Kermit did not finish within 120 s")
+        .expect("spawn script");
+        String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned()
+    }
+
+    /// Each step of a script prints `STEP-FAILED:<name>` when it went wrong,
+    /// and the script ends with `ALL-STEPS-RAN`.
+    #[cfg(unix)]
+    fn assert_every_step_ran(screen: &str) {
+        let failed: Vec<&str> = screen
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("STEP-FAILED:"))
+            .collect();
+        assert!(failed.is_empty(), "C-Kermit reported failures: {failed:?}\n{screen}");
+        assert!(screen.contains("ALL-STEPS-RAN"), "the script stopped early:\n{screen}");
+    }
+
+    /// How a script for the listener on `port` begins.
+    #[cfg(unix)]
+    fn ckermit_script_start(port: u16, local: &std::path::Path) -> String {
+        format!(
+            "set host 127.0.0.1:{port} /raw-socket\nif fail exit 2\ncd {}\nset file type binary\n\
+             set file names literal\nset exit warning off\n",
+            local.display()
+        )
+    }
+
     /// **Every server command from real C-Kermit, through the TCP listener's
     /// own connection code** -- connected as the Kermit page tells people to
     /// (`set host … /raw-socket`; `/telnet` there waits two minutes for
@@ -16723,19 +16789,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn test_ckermit_every_command_through_the_tcp_listener() {
-        use std::process::Stdio;
-        use tokio::process::Command;
-        for tool in ["kermit", "script"] {
-            let found = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(format!("command -v {tool}"))
-                .stdout(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success());
-            if !found {
-                crate::interop::skipping("ckermit and script on PATH");
-                return;
-            }
+        if !ckermit_and_script_found() {
+            return;
         }
         let guard = server_drill::DrillGuard::acquire("ckermit").await;
         let served = &guard.dir;
@@ -16775,47 +16830,151 @@ mod tests {
             ("remote cd ..", "cd-up"),
             ("remote rmdir sub", "rmdir"),
         ];
-        let mut take = format!(
-            "set host 127.0.0.1:{port} /raw-socket\nif fail exit 2\ncd {}\nset file type binary\nset file names literal\nset exit warning off\n",
-            local.display()
-        );
+        let mut take = ckermit_script_start(port, &local);
         for (cmd, name) in steps {
             take.push_str(&format!("{cmd}\nif fail echo STEP-FAILED:{name}\n"));
         }
         take.push_str("remote host ls\nif success echo STEP-FAILED:host-accepted\n");
         take.push_str("remote kermit version\nif fail echo STEP-FAILED:after-refusal\n");
         take.push_str("finish\nif fail echo STEP-FAILED:finish\necho ALL-STEPS-RAN\nexit 0\n");
-        let take_path = local.join("drill.ksc");
-        std::fs::write(&take_path, take).unwrap();
-        let log = local.join("screen.log");
-
-        let status = tokio::time::timeout(
-            std::time::Duration::from_secs(120),
-            Command::new("script")
-                .arg("-qec")
-                .arg(format!("kermit {} -Y", take_path.display()))
-                .arg(&log)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status(),
-        )
-        .await
-        .expect("C-Kermit did not finish within 120 s")
-        .expect("spawn script");
-        let screen = String::from_utf8_lossy(&std::fs::read(&log).unwrap_or_default()).into_owned();
-        let failed: Vec<&str> = screen
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("STEP-FAILED:"))
-            .collect();
-        assert!(failed.is_empty(), "C-Kermit reported failures: {failed:?}\n{screen}");
-        assert!(screen.contains("ALL-STEPS-RAN"), "the script stopped early ({status:?}):\n{screen}");
+        let screen = run_ckermit_script(&local, &take).await;
+        assert_every_step_ran(&screen);
         assert!(screen.contains(env!("CARGO_PKG_VERSION")), "REMOTE KERMIT VERSION:\n{screen}");
         assert!(screen.contains("up_1.bin"), "REMOTE DIR did not list the stored upload:\n{screen}");
         assert!(screen.contains("line two"), "REMOTE TYPE:\n{screen}");
         assert!(std::fs::read(local.join("data.bin")).ok() == Some(bin), "GET returned different bytes");
         assert_eq!(std::fs::read(local.join("inner_back.txt")).ok().as_deref(), Some(&b"inside"[..]), "GET after CD");
         assert!(!served.join("moved.bin").exists() && !served.join("sub").exists(), "DELETE / RMDIR");
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the session did not end after FINISH")
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// **An upload the server refuses, from real C-Kermit.**  It reports the
+    /// send as failed with our reason, and its session goes on: the user makes
+    /// room with `remote delete` and sends the file again.  Then the same for
+    /// a file that cannot be saved.
+    ///
+    /// The disk counts as full while `filler.bin` is in the transfer folder.
+    ///
+    /// `#[ignore]`: needs `kermit` and `script` on PATH.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn test_ckermit_goes_on_after_a_refused_upload() {
+        if !ckermit_and_script_found() {
+            return;
+        }
+        let guard = server_drill::DrillGuard::acquire("ckrefuse").await;
+        let served = guard.dir.clone();
+        let local = served.with_extension("local");
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        let bin: Vec<u8> = (0..=255u8).cycle().take(3000).collect();
+        std::fs::write(served.join("filler.bin"), b"no room").unwrap();
+        for name in ["wanted.bin", "nosave.bin", "last.bin"] {
+            std::fs::write(local.join(name), &bin).unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base = served.clone();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = listener.accept().await.unwrap().0.into_split();
+            let save_to = base.clone();
+            let hook = move |rx: &KermitReceive| {
+                if rx.filename == "nosave.bin" {
+                    return Err("File could not be saved");
+                }
+                std::fs::write(save_to.join(&rx.filename), &rx.data).map_err(|_| "File could not be saved")
+            };
+            let full = || std::path::Path::new(&config::get_config().transfer_dir).join("filler.bin").exists();
+            kermit_server_dispatch(
+                &mut r, &mut w, false, false, false, hook, false, &base, &mut String::new(), full,
+            )
+            .await
+        });
+
+        let mut take = ckermit_script_start(port, &local);
+        take.push_str(
+            "send wanted.bin\nif success echo STEP-FAILED:sent-to-a-full-disk\necho WHY-FULL:\\v(errstring)\n\
+             remote delete filler.bin\nif fail echo STEP-FAILED:delete\n\
+             send wanted.bin\nif fail echo STEP-FAILED:send-again\n\
+             send nosave.bin\nif success echo STEP-FAILED:unsaved-file-reported-sent\necho WHY-UNSAVED:\\v(errstring)\n\
+             send last.bin\nif fail echo STEP-FAILED:send-after-unsaved\n\
+             get last.bin back.bin\nif fail echo STEP-FAILED:get\n\
+             finish\nif fail echo STEP-FAILED:finish\necho ALL-STEPS-RAN\nexit 0\n",
+        );
+        let screen = run_ckermit_script(&local, &take).await;
+        assert_every_step_ran(&screen);
+        assert!(screen.contains("Disk space is low"), "C-Kermit did not show why:\n{screen}");
+        assert!(screen.contains("File could not be saved"), "C-Kermit did not show why:\n{screen}");
+        for name in ["wanted.bin", "last.bin"] {
+            assert!(std::fs::read(served.join(name)).ok().as_ref() == Some(&bin), "{name} arrived different");
+        }
+        assert!(!served.join("nosave.bin").exists() && !served.join("filler.bin").exists());
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("the session did not end after FINISH")
+            .unwrap();
+        assert!(ended.unwrap().finished);
+        let _ = std::fs::remove_dir_all(&local);
+    }
+
+    /// **`resend` from real C-Kermit goes on where the partial file ends**,
+    /// through the TCP listener's own connection code.  The partial's bytes
+    /// differ from the file's, so what is stored shows which were sent.  A
+    /// plain `send` of a name that exists resumes nothing: C-Kermit offers
+    /// recovery on every send, and only `resend` asks for it.
+    ///
+    /// `#[ignore]`: needs `kermit` and `script` on PATH.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn test_ckermit_resend_resumes_a_partial_upload() {
+        if !ckermit_and_script_found() {
+            return;
+        }
+        let guard = server_drill::DrillGuard::acquire("ckresume").await;
+        config::update_config_value("kermit_resume_partial", "true");
+        let served = guard.dir.clone();
+        let local = served.with_extension("local");
+        let _ = std::fs::remove_dir_all(&local);
+        std::fs::create_dir_all(&local).unwrap();
+        let whole: Vec<u8> = (0..=255u8).cycle().take(20_000).collect();
+        let partial = vec![b'P'; 5_000];
+        for name in ["again.bin", "plain.bin"] {
+            std::fs::write(served.join(name), &partial).unwrap();
+            std::fs::write(local.join(name), &whole).unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            crate::telnet::serve_kermit_connection(stream, addr).await;
+        });
+        let mut take = ckermit_script_start(port, &local);
+        take.push_str(
+            "resend again.bin\nif fail echo STEP-FAILED:resend\n\
+             send plain.bin\nif fail echo STEP-FAILED:send\n\
+             finish\nif fail echo STEP-FAILED:finish\necho ALL-STEPS-RAN\nexit 0\n",
+        );
+        let screen = run_ckermit_script(&local, &take).await;
+        config::update_config_value("kermit_resume_partial", "false");
+        assert_every_step_ran(&screen);
+        let expected = [&partial[..], &whole[partial.len()..]].concat();
+        let got = std::fs::read(served.join("again.bin")).unwrap();
+        assert!(got == expected, "{} bytes, not the partial and the rest", got.len());
+        assert!(std::fs::read(served.join("plain.bin")).unwrap() == partial, "a plain send changed the old file");
+        assert!(
+            std::fs::read_dir(&served)
+                .unwrap()
+                .any(|e| std::fs::read(e.unwrap().path()).is_ok_and(|d| d == whole)),
+            "the plain send did not arrive whole"
+        );
         tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
             .expect("the session did not end after FINISH")
