@@ -736,7 +736,7 @@ impl TelnetSession {
             return Ok(());
         };
 
-        match image::unmount_drive(*drive0) {
+        match image::unmount_listed(*drive0, name) {
             Ok(note) => {
                 self.cpmmount_persist();
                 // The emulator's note speaks of drive letters and the drive
@@ -1086,19 +1086,12 @@ impl TelnetSession {
         // lent to a booted session — so mounting anything here while somebody
         // was booted rewrote `cpm_mounts` without their drives, and they were
         // gone after the next restart.  The web and desktop screens already
-        // went through `current_mounts_value`; this was the same defect
+        // merged the lent drives in; this was the same defect
         // surviving in a second copy of the rule.
         //
-        // **The table is read on the writer's thread, under one lock**, not
-        // here.  Read here and written by a thread per change, two quick
-        // changes could land in either order and leave the older table on
-        // disk.  Read under the lock, whichever writer runs last writes the
-        // table as it is then -- the newest.
-        static PERSIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        std::thread::spawn(|| {
-            let _turn = PERSIST.lock().unwrap_or_else(|e| e.into_inner());
-            config::update_config_value("cpm_mounts", &image::current_mounts_value());
-        });
+        // On a thread because it writes a file; `persist_mounts` reads the
+        // table itself, so two quick changes cannot leave the older one.
+        std::thread::spawn(image::persist_mounts);
     }
 
     /// The outcome of a mount, told in the booted disk's own terms -- or

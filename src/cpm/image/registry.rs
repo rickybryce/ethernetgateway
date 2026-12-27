@@ -436,6 +436,12 @@ pub fn release_booted_image(key: &Path) {
     lock!(booted_images()).remove(key);
 }
 
+/// Is an image that lives in the folder `real` (canonical, as the claims are)
+/// or below it being run by a booted session?
+pub fn is_any_booted_under(real: &Path) -> bool {
+    lock!(booted_images()).iter().any(|k| k.starts_with(real))
+}
+
 /// Is this image being run by a booted session right now?
 pub fn is_image_booted(path: &Path) -> bool {
     let key = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());

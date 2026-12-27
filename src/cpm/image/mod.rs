@@ -546,6 +546,19 @@ pub fn unmount_drive(drive0: u8) -> Result<String, String> {
     }
 }
 
+/// [`unmount_drive`], but only if the drive still holds `name`.
+///
+/// For a screen that listed the drives and then waited for a person: another
+/// screen may have put a different disk there meanwhile, and taking that one
+/// off is not what was asked for.
+pub fn unmount_listed(drive0: u8, name: &str) -> Result<String, String> {
+    let now = drive_image_names().into_iter().nth(drive0 as usize).flatten();
+    if now.as_deref() != Some(name) {
+        return Err(format!("{name} is not there any more, so nothing was unmounted. Look at the list again."));
+    }
+    unmount_drive(drive0)
+}
+
 /// Parse the `cpm_mounts` config value into (drive index, filename) pairs.
 ///
 /// Format is `A=name.dsk,C=other.dsk`.  Anything unparseable is dropped rather
@@ -763,6 +776,18 @@ pub fn current_mounts_value() -> String {
     // the drive is never in neither. Emit it once.
     mounts.dedup_by_key(|(d, _)| *d);
     format_mounts(&mounts)
+}
+
+/// Write the live mount table to `cpm_mounts`, so it survives a restart.
+///
+/// Every screen that changes a mount saves through here.  The table is read
+/// and written under one lock: read first and written later, two screens
+/// changing drives at the same moment could land in either order and leave the
+/// older table on disk.  Whichever runs last writes the table as it is then.
+pub fn persist_mounts() {
+    static PERSIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _turn = PERSIST.lock().unwrap_or_else(|e| e.into_inner());
+    crate::config::update_config_value("cpm_mounts", &current_mounts_value());
 }
 
 /// Extensions the mount pickers offer.
@@ -2130,4 +2155,39 @@ mod live_tests {
         registry::tests_reset();
     }
 
+
+    /// An unmount chosen from a list takes off the disk that was listed, never
+    /// one another screen has put on the drive since.
+    #[test]
+    fn test_unmounting_from_a_list_checks_the_disk_is_still_there() {
+        let _cfg = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _g = registry::tests_lock();
+        registry::tests_reset();
+        let saved = crate::config::swap_config_for_test(Some(crate::config::Config::default()));
+        registry::mount(1, registry::test_mount("b.dsk")).unwrap();
+        assert!(unmount_listed(1, "a.dsk").is_err(), "a.dsk was listed; b.dsk is there now");
+        assert_eq!(registry::get(1).map(|m| m.filename), Some("b.dsk".to_string()), "b.dsk was taken off");
+        assert!(unmount_listed(1, "b.dsk").is_ok());
+        assert!(registry::get(1).is_none());
+        crate::config::swap_config_for_test(saved);
+        registry::tests_reset();
+    }
+
+    /// `cpm_mounts` is written in one place.  A caller that read the table and
+    /// wrote it by itself raced every other screen, and the older table could
+    /// win.
+    #[test]
+    fn test_every_mount_screen_saves_through_persist_mounts() {
+        for (what, src) in [
+            ("telnet", include_str!("../../telnet/cpm_mount_ui.rs")),
+            ("web", include_str!("../../webserver.rs")),
+            ("desktop", include_str!("../../gui.rs")),
+            ("wizard", include_str!("../wizard.rs")),
+        ] {
+            let src = src.replace("\r\n", "\n");
+            let code = &src[..src.find("#[cfg(test)]\nmod tests").unwrap_or(src.len())];
+            assert!(code.contains("persist_mounts"), "{what} does not save the mounts");
+            assert!(!code.contains("current_mounts_value()"), "{what} writes the table by itself");
+        }
+    }
 }

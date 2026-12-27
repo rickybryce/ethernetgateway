@@ -749,6 +749,14 @@ impl TelnetSession {
                 if self.neg_sent_will[opt as usize] {
                     return Ok(());
                 }
+                // The two we offer at connect: a client that turned one off may
+                // turn it on again.
+                if opt == OPT_ECHO || opt == OPT_SGA {
+                    self.neg_sent_will[opt as usize] = true;
+                    self.send_telnet_protocol(&[IAC, WILL, opt]).await?;
+                    self.flush().await?;
+                    return Ok(());
+                }
                 if self.neg_sent_wont[opt as usize] {
                     return Ok(());
                 }
@@ -778,12 +786,11 @@ impl TelnetSession {
                     self.flush().await?;
                     return Ok(());
                 }
-                if opt == OPT_NAWS {
-                    if !self.neg_sent_do[opt as usize] {
-                        self.neg_sent_do[opt as usize] = true;
-                        self.send_telnet_protocol(&[IAC, DO, OPT_NAWS]).await?;
-                        self.flush().await?;
-                    }
+                if opt == OPT_NAWS || opt == OPT_SGA {
+                    // Not on yet, or on again after the client turned it off.
+                    self.neg_sent_do[opt as usize] = true;
+                    self.send_telnet_protocol(&[IAC, DO, opt]).await?;
+                    self.flush().await?;
                     return Ok(());
                 }
                 if self.neg_sent_dont[opt as usize] {
@@ -795,22 +802,20 @@ impl TelnetSession {
             }
             DONT => {
                 // Acknowledge with WONT only if we had previously
-                // advertised WILL for opt.
-                if self.neg_sent_will[opt as usize]
-                    && !self.neg_sent_wont[opt as usize]
-                {
-                    self.neg_sent_wont[opt as usize] = true;
+                // advertised WILL for opt.  The record goes back to "off",
+                // as the bridges keep it: left on, a later DO was taken for
+                // an acknowledgement and never answered.
+                if self.neg_sent_will[opt as usize] {
+                    self.neg_sent_will[opt as usize] = false;
                     self.send_telnet_protocol(&[IAC, WONT, opt]).await?;
                     self.flush().await?;
                 }
             }
             WONT => {
                 // Acknowledge with DONT only if we had previously
-                // advertised DO for opt.
-                if self.neg_sent_do[opt as usize]
-                    && !self.neg_sent_dont[opt as usize]
-                {
-                    self.neg_sent_dont[opt as usize] = true;
+                // advertised DO for opt; then it is off, as above.
+                if self.neg_sent_do[opt as usize] {
+                    self.neg_sent_do[opt as usize] = false;
                     self.send_telnet_protocol(&[IAC, DONT, opt]).await?;
                     self.flush().await?;
                 }
@@ -1156,6 +1161,13 @@ impl TelnetSession {
 
             if buf.len() >= MAX_INPUT_LENGTH {
                 self.send_raw(b"\r\n").await?;
+                self.flush().await?;
+                // The rest of a paste goes with the refused line: left queued,
+                // its next character dismissed the message and the others were
+                // menu keys to whatever screen came next.  300 ms outlasts the
+                // gaps of a slow serial line; capped so a peer that never stops
+                // cannot hold the prompt.
+                self.drain_input_until_quiet_muted(300, Some(30_000), is_password).await;
                 self.show_error("Input too long.").await?;
                 return Ok(LineEnd::TooLong);
             }
@@ -1355,30 +1367,8 @@ impl TelnetSession {
     }
 
     pub(in crate::telnet) async fn wait_for_key(&mut self) -> Result<(), std::io::Error> {
-        loop {
-            match self.read_byte_filtered().await? {
-                Some(b)
-                    if b >= 0x20
-                        || b == b'\r'
-                        || b == b'\n'
-                        || is_esc_key(b, self.terminal_type == TerminalType::Petscii) =>
-                {
-                    // Enter is one key: the LF of a CR LF goes with it, or it
-                    // answers whatever waits next (see `wait_for_key_returning`).
-                    if b == b'\r' {
-                        self.drain_lf_after_cr().await;
-                    }
-                    return Ok(());
-                }
-                None => {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::ConnectionAborted,
-                        "disconnected",
-                    ));
-                }
-                _ => continue,
-            }
-        }
+        // One rule for what a single key is, whether or not the caller looks at it.
+        self.wait_for_key_returning().await.map(|_| ())
     }
 
     pub(in crate::telnet) async fn drain_input(&mut self) {
@@ -1390,9 +1380,8 @@ impl TelnetSession {
     /// only evidence of whether the ESC was a keypress or the head of an
     /// escape sequence, and of whether a second ESC came with it.
     /// `mute` suppresses the byte trace, for the password prompt -- whose
-    /// ESC-cancel path drains here.  See `drain_trailing_eol_muted`.  There is
-    /// only one caller, so this takes the flag directly rather than carrying a
-    /// convenience wrapper nothing uses.
+    /// ESC-cancel path drains here.  See `drain_trailing_eol_muted`.  The
+    /// "press any key" waits drain here too, unmuted.
     pub(in crate::telnet) async fn drain_after_esc_muted(&mut self, mute: bool) -> EscBurst {
         let is_petscii = self.terminal_type == TerminalType::Petscii;
         let mut burst = EscBurst::default();
@@ -1427,11 +1416,17 @@ impl TelnetSession {
     /// human has started their sender, so a longer gap never eats a legitimate
     /// opening code.
     pub(in crate::telnet) async fn drain_input_until_quiet(&mut self, quiet_ms: u64, max_ms: Option<u64>) {
+        self.drain_input_until_quiet_muted(quiet_ms, max_ms, false).await;
+    }
+
+    /// `drain_input_until_quiet`, with the byte trace suppressed when `mute`:
+    /// the password prompt drains the rest of an over-long paste through here.
+    async fn drain_input_until_quiet_muted(&mut self, quiet_ms: u64, max_ms: Option<u64>, mute: bool) {
         let deadline = max_ms
             .map(|m| std::time::Instant::now() + std::time::Duration::from_millis(m));
         while let Ok(Ok(Some(_))) = tokio::time::timeout(
             std::time::Duration::from_millis(quiet_ms),
-            self.session_read_byte(),
+            self.session_read_byte_muted(mute),
         )
         .await
         {
@@ -1993,6 +1988,16 @@ impl TelnetSession {
                     // second Enter, unlike the menus' `drain_trailing_eol`.
                     if b == b'\r' {
                         self.drain_lf_after_cr().await;
+                    }
+                    // So is an arrow or function key: its ESC answered here and
+                    // the `[ A` or `O P` behind it became keys on the next
+                    // screen.  It counts as a plain key, not as ESC -- Down on
+                    // a help page is the next page, not a way out.
+                    if b == 0x1B {
+                        let burst = self.drain_after_esc_muted(false).await;
+                        if burst.sequence && !burst.another_esc {
+                            return Ok(b' ');
+                        }
                     }
                     return Ok(b);
                 }

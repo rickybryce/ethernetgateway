@@ -755,9 +755,9 @@
 
                 <div class="callout callout-info">
                     <strong>Capabilities advertised:</strong>
-                    sliding windows (up to 31), streaming (TCP/SSH only — no per-packet ACKs),
-                    long packets (up to 9024 bytes), attribute packets (file size, mtime, mode,
-                    encoding, record format, creator, account, …), CRC-16 block check, repeat
+                    sliding windows (up to 31), streaming (between two gateways over TCP/SSH — no per-packet ACKs),
+                    long packets (up to 9024 bytes), attribute packets (file size, date,
+                    permissions, type, system), CRC-16 block check, repeat
                     compression, RESEND, locking shifts.
                 </div>
             </div>
@@ -915,7 +915,7 @@
                         <tr>
                             <td><code>send &lt;file&gt;</code><br><span class="dim-text">aka <code>put</code></span></td>
                             <td>S</td>
-                            <td>Upload a file from your local system into the gateway's current effective directory (<code>transfer_dir</code> + any <code>cwd</code> you set this session). Wildcards and multi-file batches work — <code>send *.bas</code> sends every match in one S/B exchange.</td>
+                            <td>Upload a file from your local system into the gateway's current effective directory (<code>transfer_dir</code> + any <code>cwd</code> you set this session). Wildcards and multi-file batches work — <code>send *.bas</code> sends every match in one S/B exchange. If a file cannot be saved, your client gets an E-packet with the reason instead of a success; an upload is refused at its start when the gateway's disk is more than 90% full.</td>
                         </tr>
                         <tr>
                             <td><code>get &lt;file&gt;</code></td>
@@ -964,12 +964,12 @@
                         <tr>
                             <td><code>remote delete &lt;file&gt;</code><br><span class="dim-text">aka <code>remote era</code>, <code>rdel</code></span></td>
                             <td>G E</td>
-                            <td>Delete a file in the gateway's current effective directory. Filename is path-traversal-validated; missing or unsafe names return an E-packet. Wildcards are <em>not</em> expanded — operate on one filename per call. A disk image the CP/M emulator is using (mounted or booted), or a file a CP/M program is writing, is refused with an E-packet saying so.</td>
+                            <td>Delete a file in the gateway's current effective directory. Filename is path-traversal-validated; missing or unsafe names return an E-packet. Wildcards are <em>not</em> expanded — operate on one filename per call. A disk image the CP/M emulator is using (mounted or booted), or a file a CP/M program or an FTP client is writing, is refused with an E-packet saying so.</td>
                         </tr>
                         <tr>
                             <td><code>remote rename &lt;old&gt; &lt;new&gt;</code><br><span class="dim-text">aka <code>rrename</code></span></td>
                             <td>G R</td>
-                            <td>Rename a file in place. Both names are field-encoded per spec §6.7 and validated separately; if the destination already exists the server refuses with an E-packet rather than silently clobbering it. A disk image the CP/M emulator is using is not renamed.</td>
+                            <td>Rename a file in place. Both names are field-encoded per spec §6.7 and validated separately; if the destination already exists the server refuses with an E-packet rather than silently clobbering it. A disk image the CP/M emulator is using, the <code>CPM</code> folder or any folder in it, and a file an FTP client is uploading are not renamed.</td>
                         </tr>
                         <tr>
                             <td><code>remote type &lt;file&gt;</code><br><span class="dim-text">aka <code>rtype</code></span></td>
@@ -984,7 +984,7 @@
                         <tr>
                             <td><code>remote rmdir &lt;dir&gt;</code></td>
                             <td>G d</td>
-                            <td>Remove an <em>empty</em> directory. Lowercase <code>d</code> wire letter — distinct from <code>D</code> (DIRectory listing). Non-empty directories return an E-packet refusal; the operator must <code>remote delete</code> the contents first.</td>
+                            <td>Remove an <em>empty</em> directory. Lowercase <code>d</code> wire letter — distinct from <code>D</code> (DIRectory listing). Non-empty directories return an E-packet refusal; the operator must <code>remote delete</code> the contents first. The <code>CPM</code> folder and the folders in it are refused too.</td>
                         </tr>
                         <tr>
                             <td><code>finish</code></td>
@@ -1153,17 +1153,19 @@
                 <div class="cat">A &mdash; Attribute</div>
                 <p>
                     Carries metadata <em>about</em> the file that just
-                    arrived in F: size, modification time, mode bits,
-                    encoding, record format, system-id, charset, creator,
-                    account, and ~10 other typed sub-fields (each
-                    introduced by a single-byte tag — <code>!</code> for
-                    length, <code>#</code> for date, <code>+</code> for
-                    mode, <code>"</code> for binary-vs-text, and so on).
+                    arrived in F: size, modification time, permissions,
+                    binary-or-text and system, each introduced by a
+                    single-byte tag — <code>1</code> for the length in
+                    bytes, <code>!</code> for the length in K,
+                    <code>#</code> for date, <code>,</code> for
+                    permissions, <code>"</code> for binary-vs-text, and so
+                    on. Unlike other packets its data is not quoted.
                     Optional but useful: it's how mtime and mode survive
-                    the transfer end-to-end. The receiver's Y-ACK to the A
-                    can also carry <code>disposition='R'</code> + an
-                    offset to ask the sender to <em>resume</em> from a
-                    partial file already on disk.
+                    the transfer end-to-end. A sender that wants to
+                    <em>resume</em> adds <code>+</code> with the value
+                    <code>R</code>, and the receiver's Y-ACK then says how
+                    many bytes it already has. The Y-ACK can also begin
+                    with <code>N</code>, which refuses the file.
                 </p>
 
                 <div class="cat">D &mdash; Data</div>
@@ -1404,12 +1406,12 @@
                         </tr>
                         <tr>
                             <td>Streaming</td>
-                            <td>Sender skips per-packet ACKs entirely on reliable links (TCP/SSH). Peer only sends NAK on error.</td>
+                            <td>Sender skips per-packet ACKs entirely on reliable links (TCP/SSH). Peer only sends NAK on error. Used only between two Ethernet Gateways; C-Kermit signals streaming another way and gets sliding windows.</td>
                             <td>On</td>
                         </tr>
                         <tr>
                             <td>Attribute packets (A)</td>
-                            <td>Carries file size, mtime, mode, encoding, record format, creator ID, and ~10 other typed metadata fields.</td>
+                            <td>Carries file size, date, permissions, type and system.</td>
                             <td>On</td>
                         </tr>
                         <tr>
@@ -1424,12 +1426,12 @@
                         </tr>
                         <tr>
                             <td>RESEND</td>
-                            <td>Resume a partial upload from where the previous attempt left off — receiver advertises <code>disposition='R'</code> + offset in the A-packet ACK.</td>
+                            <td>Resume a partly sent file from where the previous attempt left off. The sender asks (C-Kermit: <code>RESEND</code>) and the receiver answers with the length it has.</td>
                             <td>Off (opt-in)</td>
                         </tr>
                         <tr>
                             <td>Locking shifts</td>
-                            <td>SO/SI region markers for 8-bit data over 7-bit links instead of QBIN's per-byte prefix. Spec §3.4.5; rarely used by modern peers.</td>
+                            <td>SO/SI region markers for 8-bit data over 7-bit links instead of a prefix on every byte. Needs 8th-bit quoting negotiated as well. Spec §3.4.5; rarely used by modern peers.</td>
                             <td>Off (opt-in)</td>
                         </tr>
                     </tbody>
@@ -1437,11 +1439,12 @@
 
                 <div class="callout">
                     <strong>RESEND opt-in:</strong>
-                    Resume support is off by default because a peer that doesn't honor
-                    <code>disposition='R'</code> would re-send a file from byte 0 while
-                    the receiver pre-loaded partial bytes — corrupting the result.
-                    Enable <code>kermit_resume_partial = true</code> in
-                    <code>egateway.conf</code> only when both ends are known compatible.
+                    Resume support is off by default because the part already on disk is
+                    trusted, not compared: a different file of the same name would be
+                    joined to the new one. With <code>kermit_resume_partial = true</code>
+                    in <code>egateway.conf</code> a file is resumed only when the sender
+                    asks for it, and is refused if it does not come out at the size the
+                    sender declared.
                 </div>
             </div>
 
@@ -1472,14 +1475,14 @@
                         <tr><td><code>kermit_block_check_type</code></td><td>3</td><td>1 = 6-bit checksum, 2 = 12-bit, 3 = CRC-16/KERMIT.</td></tr>
                         <tr><td><code>kermit_long_packets</code></td><td>true</td><td>Advertise long-packets capability.</td></tr>
                         <tr><td><code>kermit_sliding_windows</code></td><td>true</td><td>Advertise sliding-window capability.</td></tr>
-                        <tr><td><code>kermit_streaming</code></td><td>true</td><td>Advertise streaming-Kermit (no per-packet ACKs). Big speed win on TCP/SSH.</td></tr>
+                        <tr><td><code>kermit_streaming</code></td><td>true</td><td>Advertise streaming (no per-packet ACKs). Used only between two Ethernet Gateways.</td></tr>
                         <tr><td><code>kermit_attribute_packets</code></td><td>true</td><td>Advertise A-packet (file metadata) support.</td></tr>
                         <tr><td><code>kermit_repeat_compression</code></td><td>true</td><td>Use REPT compression for runs of identical bytes.</td></tr>
-                        <tr><td><code>kermit_8bit_quote</code></td><td>auto</td><td><code>auto</code> (only when peer asks), <code>on</code>, or <code>off</code>.</td></tr>
-                        <tr><td><code>kermit_resume_partial</code></td><td>false</td><td>Resume partial uploads via <code>disposition='R'</code> in the A-packet ACK.</td></tr>
+                        <tr><td><code>kermit_8bit_quote</code></td><td>auto</td><td><code>auto</code> (only when the peer asks), <code>on</code> (ask for it), or <code>off</code> (never, even if the peer asks).</td></tr>
+                        <tr><td><code>kermit_resume_partial</code></td><td>false</td><td>Resume a partly sent file, in either direction, when the sender asks to.</td></tr>
                         <tr><td><code>kermit_resume_max_age_hours</code></td><td>168</td><td>Ignore on-disk partials older than this. 168 = one week.</td></tr>
                         <tr><td><code>kermit_wait_for_receiver</code></td><td>true</td><td>Wait for the receiver's initiating NAK before sending the Send-Init: up to the negotiation timeout on an interactive download, about 1.5&nbsp;s on a server-mode <code>GET</code>. Sends anyway when no NAK comes, so peers that never NAK still work.</td></tr>
-                        <tr><td><code>kermit_locking_shifts</code></td><td>false</td><td>Advertise SO/SI region-shift quoting for 8-bit transit on 7-bit links.</td></tr>
+                        <tr><td><code>kermit_locking_shifts</code></td><td>false</td><td>Advertise SO/SI region-shift quoting for 8-bit transit on 7-bit links. Needs 8th-bit quoting too (<code>kermit_8bit_quote = on</code>).</td></tr>
                         <tr><td><code>kermit_server_enabled</code></td><td>false</td><td>Bind a dedicated TCP listener on <code>kermit_server_port</code>. Every accepted connection drops straight into Kermit server mode &mdash; no telnet menu, no auth gate. Bypasses <code>security_enabled</code>; off by default.</td></tr>
                         <tr><td><code>kermit_server_port</code></td><td>2424</td><td>TCP port for the standalone Kermit-server listener. Used only when <code>kermit_server_enabled = true</code>.</td></tr>
                         <tr><td><code>allow_atdt_kermit</code></td><td>false</td><td>Permit the serial modem emulator to recognise <code>ATDT KERMIT</code> (alt: <code>kermit</code>, <code>kermit-server</code>, <code>kermit server</code>) as a dial target that drops the caller straight into the Kermit dispatcher. Bypasses <code>security_enabled</code>; off by default.</td></tr>

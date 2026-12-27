@@ -329,9 +329,11 @@ pub(in crate::telnet) fn blocked_lines() -> Vec<&'static str> {
 /// "Set X and reconnect" is an instruction, not a claim about X.
 pub(in crate::telnet) fn unverified_lines(is_relay: bool) -> Vec<&'static str> {
     let mut lines = vec![
-        "This computer needs no password to",
-        "restart, so this page needs a login",
-        "and this session did not have one.",
+        // Not "this computer needs no password": the probe can be wrong about
+        // that (see `probe_elevation`).  That none would be asked is certain.
+        "No password would be asked for here,",
+        "so this page needs a login and this",
+        "session did not have one.",
         "",
     ];
     if is_relay {
@@ -410,7 +412,14 @@ pub(in crate::telnet) fn parse_no_new_privs(status: &str) -> bool {
 /// feature permanently unusable on exactly the configuration it was set up
 /// for.  The other way round, a cached timestamp makes `true` succeed while
 /// saying nothing about whether `shutdown` is permitted, and *that* failure
-/// lands after the goodbye, where there is no screen left to report it on.
+/// lands after the goodbye.
+///
+/// **A quiet answer can still be wrong.**  sudoers(5) lets `sudo -l` itself
+/// run without a password as soon as *any* of the user's rules is NOPASSWD
+/// (`listpw`, default `any`), so an account that may run everything with a
+/// password and one unrelated command without can answer quietly here and
+/// then be refused.  From the manual page, not measured.  `power_action`
+/// handles that refusal: see [`TelnetSession::quiet_elevation_refused`].
 ///
 /// **`-k` first, because a cached timestamp is not a sudoers rule.**  `sudo`
 /// records a successful authentication in `/run/sudo/ts/<uid>` -- **one file
@@ -776,6 +785,18 @@ impl TelnetSession {
             .map(|(_, e)| *e)
     }
 
+    /// The probe said no password was needed and `sudo` then refused the
+    /// command: ask for one from now on.
+    ///
+    /// Replaced rather than only dropped, because probing again would give the
+    /// same wrong answer.  Reached only by a session that has logged in, and
+    /// the memo is shared only with sessions that inherit that login.
+    pub(in crate::telnet) fn quiet_elevation_refused(&self, action: PowerAction) {
+        let mut memo = self.power_elevation.lock().unwrap_or_else(|e| e.into_inner());
+        memo.retain(|(a, _)| *a != action);
+        memo.push((action, Elevate::SudoPassword));
+    }
+
     /// Whether this session has spent its `sudo` attempts.
     ///
     /// **Two counters, because one of them cannot see every session.**  An
@@ -831,8 +852,8 @@ impl TelnetSession {
     /// Confirm, authenticate, say goodbye, then take the machine down — in
     /// that order.
     ///
-    /// Returns `false` once the command has been accepted, so the caller ends
-    /// the session.
+    /// Returns `false` once the command has been run, so the caller ends the
+    /// session -- except when a command run without a password is refused.
     ///
     /// **The order is the design.**  Each step is only reached when the one
     /// before it is true, so nothing on the screen is ever a promise the next
@@ -1162,6 +1183,31 @@ impl TelnetSession {
 
         match run_elevated(elev, password.as_deref(), action.argv()).await {
             Ok(o) if o.status.success() => {}
+            // The quiet probe was wrong (see `probe_elevation`).  `sudo -n`
+            // exited with a refusal, so nothing is going down and the session
+            // is still here: say so, and ask for the password next time.  An
+            // exit code only -- a `sudo` killed by a signal may be a computer
+            // that is already stopping.
+            Ok(o) if elev == Elevate::SudoQuiet && o.status.code().is_some() => {
+                self.quiet_elevation_refused(action);
+                let stderr = String::from_utf8_lossy(&o.stderr);
+                glog!(
+                    "ERROR: Power: {} was refused without a password: {}",
+                    action.argv().join(" "),
+                    sudo_error_line(&stderr, 200)
+                );
+                let msg = sudo_error_line(&stderr, self.confirmation_content_width());
+                self.clear_screen().await?;
+                self.show_error_lines(&[
+                    &msg,
+                    "",
+                    "The computer is still running.",
+                    "Choose it again and you will be",
+                    "asked for a password.",
+                ])
+                .await?;
+                return Ok(true);
+            }
             Ok(o) => {
                 // The session has already been said goodbye to, so the log is
                 // the only place left to say this.  Reaching here means sudo

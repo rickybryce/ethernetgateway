@@ -206,8 +206,8 @@ fn measured_not_booting_from(path: &std::path::Path, bytes: Option<&[u8]>) -> Op
 /// round.
 ///
 /// **The catalogue is what reads this, not a screen.** A withheld disk that is
-/// *set* already resolves to [`BootTarget::NotBootable`] and carries
-/// `boot_setting_mark`'s `(not bootable)` on all four surfaces, which is the
+/// *set* resolves to [`BootTarget::Withheld`] and carries
+/// `boot_setting_mark`'s `(may not boot)` on all four surfaces, which is the
 /// answer at the width those rows have — 15 characters out of a 26-column
 /// PETSCII row. The sentence goes where there is room for it: `repodisks.txt`,
 /// in the operator's own images folder, one line under the disk it is about.
@@ -421,32 +421,30 @@ pub fn boot_choice_label(value: &str) -> String {
     }
 }
 
-/// The suffix a setting carries when it is not what is going to run.
+/// The suffix a setting carries when it may not do what was asked.
 ///
-/// Three, not one, because the fallbacks are different mistakes and an operator
+/// Three, not one, because they are different mistakes and an operator
 /// fixes them differently: `(missing)` means put the disk back or pick another,
 /// `(invalid name)` means the value in the file could never have named a disk at
 /// all — most likely a path was typed where a bare filename belongs — and
-/// `(not bootable)` means the disk is right there and carries no boot program,
-/// so no amount of looking for it will help.  Fifteen characters exactly, which
-/// is the whole budget `cpm_runs_row` reserves out of a 26-column PETSCII row —
+/// `(may not boot)` means the disk is right there, will be tried, and is one
+/// the lists leave out.  Fifteen characters exactly, which is the whole budget `cpm_runs_row` reserves out of a 26-column PETSCII row —
 /// `(will not boot)` read better and was one too long, and the width guard in
 /// `test_a_setting_that_will_not_run_says_so` is what said so.
 ///
 /// The third arrived with the boot-list filter and is the reason that filter
 /// could not stop at the list. A withheld disk is absent from the choices, but
-/// a config file can still *name* one — it was set before the filter existed, or
-/// typed in by hand — and the web and desktop screens re-add whatever is set so
-/// the setting cannot silently reset itself. Without a mark of its own it
-/// re-appeared looking exactly like a disk that was about to boot.
+/// the setting can still *name* one — typed in, or browsed to — and the web and
+/// desktop screens re-add whatever is set so the setting cannot silently reset itself. Without a mark of its own it
+/// re-appeared looking exactly like a disk known to boot.
 ///
-/// Empty for the cases that *are* going to run, so a caller can append it
+/// Empty for the cases with nothing to say, so a caller can append it
 /// unconditionally.
 pub fn boot_setting_mark(target: &BootTarget) -> &'static str {
     match target {
         BootTarget::Missing(_) => " (missing)",
         BootTarget::UnsafeName(_) => " (invalid name)",
-        BootTarget::NotBootable(_) => " (not bootable)",
+        BootTarget::Withheld(_) => " (may not boot)",
         BootTarget::Emulator | BootTarget::Image(_) => "",
     }
 }
@@ -548,24 +546,22 @@ impl MountContext {
     pub fn resolve(transfer_dir: &str, boot_image: &str, machine: &str) -> MountContext {
         let target = boot_target(transfer_dir, boot_image);
         let naming = target.slot_naming();
-        let (boot_len, machine) = match &target {
-            BootTarget::Image(path) => (
+        let (boot_len, machine) = match target.image() {
+            Some(path) => (
                 std::fs::metadata(path).ok().map(|md| md.len()),
                 machine_for_image(path, machine),
             ),
-            _ => (None, machine.to_string()),
+            None => (None, machine.to_string()),
         };
         let board = boot_len
             .and_then(|len| super::boot_machine::BootMachine::board_for(Some(&machine), len));
         // The *resolved* target's name, never the configured string: a key
         // naming a deleted image runs the emulator, and a screen that named it
         // as the occupant of slot 0 would be describing a machine nobody gets.
-        let boot_name = match &target {
-            BootTarget::Image(path) => {
-                path.file_name().map(|n| n.to_string_lossy().to_string())
-            }
-            _ => None,
-        };
+        let boot_name = target
+            .image()
+            .and_then(|path| path.file_name())
+            .map(|n| n.to_string_lossy().to_string());
         MountContext { naming, machine, board, boot_len, boot_name }
     }
 
@@ -714,13 +710,14 @@ pub enum BootTarget {
     UnsafeName(String),
     /// A name that is not in `CPM/images` any more; the emulator runs.
     Missing(String),
-    /// The disk is there and carries no boot program; the emulator runs.
+    /// The image that will be booted, though the lists leave it out: it was
+    /// measured not to start here, or it shows no boot program.
     ///
-    /// The emulator rather than a boot that fails: the three other fallbacks all
-    /// start the emulator, and starting a session that can only print an error
-    /// would make this the one setting whose failure costs the operator CP/M
-    /// entirely. The screens mark it, which is where the operator finds out.
-    NotBootable(String),
+    /// **Booted because it was named.** The lists never offer such a disk, so a
+    /// setting that names one was typed or browsed to, and the way past the
+    /// list would lead nowhere if the same test were applied again here. The
+    /// screens mark it and the boot session warns before it starts.
+    Withheld(PathBuf),
     /// The image that will be booted.
     Image(PathBuf),
 }
@@ -728,12 +725,18 @@ pub enum BootTarget {
 impl BootTarget {
     /// The image that will be booted, if one will be.
     ///
-    /// By value because the one caller is starting a boot session with it, and
-    /// a borrowing twin would be a second way to ask the same question with
-    /// nobody asking it.
+    /// By value because its caller is starting a boot session with it.
     pub fn into_image(self) -> Option<PathBuf> {
         match self {
-            BootTarget::Image(path) => Some(path),
+            BootTarget::Image(path) | BootTarget::Withheld(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// [`BootTarget::into_image`], borrowed, for the mount screens.
+    fn image(&self) -> Option<&std::path::Path> {
+        match self {
+            BootTarget::Image(path) | BootTarget::Withheld(path) => Some(path),
             _ => None,
         }
     }
@@ -743,9 +746,9 @@ impl BootTarget {
     /// Both fallbacks name drives, because both of them run the emulator. That
     /// is the whole point of routing the question through here.
     pub fn slot_naming(&self) -> SlotNaming {
-        match self {
-            BootTarget::Image(_) => SlotNaming::Boards,
-            _ => SlotNaming::Drives,
+        match self.image() {
+            Some(_) => SlotNaming::Boards,
+            None => SlotNaming::Drives,
         }
     }
 }
@@ -781,7 +784,7 @@ pub fn boot_target(transfer_dir: &str, boot_image: &str) -> BootTarget {
     // on — and the first is the one that reads the disk, which is the same read
     // the boot itself would do a moment later.
     if !image_can_boot(&path) {
-        return BootTarget::NotBootable(name.to_string());
+        return BootTarget::Withheld(path);
     }
     BootTarget::Image(path)
 }
@@ -859,14 +862,14 @@ pub const DEFAULT_BACKSPACE: &str = BACKSPACE_ERASE;
 
 /// The choices for `cpm_boot_backspace`, `(value, label)`.
 ///
-/// One list for all three configuration screens *and* the telnet boot picker,
-/// the way [`boot_choices`] serves the boot image and [`super::uart::UART_CHOICES`]
-/// serves the virtual-modem port — four surfaces that must offer the same two
-/// answers and describe them the same way.
+/// One list for all three configuration screens, the way [`boot_choices`]
+/// serves the boot image and [`super::uart::UART_CHOICES`] serves the
+/// virtual-modem port, so they offer the same two answers and describe them
+/// the same way.
 ///
 /// The labels lead with the visible symptom rather than the byte, because the
-/// operator meeting this in the boot picker is choosing between two behaviours
-/// they can see, not between 0x08 and 0x7F.
+/// operator is choosing between two behaviours they can see, not between 0x08
+/// and 0x7F.
 pub const BACKSPACE_CHOICES: &[(&str, &str)] = &[
     (BACKSPACE_ERASE, "Backspace erases (most disks)"),
     (BACKSPACE_RUBOUT, "Rubout, as the disk expects (CP/M 1.x)"),
@@ -1536,6 +1539,16 @@ pub(crate) mod tests {
         image
     }
 
+    /// A bootable 8" image whose boot sector is `program`, entered at 0000h.
+    /// The rest of the sector is real opcodes, so it still looks like code.
+    pub(crate) fn image_running(program: &[u8]) -> Vec<u8> {
+        let mut image = bootable_image();
+        let at = Geometry::EIGHT_INCH.offset(0, 0) as usize + BOOT_DATA_OFFSET;
+        assert!(program.len() <= BOOT_DATA_LEN);
+        image[at..at + program.len()].copy_from_slice(program);
+        image
+    }
+
     fn with_disk() -> Dcdd {
         let mut c = Dcdd::new();
         c.insert(0, Disk { geometry: Geometry::EIGHT_INCH, read_only: false });
@@ -1618,8 +1631,8 @@ pub(crate) mod tests {
         // reads, so it is not offered -- and the slots stop being drive letters.
         //
         // The floppy is a real bootable image because `boot_target` cold-starts
-        // it now; a stub would resolve to `NotBootable`, run the emulator, and
-        // this would silently test the emulator twice.
+        // it now; a stub would resolve to `Withheld`, which is not the case
+        // this is about.
         let on_floppy = MountContext::resolve(&dir.to_string_lossy(), "floppy.dsk", "auto");
         assert!(on_floppy.booting(), "a disk is booting");
         assert!(on_floppy.accepts(floppy.len() as u64), "its own board");
@@ -1819,16 +1832,13 @@ pub(crate) mod tests {
             boot_setting_mark(&BootTarget::UnsafeName("x".into())),
             " (invalid name)"
         );
-        // The third: the disk is right there and has no boot program on it, so
-        // neither looking for it nor retyping the name will help.
-        assert_eq!(
-            boot_setting_mark(&BootTarget::NotBootable("x".into())),
-            " (not bootable)"
-        );
+        // The third: the disk is right there and will be tried, but the lists
+        // leave it out.
+        assert_eq!(boot_setting_mark(&BootTarget::Withheld("x".into())), " (may not boot)");
         let marks = [
             boot_setting_mark(&BootTarget::Missing("x".into())),
             boot_setting_mark(&BootTarget::UnsafeName("x".into())),
-            boot_setting_mark(&BootTarget::NotBootable("x".into())),
+            boot_setting_mark(&BootTarget::Withheld("x".into())),
         ];
         for (i, a) in marks.iter().enumerate() {
             for b in &marks[i + 1..] {
@@ -1842,7 +1852,6 @@ pub(crate) mod tests {
         for target in [
             BootTarget::Missing("x".into()),
             BootTarget::UnsafeName("x".into()),
-            BootTarget::NotBootable("x".into()),
         ] {
             assert_eq!(target.slot_naming(), SlotNaming::Drives, "{target:?}");
             assert!(target.into_image().is_none(), "a fallback boots nothing");
@@ -1857,7 +1866,7 @@ pub(crate) mod tests {
             BootTarget::Image("real.dsk".into()),
             BootTarget::Missing("x".into()),
             BootTarget::UnsafeName("x".into()),
-            BootTarget::NotBootable("x".into()),
+            BootTarget::Withheld("x".into()),
         ] {
             let mark = boot_setting_mark(&target);
             assert!(
@@ -1878,6 +1887,29 @@ pub(crate) mod tests {
             "Boot real.dsk"
         );
         assert_eq!(boot_setting_label(&BootTarget::Emulator, ""), BOOT_EMULATOR_LABEL);
+    }
+
+    /// A disk the lists withhold still boots when the setting names it, and is
+    /// marked.  The way past the list led back to the emulator, because the
+    /// same test was applied a second time here.
+    #[test]
+    fn test_a_named_disk_boots_even_when_the_lists_withhold_it() {
+        use super::{boot_choices, boot_setting_mark, boot_target, BootTarget};
+        let dir = std::env::temp_dir().join(format!("egw_boot_withheld_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("CPM").join(super::super::image::IMAGES_DIR)).unwrap();
+        let transfer = dir.to_string_lossy().to_string();
+        let base = super::super::layout::cpm_dir(&transfer);
+        let path = super::super::image::images_dir(&base).join("mine.dsk");
+        std::fs::write(&path, vec![0u8; Geometry::EIGHT_INCH.image_len() as usize]).unwrap();
+
+        assert!(boot_choices(&base).iter().all(|(v, _)| v != "mine.dsk"), "the list stays filtered");
+        let target = boot_target(&transfer, "mine.dsk");
+        assert_eq!(target, BootTarget::Withheld(path.clone()));
+        assert_eq!(boot_setting_mark(&target), " (may not boot)");
+        assert_eq!(target.slot_naming(), SlotNaming::Boards, "a disk is what runs");
+        assert_eq!(target.into_image(), Some(path));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// **A setting is not an outcome.** `cpm_boot_image` can name a disk that

@@ -126,11 +126,14 @@ impl TelnetSession {
     /// `EXIT`/ESC; a disconnect surfaces as `Ok(())` here and is detected
     /// by the caller's next write (same model as the other sub-loops).
     pub(in crate::telnet) async fn cpm_shell(&mut self) -> Result<(), std::io::Error> {
-        self.ensure_transfer_dir().await?;
         // A subdir left over from the File Transfer menu might have been
-        // removed out from under us; snap back to root if it no longer
-        // resolves inside the jail.
-        self.verify_transfer_path();
+        // removed out from under us, or replaced by a file; snap back to root.
+        // Asked before `ensure_transfer_dir`, which would make the removed
+        // folder again.
+        if !self.verify_transfer_path() || !self.transfer_path().is_dir() {
+            self.transfer_subdir.clear();
+        }
+        self.ensure_transfer_dir().await?;
 
         self.clear_screen().await?;
         let sep = self.separator();
@@ -588,10 +591,23 @@ impl TelnetSession {
         let Some(real) = Self::cpm_real_components(dir, &[name.to_string()]) else {
             return false;
         };
-        match except {
-            Some(src) => std::fs::canonicalize(dir.join(&real[0])).ok().as_deref() != Some(src),
-            None => true,
-        }
+        // The source itself: same folder, same name but for case, same file.
+        // All three, because on macOS and Windows the new spelling already
+        // opens the source, and a hard link is one file under two names.
+        !except.is_some_and(|src| {
+            src.parent() == Some(dir)
+                && src.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name))
+                && crate::cpm::same_host_file(&dir.join(&real[0]), src)
+        })
+    }
+
+    /// Why this file must be left alone right now: the CP/M emulator is using
+    /// it, or an FTP upload is on its way to that name.  An upload renames
+    /// itself over whatever holds the name when it finishes, so a destination
+    /// is asked about too, whether or not it exists yet.
+    pub(in crate::telnet) fn file_change_refusal(path: &std::path::Path) -> Option<&'static str> {
+        crate::cpm::outside_change_refusal(path)
+            .or_else(|| crate::ftp::store::is_being_written(path).then_some("Being uploaded by FTP."))
     }
 
     // ─── Wildcard glob (pure) ────────────────────────────────
@@ -822,7 +838,7 @@ impl TelnetSession {
     }
 
     /// `CD [path]` — change the working directory (jailed).
-    async fn cpm_cd(&mut self, path: Option<&str>) -> Result<(), std::io::Error> {
+    pub(in crate::telnet) async fn cpm_cd(&mut self, path: Option<&str>) -> Result<(), std::io::Error> {
         // Bare CD, or CD / — go to the drive root.
         let operand = match path {
             None | Some("/") => {
@@ -848,6 +864,11 @@ impl TelnetSession {
         let Some(real) = Self::cpm_real_components(&base, &comps) else {
             return self.cpm_err("No such directory.").await;
         };
+        // A link is not a folder here, as for every other command: entered,
+        // each of them would then answer "No such directory.".
+        if Self::cpm_crosses_symlink(&base, &real) {
+            return self.cpm_err("No such directory.").await;
+        }
         let new_subdir = real.join("/");
         // Apply, then verify on disk (existence + symlink jail).  Revert on
         // failure so a bad CD never leaves us in a phantom directory.
@@ -941,7 +962,11 @@ impl TelnetSession {
             Ok(d) => d,
             Err(msg) => return self.cpm_err(msg).await,
         };
-        if Self::looks_binary(&data) {
+        // CP/M fills a text file's last 128-byte record with ^Z.  Counted as
+        // control bytes, they made a short note look like a binary.
+        let end = data.iter().rposition(|&b| b != 0x1A).map_or(0, |i| i + 1);
+        let data = &data[..end];
+        if Self::looks_binary(data) {
             return self
                 .cpm_err("Not a text file - download it instead.")
                 .await;
@@ -952,10 +977,10 @@ impl TelnetSession {
         } else {
             78
         };
-        let text = String::from_utf8_lossy(&data);
+        // CR LF, LF, or CR alone, which is how a Commodore ends a line.
+        let text = String::from_utf8_lossy(data).replace("\r\n", "\n").replace('\r', "\n");
         let mut lines: Vec<String> = Vec::new();
         for raw in text.split('\n') {
-            let raw = raw.strip_suffix('\r').unwrap_or(raw);
             // Control characters stripped, as every other surface showing
             // text it did not write does: `looks_binary` lets a file with a
             // few `ESC [ 2 J` through, and with security off by default any
@@ -1168,7 +1193,8 @@ impl TelnetSession {
     }
 
     /// `RMDIR name` — remove an **empty** subdirectory.  Refuses a
-    /// non-empty directory, the cwd itself, and any ancestor of the cwd.
+    /// non-empty directory, the cwd itself, any ancestor of the cwd, and the
+    /// CP/M emulator's own folders (the FTP server's rule).
     async fn cpm_rmdir(&mut self, name: &str) -> Result<(), std::io::Error> {
         let dir = match self.cpm_dir_abs(name) {
             Ok(d) => d,
@@ -1184,10 +1210,13 @@ impl TelnetSession {
         }
         // Refuse the drive root.
         let cfg = config::get_config();
-        if let Ok(base) = std::fs::canonicalize(&cfg.transfer_dir)
-            && dir == base
-        {
-            return self.cpm_err("Cannot remove the drive root.").await;
+        if let Ok(base) = std::fs::canonicalize(&cfg.transfer_dir) {
+            if dir == base {
+                return self.cpm_err("Cannot remove the drive root.").await;
+            }
+            if crate::ftp::store::LocalStore::is_structural_dir(&base, &dir) {
+                return self.cpm_err("Used by the CP/M emulator.").await;
+            }
         }
         match tokio::fs::remove_dir(&dir).await {
             Ok(()) => {
@@ -1236,25 +1265,32 @@ impl TelnetSession {
             }
             let mut erased = 0u64;
             let mut in_use = 0u64;
+            let mut failed = 0u64;
             for name in &matches {
-                // A disk the emulator is using, or a file a CP/M program is
-                // writing, is kept -- see `outside_change_refusal`.  Counted,
-                // so the summary says why the total is short.
-                if crate::cpm::outside_change_refusal(&dir.join(name)).is_some() {
+                // A disk the emulator is using, or a file being written, is
+                // kept -- see `file_change_refusal`.  Counted, so the summary
+                // says why the total is short.
+                if Self::file_change_refusal(&dir.join(name)).is_some() {
                     in_use += 1;
                     continue;
                 }
                 if tokio::fs::remove_file(dir.join(name)).await.is_ok() {
                     erased += 1;
+                } else {
+                    failed += 1;
                 }
             }
             // Amber, not green, when something was kept: the command did not
             // do everything it was asked.
-            let summary = if in_use > 0 {
-                self.amber(&format!("{} erased, {} in use.", erased, in_use))
-            } else {
-                self.green(&format!("{} erased.", erased))
-            };
+            let mut text = format!("{} erased", erased);
+            if in_use > 0 {
+                text.push_str(&format!(", {} in use", in_use));
+            }
+            if failed > 0 {
+                text.push_str(&format!(", {} failed", failed));
+            }
+            text.push('.');
+            let summary = if in_use + failed > 0 { self.amber(&text) } else { self.green(&text) };
             return self.send_line(&format!("  {}", summary)).await;
         }
 
@@ -1263,7 +1299,7 @@ impl TelnetSession {
             Ok(p) => p,
             Err(e) => return self.cpm_err(e).await,
         };
-        if let Some(why) = crate::cpm::outside_change_refusal(&path) {
+        if let Some(why) = Self::file_change_refusal(&path) {
             return self.cpm_err(why).await;
         }
         match tokio::fs::remove_file(&path).await {
@@ -1288,17 +1324,23 @@ impl TelnetSession {
             Err(e) => return self.cpm_err(e).await,
         };
         // Renaming a mounted or booted disk moves it out from under the
-        // emulator; see `outside_change_refusal`.
-        if let Some(why) = crate::cpm::outside_change_refusal(&src) {
+        // emulator; see `file_change_refusal`.
+        if let Some(why) = Self::file_change_refusal(&src) {
             return self.cpm_err(why).await;
         }
-        let dst = self.transfer_path().join(new);
+        // Beside the source, whose path is canonical: the current folder
+        // spelled any other way would not compare equal to it.
+        let dst = src.with_file_name(new);
+        let dir = src.parent().unwrap_or(&src);
         // Courtesy pre-check; not atomic (see MOVE) — `rename(2)` would replace
         // an existing target, but a concurrent racer is out of scope under the
         // trusted-user/LAN model.  Ignoring case, but not against the file
         // itself, so `REN README.TXT=readme.txt` still fixes a name's case.
-        if dst.exists() || Self::cpm_name_taken(&self.transfer_path(), new, Some(&src)) {
+        if dst == src || Self::cpm_name_taken(dir, new, Some(&src)) {
             return self.cpm_err("Target name already exists.").await;
+        }
+        if let Some(why) = Self::file_change_refusal(&dst) {
+            return self.cpm_err(why).await;
         }
         match tokio::fs::rename(&src, &dst).await {
             Ok(()) => self.send_line(&format!("  {}", self.green("Renamed."))).await,
@@ -1346,6 +1388,7 @@ impl TelnetSession {
                 return self.cpm_err_eg("No file", eg).await;
             }
             let mut copied = 0u64;
+            let mut skipped = 0u64;
             for (name, _) in &matches {
                 // Asked again per file: one check before a loop of 8 MB
                 // copies let the loop itself fill the disk.
@@ -1355,8 +1398,12 @@ impl TelnetSession {
                         .await;
                 }
                 // Skipped like any other existing destination -- see
-                // `cpm_name_taken`.
-                if Self::cpm_name_taken(&dst_dir, name, None) {
+                // `cpm_name_taken`.  Every skip is counted: the originals may
+                // be erased on the strength of the summary.
+                if Self::cpm_name_taken(&dst_dir, name, None)
+                    || Self::file_change_refusal(&dst_dir.join(name)).is_some()
+                {
+                    skipped += 1;
                     continue;
                 }
                 // Cap each read at the 8 MB transfer size, exactly like the
@@ -1364,15 +1411,21 @@ impl TelnetSession {
                 let Ok(data) =
                     Self::cpm_read_capped(&src_dir.join(name), Self::MAX_FILE_SIZE).await
                 else {
+                    skipped += 1;
                     continue;
                 };
-                if Self::save_received_file_sync(&dst_dir.join(name), &data, None, false).is_ok() {
+                if Self::save_received_file(&dst_dir.join(name), &data, None).await.is_ok() {
                     copied += 1;
+                } else {
+                    skipped += 1;
                 }
             }
-            return self
-                .send_line(&format!("  {}", self.green(&format!("{} copied.", copied))))
-                .await;
+            let summary = if skipped > 0 {
+                self.amber(&format!("{} copied, {} skipped.", copied, skipped))
+            } else {
+                self.green(&format!("{} copied.", copied))
+            };
+            return self.send_line(&format!("  {}", summary)).await;
         }
 
         // Single-file copy.
@@ -1396,11 +1449,14 @@ impl TelnetSession {
         if Self::cpm_name_taken(&dst_dir, &dst_name, None) {
             return self.cpm_err("Destination exists.").await;
         }
+        if let Some(why) = Self::file_change_refusal(&dst_path) {
+            return self.cpm_err(why).await;
+        }
         let data = match Self::cpm_read_capped(&src_path, Self::MAX_FILE_SIZE).await {
             Ok(d) => d,
             Err(msg) => return self.cpm_err(msg).await,
         };
-        match Self::save_received_file_sync(&dst_path, &data, None, false) {
+        match Self::save_received_file(&dst_path, &data, None).await {
             Ok(()) => self.send_line(&format!("  {}", self.green("Copied."))).await,
             Err(SaveError::AlreadyExists) => self.cpm_err("Destination exists.").await,
             Err(SaveError::WriteFailed) => self.cpm_err("Copy failed.").await,
@@ -1422,8 +1478,8 @@ impl TelnetSession {
             Err(e) => return self.cpm_err_eg(e, eg).await,
         };
         // MOVE removes the source, so it is guarded like ERA and REN.  (COPY
-        // needs no guard: it only reads its source and never overwrites.)
-        if let Some(why) = crate::cpm::outside_change_refusal(&src_path) {
+        // guards only its destination: it just reads its source.)
+        if let Some(why) = Self::file_change_refusal(&src_path) {
             return self.cpm_err(why).await;
         }
         let src_name = src_path
@@ -1439,7 +1495,7 @@ impl TelnetSession {
         if dst_path == src_path {
             return self.cpm_err_eg("Source and destination are the same.", eg).await;
         }
-        // The `exists()` check is a courtesy guard, not an atomic gate: POSIX
+        // The name check is a courtesy guard, not an atomic gate: POSIX
         // `rename(2)` replaces its destination and std has no
         // `RENAME_NOREPLACE`, so a second session racing this same user could
         // create `dst_path` in the window before the rename.  Accepted under
@@ -1447,8 +1503,11 @@ impl TelnetSession {
         // same model); the copy-fallback below is atomically clobber-safe.
         // Ignoring case too, except against the source itself, so a MOVE can
         // still change a name's case -- see `cpm_name_taken`.
-        if dst_path.exists() || Self::cpm_name_taken(&dst_dir, &dst_name, Some(&src_path)) {
+        if Self::cpm_name_taken(&dst_dir, &dst_name, Some(&src_path)) {
             return self.cpm_err("Destination exists.").await;
+        }
+        if let Some(why) = Self::file_change_refusal(&dst_path) {
+            return self.cpm_err(why).await;
         }
         // Try a straight rename first.
         if tokio::fs::rename(&src_path, &dst_path).await.is_ok() {
@@ -1459,7 +1518,7 @@ impl TelnetSession {
             Ok(d) => d,
             Err(msg) => return self.cpm_err(msg).await,
         };
-        match Self::save_received_file_sync(&dst_path, &data, None, false) {
+        match Self::save_received_file(&dst_path, &data, None).await {
             Ok(()) => match tokio::fs::remove_file(&src_path).await {
                 Ok(()) => self.send_line(&format!("  {}", self.green("Moved."))).await,
                 // Not "Moved.": there are now two copies, and saying otherwise

@@ -43,10 +43,17 @@ pub const MAX_CHUNK: usize = 32 * 1024;
 /// A listing reply: a directory of tens of thousands of entries still fits.
 pub const MAX_REPLY: usize = 16 * 1024 * 1024;
 /// The master gives up on an upload that sends nothing for this long (and
-/// removes its temporary file), or a download whose slave stops taking it.
-/// Longer than the slave's own data-connection stall timeout (120 s), so the
-/// slave -- which can tell its client why -- always gives up first.
+/// removes its temporary file).  Longer than the slave's own data-connection
+/// stall timeout (120 s), so the slave -- which can tell its client why --
+/// gives up first.
 pub const WRITE_STALL: Duration = Duration::from_secs(150);
+/// How long the master waits for a download's next credit.  A credit comes
+/// once per 32 KiB frame *delivered*, and the slave does not give up on a
+/// client while bytes still move, so at 1200 baud they are over 4 minutes
+/// apart: this allows for the slowest line (110 baud, 50 minutes).  Only a
+/// backstop -- a slave whose client stalls drops the channel itself, and the
+/// SSH keepalive finds a dead link.
+pub const CREDIT_WAIT: Duration = Duration::from_secs(3600);
 
 const OP_STAT: u8 = 1;
 const OP_LIST: u8 = 2;
@@ -325,7 +332,7 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(
             let mut credits = READ_WINDOW;
             loop {
                 while credits == 0 {
-                    let (tag, _) = tokio::time::timeout(WRITE_STALL, read_frame(s, MAX_REQUEST))
+                    let (tag, _) = tokio::time::timeout(CREDIT_WAIT, read_frame(s, MAX_REQUEST))
                         .await
                         .map_err(|_| bad("download stalled"))??;
                     if tag != TAG_CREDIT {
@@ -601,7 +608,7 @@ fn chan_of(g: &mut Guard) -> Option<&mut Chan> {
     g.as_mut().map(|l| &mut l.ch)
 }
 
-fn lost(e: std::io::Error) -> StoreError {
+pub(super) fn lost(e: std::io::Error) -> StoreError {
     StoreError::Io(format!("lost the master ({})", e.kind()))
 }
 

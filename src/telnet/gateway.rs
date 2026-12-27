@@ -3215,8 +3215,7 @@ impl TelnetSession {
         };
         // Terminate the prompt line.  The user's terminal supplies
         // its own echo of `Y` (or its absence) — the gateway only
-        // emits a CRLF here so subsequent output starts cleanly,
-        // matching the convention used by `modem_apply_settings`.
+        // emits a CRLF here so subsequent output starts cleanly.
         self.send_line("").await?;
         if confirm != b'Y' && confirm != b'y' {
             return Ok(());

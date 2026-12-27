@@ -951,7 +951,7 @@
                         <tr><td><code>VER</code><br><span class="dim-text">also <code>VERSION</code></span></td><td>Emulator version and TPA size.</td></tr>
                         <tr><td><code>HELLO</code></td><td>BDOS print-string demo (function 9).</td></tr>
                         <tr><td><code>ECHO</code></td><td>Interactive console demo.</td></tr>
-                        <tr><td><em>batch</em><br><span class="dim-text"><code>$$$.SUB</code></span></td><td>While <code>A:$$$.SUB</code> exists the next command is taken from it instead of the keyboard and echoed as it runs; the file is consumed a record at a time and erased when done. Written by CP/M's own <code>SUBMIT.COM</code>. As on real CP/M&nbsp;2.2: an unrecognised command ends the batch, and batches only work from A: (SUBMIT writes to the current drive, the processor reads A:). CP/M&nbsp;3's conditionals/parameters and <code>XSUB</code> are not emulated.</td></tr>
+                        <tr><td><em>batch</em><br><span class="dim-text"><code>$$$.SUB</code></span></td><td>While <code>A:$$$.SUB</code> exists the next command is taken from it instead of the keyboard and echoed as it runs; the file is consumed a record at a time and erased when done. Written by CP/M's own <code>SUBMIT.COM</code>. As on real CP/M&nbsp;2.2: an unrecognised command ends the batch (so does <code>ESC</code> twice), and batches only work from A: (SUBMIT writes to the current drive, the processor reads A:). CP/M&nbsp;3's conditionals/parameters and <code>XSUB</code> are not emulated.</td></tr>
                         <tr><td><code>HELP</code><br><span class="dim-text">also <code>?</code></span></td><td>This command list.</td></tr>
                         <tr><td><code>EXIT</code><br><span class="dim-text">also <code>BYE</code>, <code>QUIT</code></span></td><td>Leave CP/M and return to the gateway menu. Pressing <strong>ESC twice</strong> at the prompt does the same; a single <code>ESC</code> just cancels the line you are typing.</td></tr>
                         <tr><td><em>name</em></td><td>Run <code>name.COM</code> from the drive. A drive prefix works (<code>B:PIP</code>); the extension is always forced to <code>COM</code>, as the real CCP does.</td></tr>
@@ -1180,12 +1180,17 @@ altairhd_cobol.dsk</code></pre>
                     <strong>If the disk it names is not there, the emulator runs</strong> &mdash;
                     deleting an image costs you the boot, not the whole CP/M feature &mdash; and
                     the gateway says so rather than leaving you to work it out. Every screen that
-                    shows the setting marks it <code>(missing)</code>,
-                    <code>(not bootable)</code> when the disk is there but carries no boot
-                    program, or <code>(invalid name)</code> when the value could never have named
+                    shows the setting marks it <code>(missing)</code>, or
+                    <code>(invalid name)</code> when the value could never have named
                     a disk at all, and the log records the fallback once per visit. The disk screens follow
                     suit: their rows go back to naming drives <code>A:</code>&ndash;<code>P:</code>
                     instead of the slots of a board nobody is going to get.
+                </p>
+                <p>
+                    <strong>A disk you name yourself is booted even if the lists leave it
+                    out.</strong> The setting is then marked <code>(may not boot)</code>, and a
+                    warning is shown before the disk starts. If the screen stays blank, press
+                    <strong>ESC twice</strong> to leave.
                 </p>
 
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">Which machine &mdash; where the disk finds its console</h3>
@@ -2187,7 +2192,7 @@ altairhd_cobol.dsk</code></pre>
                     <thead><tr><th>Fn (C)</th><th>Name</th><th>Notes</th></tr></thead>
                     <tbody>
                         <tr><td><code>0</code></td><td>System Reset</td><td>Warm boot &mdash; returns to the <code>A&gt;</code> prompt.</td></tr>
-                        <tr><td><code>1</code></td><td>Console Input</td><td>Blocking read, echoed.</td></tr>
+                        <tr><td><code>1</code></td><td>Console Input</td><td>Blocking read, echoed. A control key is returned but not echoed, except CR, LF, TAB and BS.</td></tr>
                         <tr><td><code>2</code></td><td>Console Output</td><td>Character in <code>E</code>.</td></tr>
                         <tr><td><code>3</code></td><td>Reader Input</td><td><code>AUX:</code> in &mdash; the virtual modem.</td></tr>
                         <tr><td><code>4</code></td><td>Punch Output</td><td><code>AUX:</code> out &mdash; the virtual modem.</td></tr>
@@ -2195,7 +2200,7 @@ altairhd_cobol.dsk</code></pre>
                         <tr><td><code>6</code></td><td>Direct Console I/O</td><td><code>E = 0xFF</code> returns a waiting key, or 0 at once; <code>0xFE</code> is status; anything else is written.</td></tr>
                         <tr><td><code>7</code> / <code>8</code></td><td>Get / Set IOBYTE</td><td>Backed by the page-zero IOBYTE.</td></tr>
                         <tr><td><code>9</code></td><td>Print String</td><td><code>$</code>-terminated string at <code>DE</code>.</td></tr>
-                        <tr><td><code>10</code></td><td>Read Console Buffer</td><td>Line input with editing.</td></tr>
+                        <tr><td><code>10</code></td><td>Read Console Buffer</td><td>Line input; BS and DEL erase. A control key shows as <code>^X</code>.</td></tr>
                         <tr><td><code>11</code></td><td>Console Status</td><td>Non-blocking &ldquo;is a key waiting&rdquo;.</td></tr>
                         <tr><td><code>12</code></td><td>Return Version</td><td><code>0x22</code> &mdash; CP/M 2.2.</td></tr>
                         <tr><td><code>32</code></td><td>Get / Set User</td><td><code>E = 0xFF</code> gets, otherwise sets.</td></tr>
@@ -2293,17 +2298,19 @@ altairhd_cobol.dsk</code></pre>
                         <tr><td><code>ATV</code><em>n</em></td><td>Word (<code>1</code>) or numeric (<code>0</code>) result codes.</td></tr>
                         <tr><td><code>ATX</code><em>n</em></td><td>Result-code level 0&ndash;4. Low levels collapse BUSY / NO ANSWER to NO CARRIER, as a modem without call-progress detection does.</td></tr>
                         <tr><td><code>ATI</code><em>n</em></td><td>Identify.</td></tr>
-                        <tr><td><code>ATZ</code></td><td>Reset to the saved profile &mdash; <em>this modem's</em> NVRAM, not the file, as a real modem does.</td></tr>
-                        <tr><td><code>ATS</code><em>r</em><code>=</code><em>n</em>, <code>ATS</code><em>r</em><code>?</code></td><td>Set / query S-register.</td></tr>
+                        <tr><td><code>ATZ</code></td><td>Reset to the saved profile &mdash; <em>this modem's</em> NVRAM, not the file, as a real modem does. Hangs up first.</td></tr>
+                        <tr><td><code>ATS</code><em>r</em><code>=</code><em>n</em>, <code>ATS</code><em>r</em><code>?</code></td><td>Set / query S-register, <code>S0</code>&ndash;<code>S27</code>. A register or value out of range answers <code>ERROR</code>.</td></tr>
                         <tr><td><code>AT&amp;C</code><em>n</em></td><td>DCD handling: 0 forces it on, 1 tracks carrier.</td></tr>
                         <tr><td><code>AT&amp;D</code><em>n</em></td><td>DTR handling &mdash; accepted, not modelled.</td></tr>
-                        <tr><td><code>AT&amp;F</code></td><td>Factory reset.</td></tr>
+                        <tr><td><code>AT&amp;F</code></td><td>Factory reset. Hangs up first.</td></tr>
                         <tr><td><code>AT&amp;W</code></td><td>Write the current settings to the <code>cpm_emu_*</code> keys.</td></tr>
                         <tr><td><code>+++</code></td><td>Escape to command mode. Guarded by an idle gap (S12) so a <code>+++</code> inside binary data is not mistaken for it.</td></tr>
                     </tbody>
                 </table>
 
-                <p>Commands chain left to right, so <code>ATE0Q0V1X4S0=1</code> works as one line.</p>
+                <p>Commands chain left to right, so <code>ATE0Q0V1X4S0=1</code> works as one line. <code>ATDL</code> (redial) and <code>ATDS</code><em>n</em> (stored numbers) are not available here and answer <code>ERROR</code>.</p>
+
+                <p>A connected call stays up when the program ends, as on a real modem. <code>ATH</code>, the far end, or leaving the emulator ends it.</p>
 
                 <h3 style="color: var(--cyan); margin: 22px 0 10px;">Dial targets</h3>
                 <table class="data-table">

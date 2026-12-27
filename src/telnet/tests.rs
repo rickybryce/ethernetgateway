@@ -6433,8 +6433,8 @@ fn test_non_serial_sessions_have_no_port_id() {
 }
 
 /// `TelnetSession::new_serial` stores the caller's port id so
-/// `modem_apply_settings` can scope the warn-+-revert flow to
-/// the OWN port only.  Pin the constructor's behavior so a future
+/// the port screen can tell the caller's OWN port, where nothing
+/// that needs a restart is offered.  Pin the constructor's behavior so a future
 /// edit can't silently drop the field initialization.
 #[test]
 fn test_telnet_session_new_serial_stores_port_id() {
@@ -7294,57 +7294,6 @@ fn test_find_prompt_fits_petscii() {
     );
 }
 
-// ─── Modem settings confirmation messages ───────────
-
-/// All modem_apply_settings prompt/status messages must fit PETSCII width.
-#[test]
-fn test_modem_apply_messages_fit_petscii() {
-    let messages = [
-        "  New settings will be applied.",
-        "  You have 60 seconds to adjust",
-        "  your terminal and type Y then",
-        "  Enter, or settings will revert.",
-        "  Settings confirmed.",
-        "  Press any key to continue.",
-        "  No response. Reverting settings.",
-    ];
-    for msg in &messages {
-        assert!(
-            msg.len() <= PETSCII_WIDTH,
-            "modem apply msg '{}' is {} chars, exceeds {}",
-            msg,
-            msg.len(),
-            PETSCII_WIDTH,
-        );
-    }
-}
-
-/// The countdown reminder must fit PETSCII width even with 2-digit seconds.
-#[test]
-fn test_modem_apply_countdown_fits_petscii() {
-    let reminder = format!("  Type Y+Enter to confirm. ({}s left)", 55);
-    assert!(
-        reminder.len() <= PETSCII_WIDTH,
-        "countdown '{}' is {} chars, exceeds {}",
-        reminder,
-        reminder.len(),
-        PETSCII_WIDTH,
-    );
-}
-
-/// Modem apply settings confirmation screen: blank + 4 warning lines +
-/// blank + (countdown reminders) + confirmation/revert.  The screen is
-/// not a full menu redraw so row count is not constrained to 22, but
-/// individual messages must fit width.
-#[test]
-fn test_modem_apply_settings_row_count() {
-    // Warning: blank + 4 lines + blank = 6.
-    // Worst case after: 12 countdown reminders (every 5s for 60s) + revert msg = 14.
-    // Total ≤ 20, well within 22.
-    let warning_rows = 6;
-    assert!(warning_rows <= 22);
-}
-
 // ─── Telnet option negotiation ───────────────────────
 
 /// **A terminal the client announced is believed**, whichever transport
@@ -7747,9 +7696,9 @@ async fn test_the_pager_leaves_no_more_prompt_behind() {
 /// with typed command lines, so the parser is in the path too.
 ///
 /// The positive controls (a case change by REN and MOVE, a free name by COPY)
-/// keep this from passing on a shell that refuses everything; the case-change
-/// pair runs only where the filesystem is case-sensitive, because macOS and
-/// Windows refuse that rename on their own.
+/// keep this from passing on a shell that refuses everything.  The case-change
+/// pair matters most on macOS and Windows, where the new spelling already
+/// opens the source and so looked taken.
 #[tokio::test]
 async fn test_shell_refuses_a_name_that_differs_only_in_case() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7772,7 +7721,6 @@ async fn test_shell_refuses_a_name_that_differs_only_in_case() {
     std::fs::write(root.join("backup.txt"), b"old backup").unwrap();
     std::fs::write(root.join("readme.txt"), b"readme").unwrap();
     std::fs::write(root.join("into").join("README.TXT"), b"already here").unwrap();
-    let case_sensitive = !root.join("BACKUP.TXT").exists();
 
     async fn shell(input: &str) -> String {
         let (mut session, peer) = make_test_session_with_peer(TerminalType::Ansi);
@@ -7807,13 +7755,9 @@ async fn test_shell_refuses_a_name_that_differs_only_in_case() {
     let into = names(&root.join("into"));
     // Controls.
     let fresh = shell("COPY NEW.TXT readme.txt").await;
-    let (recase_ren, recase_mv, after_recase) = if case_sensitive {
-        let r = shell("REN README.TXT=readme.txt").await;
-        let m = shell("MOVE Readme.Txt README.TXT").await;
-        (r, m, names(&root))
-    } else {
-        (String::new(), String::new(), Vec::new())
-    };
+    let recase_ren = shell("REN README.TXT=readme.txt").await;
+    let recase_mv = shell("MOVE Readme.Txt README.TXT").await;
+    let after_recase = names(&root);
     let _ = std::fs::remove_dir_all(&base);
 
     assert!(copy.contains("Destination exists."), "COPY: {copy:?}");
@@ -7826,19 +7770,17 @@ async fn test_shell_refuses_a_name_that_differs_only_in_case() {
         "a case-variant duplicate was created beside the originals",
     );
     // backup.txt is copied; readme.txt is skipped beside README.TXT.
-    assert!(wild.contains("1 copied."), "wildcard COPY: {wild:?}");
+    assert!(wild.contains("1 copied, 1 skipped."), "wildcard COPY: {wild:?}");
     assert_eq!(into, ["README.TXT", "backup.txt"], "wildcard COPY made a case duplicate");
 
     assert!(fresh.contains("Copied."), "COPY to a free name must still work: {fresh:?}");
-    if case_sensitive {
-        assert!(recase_ren.contains("Renamed."), "REN must still change case: {recase_ren:?}");
-        assert!(recase_mv.contains("Moved."), "MOVE must still change case: {recase_mv:?}");
-        assert!(
-            after_recase.contains(&"Readme.Txt".to_string())
-                && !after_recase.iter().any(|n| n == "README.TXT" || n == "readme.txt"),
-            "case changes did not land: {after_recase:?}",
-        );
-    }
+    assert!(recase_ren.contains("Renamed."), "REN must still change case: {recase_ren:?}");
+    assert!(recase_mv.contains("Moved."), "MOVE must still change case: {recase_mv:?}");
+    assert!(
+        after_recase.contains(&"Readme.Txt".to_string())
+            && !after_recase.iter().any(|n| n == "README.TXT" || n == "readme.txt"),
+        "case changes did not land: {after_recase:?}",
+    );
 }
 
 #[tokio::test]
@@ -10356,6 +10298,35 @@ async fn test_wont_without_prior_do_is_silent() {
     );
 }
 
+/// **An option the client turned off can be turned on again.**  The record
+/// stayed "on" after a WONT or DONT, so the next WILL or DO was taken for an
+/// acknowledgement and got no answer: a client that toggled NAWS stopped
+/// sending its window size.  Repeats of what is agreed stay unanswered.
+#[tokio::test]
+async fn test_an_option_turned_off_can_be_turned_on_again() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut session, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+    session.neg_sent_do[OPT_NAWS as usize] = true;
+    session.neg_sent_do[OPT_SGA as usize] = true;
+    session.neg_sent_will[OPT_ECHO as usize] = true;
+    let mut want = Vec::new();
+    for (off, on, off_reply, on_reply, opt) in [
+        (WONT, WILL, DONT, DO, OPT_NAWS),
+        (WONT, WILL, DONT, DO, OPT_SGA),
+        (DONT, DO, WONT, WILL, OPT_ECHO),
+    ] {
+        // Off, off again, on, on again: one answer to each change.
+        peer.write_all(&[IAC, off, opt, IAC, off, opt, IAC, on, opt, IAC, on, opt]).await.unwrap();
+        want.extend_from_slice(&[IAC, off_reply, opt, IAC, on_reply, opt]);
+    }
+    peer.write_all(b"Z").await.unwrap();
+    assert_eq!(session.session_read_byte().await.unwrap(), Some(b'Z'));
+    drop(session);
+    let mut out = Vec::new();
+    peer.read_to_end(&mut out).await.unwrap();
+    assert_eq!(out, want);
+}
+
 #[tokio::test]
 async fn test_do_echo_is_ack_when_we_willed_echo() {
     // Peer's DO ECHO is an acknowledgement of our WILL ECHO — no reply.
@@ -10793,6 +10764,12 @@ async fn test_the_gateway_shell_does_not_follow_a_symlink() {
     let era = shell(async |s| s.cpm_era("LINK.TXT").await.unwrap()).await;
     let ren = shell(async |s| s.cpm_ren("MOVED.TXT", "LINK.TXT").await.unwrap()).await;
     let through = shell(async |s| s.cpm_era("DIRLINK/TARGET.TXT").await.unwrap()).await;
+    let mut entered = String::new();
+    let cd = shell(async |s| {
+        s.cpm_cd(Some("DIRLINK")).await.unwrap();
+        entered = s.transfer_subdir.clone();
+    })
+    .await;
     let target_kept = std::fs::read(base.join("REAL").join("TARGET.TXT")).ok();
     let moved = base.join("MOVED.TXT").exists();
     let _ = std::fs::remove_dir_all(&base);
@@ -10801,6 +10778,97 @@ async fn test_the_gateway_shell_does_not_follow_a_symlink() {
     assert!(!moved, "REN moved the link's target: {ren}");
     assert!(era.contains("File not found"), "{era}");
     assert!(through.contains("No such directory"), "{through}");
+    // Entered, every command in it then answered "No such directory.".
+    assert!(cd.contains("No such directory") && entered.is_empty(), "CD entered a link: {entered:?} {cd}");
+}
+
+/// The Gateway Shell over real files, one typed command per session: the
+/// text files TYPE must show, what a wildcard COPY left behind, the CP/M
+/// folders RMDIR keeps, a name an FTP upload is on its way to, and a current
+/// folder that has gone.
+#[tokio::test]
+async fn test_gateway_shell_commands_over_real_files() {
+    use crate::ftp::store::{LocalStore, WriteMode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    struct TransferDirGuard(String);
+    impl Drop for TransferDirGuard {
+        fn drop(&mut self) {
+            config::update_config_value("transfer_dir", &self.0);
+        }
+    }
+    let _dir_guard = TransferDirGuard(config::get_config().transfer_dir);
+    let base = std::env::temp_dir().join(format!("egw_shell_files_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    for dir in ["INTO", "PLAIN", "CPM/B"] {
+        std::fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    config::update_config_value("transfer_dir", &base.to_string_lossy());
+
+    async fn shell(subdir: &str, input: &str) -> String {
+        let (mut session, peer) = make_test_session_with_peer(TerminalType::Ansi);
+        session.transfer_subdir = subdir.to_string();
+        let (mut pr, mut pw) = tokio::io::split(peer);
+        pw.write_all(format!("{input}\rEXIT\r").as_bytes()).await.unwrap();
+        let run = async move {
+            session.cpm_shell().await.unwrap();
+        };
+        let mut out = Vec::new();
+        let read = pr.read_to_end(&mut out);
+        let (_, r) = tokio::join!(run, read);
+        r.unwrap();
+        String::from_utf8_lossy(&out).to_string()
+    }
+
+    // A short CP/M note: one 128-byte record, over half of it ^Z.
+    let mut note = b"A short note.".to_vec();
+    note.resize(128, 0x1A);
+    std::fs::write(base.join("NOTE.TXT"), &note).unwrap();
+    let out = shell("", "TYPE NOTE.TXT").await;
+    assert!(out.contains("A short note."), "^Z padding made a text file binary: {out:?}");
+
+    // A Commodore ends a line with CR alone.
+    std::fs::write(base.join("C64.TXT"), b"LINE ONE\rLINE TWO\r").unwrap();
+    let out = shell("", "TYPE C64.TXT").await;
+    assert!(out.contains("LINE ONE") && out.contains("LINE TWO"), "{out:?}");
+    assert!(!out.contains("LINE ONELINE TWO"), "the line ends were dropped: {out:?}");
+
+    // One file fits the copy limit and one does not.
+    std::fs::write(base.join("SMALL.DSK"), b"small").unwrap();
+    std::fs::File::create(base.join("BIG.DSK")).unwrap().set_len(9 * 1024 * 1024).unwrap();
+    let out = shell("", "COPY INTO/ *.DSK").await;
+    assert!(out.contains("1 copied, 1 skipped."), "the file left behind is not mentioned: {out:?}");
+
+    let out = shell("", "RMDIR CPM/B").await;
+    assert!(out.contains("Used by the CP/M emulator.") && base.join("CPM/B").is_dir(), "{out:?}");
+    let out = shell("", "RMDIR PLAIN").await;
+    assert!(out.contains("Directory removed."), "an ordinary folder must still go: {out:?}");
+
+    // An upload to a new name: nothing is on disk under it yet, and when it
+    // finishes it replaces whatever is.
+    let upload = LocalStore.begin_write("/UP.DAT", WriteMode::Replace).await.unwrap();
+    for cmd in ["COPY UP.DAT SMALL.DSK", "MOVE UP.DAT SMALL.DSK", "REN UP.DAT=SMALL.DSK"] {
+        let out = shell("", cmd).await;
+        assert!(out.contains("Being uploaded by FTP."), "{cmd}: {out:?}");
+        assert!(base.join("SMALL.DSK").exists() && !base.join("UP.DAT").exists(), "{cmd} took the name");
+    }
+    drop(upload);
+    // And a file being added to in place.
+    let append = LocalStore.begin_write("/SMALL.DSK", WriteMode::Append).await.unwrap();
+    let out = shell("", "ERA SMALL.DSK").await;
+    assert!(out.contains("Being uploaded by FTP.") && base.join("SMALL.DSK").exists(), "{out:?}");
+    drop(append);
+    let out = shell("", "MOVE UP.DAT SMALL.DSK").await;
+    assert!(out.contains("Moved."), "the name is free once the upload has gone: {out:?}");
+
+    // The folder this session was in has been removed, or is a file now.
+    for gone in ["GONE", "NOTE.TXT"] {
+        let out = shell(gone, "PWD").await;
+        assert!(!out.contains(&format!("A:/{gone}")), "still in {gone}: {out:?}");
+    }
+    assert!(!base.join("GONE").exists(), "the removed folder was made again");
+    let _ = std::fs::remove_dir_all(&base);
 }
 
 /// `numbered_received_name` implements the DOS/CP-M-Kermit 8.3 collision
@@ -11392,6 +11460,20 @@ async fn test_the_shell_will_not_erase_or_move_a_disk_in_use() {
     assert!(disk.exists(), "a wildcard ERA erased a booted disk: {wild}");
     assert!(!base.join("SPARE.DSK").exists(), "the free file should have gone: {wild}");
     assert!(wild.contains("1 erased, 1 in use."), "the summary hid the kept disk: {wild}");
+
+    // A file that could not be erased is counted too.  Not as root, which a
+    // read-only folder does not stop.
+    #[cfg(unix)]
+    if config::current_owner_identity().0 != Some(0) {
+        use std::os::unix::fs::PermissionsExt;
+        let fixed = base.join("FIXED");
+        std::fs::create_dir_all(&fixed).unwrap();
+        std::fs::write(fixed.join("KEEP.TMP"), b"keep").unwrap();
+        std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let out = run("ERA FIXED/*.TMP").await;
+        std::fs::set_permissions(&fixed, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(out.contains("0 erased, 1 failed."), "the summary hid the file that stayed: {out}");
+    }
 
     // And once the boot ends, the disk is an ordinary file again.
     crate::cpm::image::registry::release_booted_image(&key);
@@ -12519,6 +12601,75 @@ async fn test_a_cr_lf_enter_is_one_keypress() {
         b'\r',
         "the second Enter was swallowed"
     );
+}
+
+/// **An arrow or function key is one keypress too.**  Its ESC answered "Press
+/// any key" and the bytes behind it went to the next screen as keys: F3 there
+/// was `O`, then `R`.  It counts as an ordinary key, so Down turns a help page
+/// instead of closing the help; a lone ESC is still ESC.
+#[tokio::test]
+async fn test_an_arrow_or_function_key_is_one_keypress() {
+    let (mut session, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+    use tokio::io::AsyncWriteExt;
+    let wait = std::time::Duration::from_secs(5);
+
+    for key in [&b"\x1b[B"[..], &b"\x1bOR"[..], &b"\x1b[5~"[..]] {
+        peer.write_all(key).await.unwrap();
+        let got = tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap();
+        assert_eq!(got, b' ', "{key:?} was not taken as a plain key");
+        peer.write_all(key).await.unwrap();
+        tokio::time::timeout(wait, session.wait_for_key()).await.unwrap().unwrap();
+        peer.write_all(b"z").await.unwrap();
+        let next = tokio::time::timeout(wait, session.session_read_byte()).await.unwrap().unwrap();
+        assert_eq!(next, Some(b'z'), "the tail of {key:?} was left for the next screen");
+    }
+    peer.write_all(b"\x1b").await.unwrap();
+    assert_eq!(tokio::time::timeout(wait, session.wait_for_key_returning()).await.unwrap().unwrap(), 0x1B);
+}
+
+/// **The rest of an over-long paste goes with the line it belonged to.**  Its
+/// next character dismissed "Input too long" and the others were menu keys to
+/// the screen that followed.
+#[tokio::test]
+async fn test_the_tail_of_an_overlong_line_is_not_left_as_keys() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut session, peer) = make_test_session_with_peer(TerminalType::Ansi);
+    let (mut rd, mut wr) = tokio::io::split(peer);
+    let (asked_tx, asked) = tokio::sync::oneshot::channel::<()>();
+    let reader = tokio::spawn(async move {
+        let mut asked_tx = Some(asked_tx);
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(n) = rd.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&buf[..n]);
+            if seen.windows(13).any(|w| w == b"Press any key")
+                && let Some(tx) = asked_tx.take()
+            {
+                let _ = tx.send(());
+            }
+        }
+    });
+    let writer = tokio::spawn(async move {
+        let mut paste = vec![b'a'; MAX_INPUT_LENGTH + 1];
+        paste.extend_from_slice(b"cmex");
+        wr.write_all(&paste).await.unwrap();
+        asked.await.unwrap();
+        // One key for the message, one for the next screen.
+        wr.write_all(b"kZ").await.unwrap();
+        wr
+    });
+    let wait = std::time::Duration::from_secs(20);
+    let line = tokio::time::timeout(wait, session.get_line_input()).await.expect("the prompt never ended").unwrap();
+    assert_eq!(line, None, "an over-long line is refused");
+    let next = tokio::time::timeout(wait, session.session_read_byte()).await.unwrap().unwrap();
+    assert_eq!(next, Some(b'Z'), "the rest of the paste reached the next screen");
+    let wr = writer.await.unwrap();
+    drop(session);
+    drop(wr);
+    reader.await.unwrap();
 }
 
 /// The menu drawn after a transfer must not act on the protocol's leftovers.
@@ -14407,6 +14558,40 @@ fn test_a_session_probes_for_elevation_only_once() {
     );
 }
 
+/// **A command run without a password and refused leads to the password
+/// question, not to a dropped session.**
+///
+/// `sudo -l` can answer without a password while the command itself needs one
+/// (`listpw`), and probing again gives the same answer -- so the memo must be
+/// replaced, for that action only.  The page itself can't be driven (it would
+/// call the real `sudo`), so its branch is read from the source, bounded to
+/// that match arm.
+#[cfg(unix)]
+#[test]
+fn test_a_refused_quiet_command_asks_for_a_password_next_time() {
+    use crate::telnet::power::{Elevate, PowerAction};
+
+    let session = make_test_session(TerminalType::Ansi);
+    session.power_elevation.lock().unwrap().extend([
+        (PowerAction::Shutdown, Elevate::SudoQuiet),
+        (PowerAction::Restart, Elevate::SudoQuiet),
+    ]);
+    session.quiet_elevation_refused(PowerAction::Restart);
+    assert_eq!(session.remembered_elevation(PowerAction::Restart), Some(Elevate::SudoPassword));
+    assert_eq!(session.remembered_elevation(PowerAction::Shutdown), Some(Elevate::SudoQuiet));
+
+    let src = include_str!("power.rs").replace('\r', "");
+    let start = src.find("async fn power_action(").expect("power_action renamed");
+    let body = &src[start..start + src[start..].find("\n    }\n").expect("its end")];
+    let arm = body
+        .find("Ok(o) if elev == Elevate::SudoQuiet && o.status.code().is_some() =>")
+        .expect("a refused quiet command has no branch of its own");
+    let arm = &body[arm..arm + body[arm..].find("\n            }\n").expect("the arm's end")];
+    assert!(arm.contains("self.quiet_elevation_refused(action)"), "the wrong answer is kept");
+    assert!(arm.contains("show_error_lines("), "the refusal is not shown");
+    assert!(arm.contains("return Ok(true)"), "the session is dropped although the computer stays up");
+}
+
 /// **The gate must agree with the probe about whether this can work.**
 ///
 /// `available()` decided on `no_new_privs` alone, while
@@ -16016,11 +16201,12 @@ fn test_each_serial_help_page_explains_exactly_its_screens_keys() {
 fn test_the_port_settings_hint_names_exactly_the_keys_each_mode_answers() {
     let expected: &[(&str, bool, &str)] = &[
         ("modem", false, "abcdefghipqstx"),
-        ("modem", true, "abcdefghpqsx"),
+        // The caller's own port: nothing that restarts it.
+        ("modem", true, "adghq"),
         ("console", false, "befhkpqst"),
-        ("console", true, "befhkpqs"),
+        ("console", true, "hq"),
         ("kermit", false, "befhpqst"),
-        ("kermit", true, "befhpqs"),
+        ("kermit", true, "hq"),
         // A hand-edited mode is a raw wire, as the screen draws it.
         ("bogus", false, "befhpqst"),
     ];
@@ -16053,12 +16239,12 @@ fn test_the_port_settings_hint_names_exactly_the_keys_each_mode_answers() {
     );
 }
 
-/// **The revert undoes everything the change test counts as a change.**  A
-/// caller on their own port who changes any field `modem_apply_settings`
-/// compares is asked for Y+Enter, and without it is told "Reverting settings"
-/// -- which `petscii_translate` and `drive_carrier` were not: both stayed
-/// changed, in the file and on the wire.  Each field compared there must be
-/// written back by `revert_serial_config`, under its own key.
+/// **The revert undoes everything the change test counts as a change.**  A "no"
+/// to the restart says "Changes undone", which `petscii_translate` and
+/// `drive_carrier` once were not.  Each field `modem_apply_settings` compares
+/// must be written back by `revert_serial_config`, under its own key -- and
+/// carried by `keep_outside_changes`, or a change to it made elsewhere is
+/// taken for this operator's.
 #[test]
 fn test_the_serial_revert_restores_every_field_the_change_test_compares() {
     let src = include_str!("serial_ui.rs").replace("\r\n", "\n");
@@ -16081,6 +16267,8 @@ fn test_the_serial_revert_restores_every_field_the_change_test_compares() {
         rest[..rest.find("\n}\n").expect("its end")].to_string()
     };
     let revert = body_of("async fn revert_serial_config(");
+    let kept = &src[src.find("    keep!(").expect("the outside-change list") + "    keep!(".len()..];
+    let kept: Vec<&str> = kept[..kept.find(");").expect("its end")].split(", ").collect();
     let mut fields = Vec::new();
     for (i, _) in apply.match_indices("new.") {
         let field: String = apply[i + "new.".len()..]
@@ -16101,6 +16289,7 @@ fn test_the_serial_revert_restores_every_field_the_change_test_compares() {
             revert.contains(&format!("port.{field}")),
             "`{field}` has a key in the revert but no value written to it",
         );
+        assert!(kept.contains(&field.as_str()), "`{field}` changed elsewhere is taken for this screen's own change");
     }
 }
 
@@ -16594,10 +16783,14 @@ fn test_another_ports_restart_asks_and_a_no_reverts() {
     let src = include_str!("serial_ui.rs").replace("\r\n", "\n");
     let start = src.find("async fn modem_apply_settings(").expect("modem_apply_settings");
     let body = &src[start..start + src[start..].find("\n    pub(in crate::telnet) ").expect("next fn")];
-    let other = &body[body.find("if !editing_own_port {").expect("the other-port path")..];
-    let other = &other[..other.find("\n        }\n").expect("its end")];
+    // Past the caller's own port, which returns without a restart.
+    let own = body
+        .find("if self.is_serial && self.serial_port_id == Some(id) {\n            return Ok(());\n        }")
+        .expect("the caller's own port is restarted under them");
+    assert!(!body[..own].contains("restart_serial("), "a restart comes before the own-port check");
+    let other = &body[own..];
     let ask = other
-        .find("if crate::serial::port_session_live(id)\n                && !matches!(self.confirm_port_restart(id, \"these settings\", false).await, Ok(true))")
+        .find("if crate::serial::port_session_live(id)\n            && !matches!(self.confirm_port_restart(id, \"these settings\", false).await, Ok(true))")
         .expect("the other-port restart no longer asks, or a lost answer skips the revert");
     let revert = other.find("Self::revert_serial_config(id, original_cfg).await;").expect("a no reverts");
     let restart = other.find("crate::serial::restart_serial(id);").expect("a yes restarts");
@@ -16605,6 +16798,124 @@ fn test_another_ports_restart_asks_and_a_no_reverts() {
     let declined = &other[revert..restart];
     assert!(declined.contains("return Ok(());"), "a no falls through to the restart");
     assert!(!declined.contains("?;"), "an I/O error after the revert skips its own return");
+}
+
+/// **On the port a caller is dialled in on, only settings that need no restart
+/// can be changed.**  The others were taken, and the restart that applied them
+/// hung up the call before it could be confirmed, so they were put back.  Each
+/// restart key is tried through the screen on a C64: none changes the port or
+/// restarts it, the screen says why they are missing, and G still works.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // a test serializer, held for the whole test
+async fn test_a_callers_own_port_takes_only_changes_that_need_no_restart() {
+    use crate::config::{serial_key, SerialPortId};
+    let _cfg = crate::config::CONFIG_TEST_LOCK.lock().await;
+    let _g = crate::serial::lock_global_state();
+    let id = SerialPortId::A;
+    let _restore = PortConfigRestore::set(
+        id,
+        &[("enabled", "true"), ("mode", "modem"), ("port", "/dev/egw-test-no-such-port"), ("baud", "9600")],
+    );
+    let gw_key = serial_key(id, "gateway_petscii");
+    let gw_before = crate::config::get_config().port(id).gateway_petscii.clone();
+    crate::config::update_config_value(&gw_key, "default");
+    let before = crate::config::get_config().port(id).clone();
+    crate::serial::take_restart_request(id);
+
+    // Each key, then a key to dismiss the hint it gets; then G and Q.
+    let frames = petscii_frames(b"e b s p f x c t i k gq", |mut sess| async move {
+        sess.is_serial = true;
+        sess.serial_port_id = Some(id);
+        sess.modem_settings(id).await.unwrap();
+        sess
+    })
+    .await;
+    let after = crate::config::get_config().port(id).clone();
+    let restarted = crate::serial::take_restart_request(id);
+    crate::config::update_config_value(&gw_key, &gw_before);
+
+    assert_ne!(after.gateway_petscii, before.gateway_petscii, "G needs no restart and was refused");
+    let mut want = before;
+    want.gateway_petscii = after.gateway_petscii.clone();
+    assert_eq!(after, want, "a setting that needs a restart was changed");
+    assert!(!restarted, "the caller's own port was restarted");
+    let first = frames[0].join("\n").to_ascii_lowercase();
+    for line in TelnetSession::own_port_note_lines() {
+        assert!(first.contains(&line.to_ascii_lowercase()), "missing {line:?}:\n{first}");
+    }
+}
+
+/// **A change saved elsewhere while a port screen waits is not that screen's to
+/// apply.**  `AT+PETSCII` on the line or a Save on the web page looked like a
+/// pending change of the operator's own, so Q restarted the port for it -- or,
+/// with a caller on it, asked, and a "no" put the old value back in the file.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // test serializers, held for the whole test
+async fn test_a_change_made_elsewhere_is_not_applied_by_the_port_screen() {
+    use crate::config::{serial_key, SerialPortId};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _cfg = crate::config::CONFIG_TEST_LOCK.lock().await;
+    let _g = crate::serial::lock_global_state();
+    let _relay = crate::relay::key_auth_test_lock();
+    let id = SerialPortId::B;
+    let _restore = PortConfigRestore::set(
+        id,
+        &[("enabled", "true"), ("mode", "modem"), ("port", "/dev/egw-test-no-such-port"), ("baud", "9600")],
+    );
+    crate::serial::take_restart_request(id);
+
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ascii);
+    sess.color_enabled = false;
+    let (mut rd, mut wr) = tokio::io::split(peer);
+    let driver = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut changed = false;
+        while let Ok(n) = rd.read(&mut buf).await {
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&buf[..n]);
+            // The screen is drawn and waiting for a key.
+            if !changed && seen.ends_with(b"gateway/modem-b> ") {
+                changed = true;
+                crate::config::update_config_value(&serial_key(id, "baud"), "19200");
+                wr.write_all(b"q").await.unwrap();
+            }
+        }
+        changed
+    });
+    let left = tokio::time::timeout(std::time::Duration::from_secs(10), sess.modem_settings(id)).await;
+    let restarted = crate::serial::take_restart_request(id);
+    let baud = crate::config::get_config().port(id).baud;
+    drop(sess);
+    let changed = driver.await.unwrap();
+
+    left.expect("the screen never left on Q").unwrap();
+    assert!(changed, "the change was never made");
+    assert!(!restarted, "the port was restarted for a change this screen did not make");
+    assert_eq!(baud, 19200, "the other change was undone");
+}
+
+/// **A number typed with a leading `#` is stored without it.**  The line would
+/// be a comment in `dialup.conf`: "Mapping saved", then never listed or
+/// dialled, while an older mapping with the same digits had been removed for
+/// it.  The file is a fixed path no test may write, so the second half reads
+/// the function.
+#[test]
+fn test_a_dialup_number_is_never_stored_as_a_comment() {
+    use crate::telnet::serial_ui::dialup_number_to_store as store;
+    assert_eq!(store("#5551234"), "5551234");
+    assert_eq!(store("# #555-1234"), "555-1234");
+    assert_eq!(store("*70 5551234#1"), "*70 5551234#1", "only a leading # goes");
+    assert_eq!(store("5551234"), "5551234");
+
+    let src = include_str!("serial_ui.rs").replace("\r\n", "\n");
+    let start = src.find("async fn dialup_add_entry(").expect("the fn");
+    let body = &src[start..start + src[start..].find("\n    }\n").expect("its end")];
+    let strip = body.find("let number = dialup_number_to_store(&number).to_string();").expect("the number is stored as typed");
+    let push = body.find("entries.push(config::DialupEntry {").expect("the entry is added");
+    assert!(strip < push);
 }
 
 /// The restart warning fits a C64 for both ports.
@@ -16718,13 +17029,18 @@ fn test_the_port_settings_arms_are_gated_only_by_the_key_set() {
     // every check above would still pass, because `g` is in the modem set.
     // The arms never ask the set about one key (they are gated by `accepted`),
     // so a `keys.contains(&'g')` can only be the draw site's condition.
-    let always: Vec<char> = "befhpqs".chars().collect();
+    let always: Vec<char> = "hq".chars().collect();
     // Counted, not merely found: `K` is drawn at two sites (its value row and
-    // beside `F`), and a presence check would let either go back to
+    // beside `F`), `G` at two (beside `S`, or alone on the caller's own port)
+    // with a third for the blank line above it there, and a presence check would let either go back to
     // `console_mode` while the other kept the test green.
     for k in all.iter().filter(|k| !always.contains(k)) {
         let cond = format!("keys.contains(&'{k}')");
-        let sites = if *k == 'k' { 2 } else { 1 };
+        let sites = match k {
+            'k' => 2,
+            'g' => 3,
+            _ => 1,
+        };
         assert_eq!(body.matches(&cond).count(), sites, "{k} is drawn without asking the key set ({cond})");
     }
     // At the start of a line: `} else if console_mode {` picks the title,
@@ -19150,15 +19466,20 @@ fn test_an_empty_add_ons_page_is_still_offered_with_check() {
 fn test_every_delete_and_rename_asks_the_cpm_guard() {
     let transfer = include_str!("transfer.rs").replace('\r', "");
     let menu = fn_body(&transfer, "async fn file_transfer_delete(", "    ");
-    let guard = menu.find("outside_change_refusal(").expect("the menu Delete does not ask the guard");
-    assert!(guard < menu.find("remove_file(").expect("the delete"), "asked after deleting");
+    // Before the question and again after it, and with the shell's rule, which
+    // adds a name an FTP upload is writing.
+    let act = menu.find("remove_file(").expect("the delete");
+    assert_eq!(menu[..act].matches("Self::file_change_refusal(").count(), 2, "the menu Delete does not ask the guard twice");
 
     let kermit = include_str!("../kermit.rs").replace('\r', "");
     for (sig, act) in [("async fn delete(&mut self, seq: u8", "remove_file("), ("async fn rename(&mut self, seq: u8", "tokio::fs::rename(")] {
         let body = fn_body(&kermit, sig, "    ");
-        let guard = body.find("outside_change_refusal(").unwrap_or_else(|| panic!("{sig} does not ask the guard"));
+        let guard = body.find("Self::change_refusal(").unwrap_or_else(|| panic!("{sig} does not ask the guard"));
         assert!(guard < body.find(act).expect("the act"), "{sig} asks after acting");
     }
+    let rule = fn_body(&kermit, "fn change_refusal(", "    ");
+    assert!(rule.contains("outside_change_refusal(path)"), "the server's rule leaves out the CP/M guard");
+    assert!(rule.contains("is_being_written(path)"), "the server's rule leaves out FTP uploads");
 }
 
 /// **The master refuses `ftp-store` before accepting the channel**, for every

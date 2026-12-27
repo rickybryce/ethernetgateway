@@ -1564,9 +1564,9 @@ impl TelnetSession {
     /// refuse precisely the disk this exists to reach.  It does check the file
     /// is *there*: a typo stored silently is indistinguishable from a disk that
     /// will not start, and the operator would be debugging the wrong thing.
-    /// Once set, the settings row marks it with `boot_setting_mark` like any
-    /// other — `(not bootable)` if that is what it is, which is information
-    /// rather than a refusal.
+    /// A disk the list withholds is booted all the same; this screen and the
+    /// boot session say it may not start, and the settings row marks it
+    /// `(may not boot)`.
     async fn cpm_name_a_boot_disk(&mut self) -> Result<(), std::io::Error> {
         let width = if self.terminal_type == TerminalType::Petscii { 36 } else { 70 };
         self.clear_screen().await?;
@@ -1578,8 +1578,8 @@ impl TelnetSession {
         for line in [
             "The filename of a disk in the",
             "images folder, exactly as it is",
-            "spelled. It is taken as typed --",
-            "nothing here checks that it boots.",
+            "spelled. It is booted even if it is",
+            "not known to start here.",
         ] {
             self.send_line(&format!("  {}", self.dim(&truncate_to_width(line, width)))).await?;
         }
@@ -1633,6 +1633,11 @@ impl TelnetSession {
         })
         .await
         .ok();
+        if matches!(Self::boot_target_off_runtime().await, crate::cpm::boot::BootTarget::Withheld(_)) {
+            self.send_line("").await?;
+            self.send_line(&format!("  {}", self.amber("This disk is not known to boot here."))).await?;
+            self.send_line(&format!("  {}", self.amber("It will be tried. ESC twice leaves."))).await?;
+        }
         self.other_saved_notice(&format!("CP/M now runs {name}")).await?;
         Ok(())
     }
@@ -5748,7 +5753,7 @@ impl TelnetSession {
                 }
                 "u" => {
                     self.kermit_toggle_bool(
-                        "Resume partial uploads",
+                        "Resume partial files",
                         "kermit_resume_partial",
                         cfg.kermit_resume_partial,
                     )
@@ -5899,14 +5904,14 @@ impl TelnetSession {
                 "  L/S/T/A/E/I  toggles",
                 "  8  cycle 8-bit quote mode",
                 "  F  locking-shift toggle",
-                "  U  resume partial uploads",
+                "  U  resume partial files",
                 "  D  resume max age (hours)",
                 "  K  ATDT KERMIT toggle",
                 "     (bypasses security)",
                 "",
-                "  Streaming auto-degrades to",
-                "  sliding/stop-and-wait when",
-                "  the peer can't do it.",
+                "  Streaming works only between",
+                "  two gateways; other Kermits",
+                "  use sliding windows.",
             ]
         } else {
             &[
@@ -5933,8 +5938,8 @@ impl TelnetSession {
                 "  F  Locking-shift (SO/SI) capability for",
                 "     8-bit data over 7-bit links",
                 "",
-                "  U  Resume partial uploads (disposition R):",
-                "     append to a matching on-disk partial",
+                "  U  Resume partial files, when the sender",
+                "     asks: add to the part already on disk",
                 "  D  Resume max age in hours: ignore on-disk",
                 "     partials older than this when resuming",
                 "  K  Allow ATDT KERMIT from either serial",
@@ -5942,7 +5947,7 @@ impl TelnetSession {
                 "     auth gate; prompts for explicit Y/N",
                 "     before enabling)",
                 "",
-                "  Streaming requires a reliable transport.",
+                "  Streaming works only between two gateways.",
                 "  Disable when bridging to flaky serial.",
             ]
         }

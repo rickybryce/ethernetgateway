@@ -113,9 +113,30 @@ fn writing() -> &'static Mutex<HashSet<PathBuf>> {
 
 /// By identity (`same_host_file`), so a session spelling the file in another
 /// case on a case-insensitive disk still sees the claim.
-fn is_being_written(p: &Path) -> bool {
+pub(crate) fn is_being_written(p: &Path) -> bool {
     let held: Vec<PathBuf> = writing().lock().unwrap_or_else(|e| e.into_inner()).iter().cloned().collect();
     held.iter().any(|k| crate::cpm::same_host_file(k, p))
+}
+
+/// Whether an upload is running into the folder `dir` or one below it.  Its
+/// finish renames by path, so moving the folder meanwhile loses the upload.
+pub(crate) fn is_folder_being_written(dir: &Path) -> bool {
+    // Claims are canonical (or a canonical folder and a new name).
+    let Ok(real) = dir.canonicalize() else { return false };
+    writing().lock().unwrap_or_else(|e| e.into_inner()).iter().any(|k| k.starts_with(&real))
+}
+
+/// Whether a disk that is mounted on a CP/M drive, or running in a booted
+/// machine, really lives in `dir` or below it.
+pub(crate) fn holds_a_disk_in_use(dir: &Path) -> bool {
+    let Ok(real) = dir.canonicalize() else { return false };
+    if crate::cpm::image::registry::is_any_booted_under(&real) {
+        return true;
+    }
+    crate::cpm::image::registry::all()
+        .iter()
+        .flatten()
+        .any(|m| m.path.canonicalize().is_ok_and(|p| p.starts_with(&real)))
 }
 
 /// A claim in [`writing`], released when dropped -- however the upload ends.
@@ -142,10 +163,14 @@ impl Drop for WriteClaim {
 /// An upload in progress.  [`Upload::finish`] puts it in place; dropping it
 /// unfinished (an error, ABOR, a lost connection, a restart) removes a
 /// `Replace` upload's temporary file, so a broken transfer never leaves half a
-/// file under the real name -- or a stray temp beside it.
+/// file under the real name -- or a stray temp beside it.  A `New` upload
+/// (STOU) is removed too: the client did not choose its name, and each retry
+/// would leave another.
 pub struct Upload {
     pub file: tokio::fs::File,
     temp: Option<PathBuf>,
+    /// A `New` upload not yet saved: `target` is ours to remove.
+    unsaved_new: bool,
     /// STOR after REST, written in place: the file ends where the upload
     /// ends.  A restart says "the file continues from here"; a shorter upload
     /// from below the old end must not leave the old file's tail behind it.
@@ -173,7 +198,10 @@ impl Upload {
             self.file.set_len(end).await.map_err(io_err)?;
         }
         self.file.sync_all().await.map_err(io_err)?;
-        if let Some(temp) = self.temp.take() {
+        self.unsaved_new = false;
+        // `temp` stays set until the rename is done, so that every way out of
+        // here -- cancelled at an `await` included -- has `Drop` remove it.
+        if let Some(temp) = self.temp.clone() {
             // Off the runtime like every other store operation: the guard
             // stats each mounted and booted image.
             let target = self.target.clone();
@@ -181,13 +209,10 @@ impl Upload {
                 .await
                 .unwrap_or(Some("Busy."));
             if let Some(why) = refusal {
-                let _ = tokio::fs::remove_file(&temp).await;
                 return Err(StoreError::Locked(Cow::Borrowed(why)));
             }
-            if let Err(e) = tokio::fs::rename(&temp, &self.target).await {
-                let _ = tokio::fs::remove_file(&temp).await;
-                return Err(io_err(e));
-            }
+            tokio::fs::rename(&temp, &self.target).await.map_err(io_err)?;
+            self.temp = None;
         }
         Ok(())
     }
@@ -197,6 +222,9 @@ impl Drop for Upload {
     fn drop(&mut self) {
         if let Some(temp) = self.temp.take() {
             let _ = std::fs::remove_file(temp);
+        }
+        if self.unsaved_new {
+            let _ = std::fs::remove_file(&self.target);
         }
     }
 }
@@ -310,7 +338,7 @@ impl LocalStore {
     /// spelling nor a link slips past: on Windows and macOS `/cpm` is the
     /// `CPM` folder (compared without case there), and a `CPM` or `CPM/images`
     /// that is a symlink -- a supported layout -- is still the emulator's.
-    fn is_structural_dir(base: &Path, p: &Path) -> bool {
+    pub(crate) fn is_structural_dir(base: &Path, p: &Path) -> bool {
         if !p.is_dir() {
             return false;
         }
@@ -333,10 +361,24 @@ impl LocalStore {
             at = dir.parent();
         }
         // Where it leads: inside the container's real location.
-        match (std::fs::canonicalize(p), std::fs::canonicalize(&cpm)) {
-            (Ok(real), Ok(cpm_real)) => real.starts_with(&cpm_real),
-            _ => false,
+        let (Ok(real), Ok(cpm_real)) = (std::fs::canonicalize(p), std::fs::canonicalize(&cpm)) else {
+            return false;
+        };
+        if real.starts_with(&cpm_real) {
+            return true;
         }
+        // Or the other way round: the container, or a drive or images folder
+        // linked into it, really lives here -- moving this folder breaks the
+        // link.  Never the transfer folder itself, which holds it by design.
+        if std::fs::canonicalize(base).is_ok_and(|b| b == real) {
+            return false;
+        }
+        cpm_real.starts_with(&real)
+            || std::fs::read_dir(&cpm).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    e.path().is_dir() && std::fs::canonicalize(e.path()).is_ok_and(|to| to.starts_with(&real))
+                })
+            })
     }
 
     fn entry_for(base: &Path, name: String, meta: &std::fs::Metadata, path: &Path) -> Entry {
@@ -504,7 +546,8 @@ impl LocalStore {
         })
         .await?;
         let ends_here = matches!(mode, WriteMode::At(_));
-        Ok(Upload { file: tokio::fs::File::from_std(file), temp, target, ends_here, _claim: claim })
+        let unsaved_new = mode == WriteMode::New;
+        Ok(Upload { file: tokio::fs::File::from_std(file), temp, unsaved_new, target, ends_here, _claim: claim })
     }
 
     /// The symlink a path names, if its last component is one: the link
@@ -631,6 +674,15 @@ impl LocalStore {
         if is_folder && Self::is_structural_dir(base, &src) {
             return Err(StoreError::Locked(Cow::Borrowed("Used by the CP/M emulator.")));
         }
+        // A real folder takes what is in it along; a link to one does not.
+        if meta.is_dir() {
+            if is_folder_being_written(&src) {
+                return Err(StoreError::Busy);
+            }
+            if holds_a_disk_in_use(&src) {
+                return Err(StoreError::Locked(Cow::Borrowed("In use by the CP/M emulator.")));
+            }
+        }
         if !is_folder {
             if is_being_written(&src) {
                 return Err(StoreError::Busy);
@@ -644,7 +696,7 @@ impl LocalStore {
 
     /// RNFR/RNTO: rename or move within the jail.  A file may replace a file
     /// (as `rename(2)` does, and as clients expect); nothing replaces a
-    /// directory.
+    /// directory, or a link -- as in STOR; one may be the emulator's `CPM`.
     pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
         let (from, to) = (from.to_string(), to.to_string());
         Self::blocking(move || {
@@ -663,6 +715,9 @@ impl LocalStore {
                 return Err(StoreError::Busy);
             }
             if let Ok(meta) = std::fs::symlink_metadata(&dst) {
+                if meta.file_type().is_symlink() {
+                    return Err(StoreError::Denied(Cow::Borrowed("That name is a link; not replaced.")));
+                }
                 if meta.is_dir() || src.is_dir() {
                     return Err(StoreError::Exists);
                 }
@@ -707,7 +762,13 @@ impl LocalStore {
                     }
                     format!("{}{suffix}", &stem[..cut])
                 };
-                if TelnetSession::validate_new_name(&name).is_ok() && !parent.join(&name).exists() {
+                // Taken by anything on disk, a dangling link included, or by
+                // an upload whose file is not there under its name yet.
+                let path = parent.join(&name);
+                if TelnetSession::validate_new_name(&name).is_ok()
+                    && std::fs::symlink_metadata(&path).is_err()
+                    && !is_being_written(&path)
+                {
                     let sep = if dir == "/" { "" } else { "/" };
                     return Ok(format!("{dir}{sep}{name}"));
                 }

@@ -40,6 +40,11 @@ const RING_EVERY: Duration = Duration::from_secs(3);
 /// that leaves, and the telnet hang-up, are both read after this returns -- so
 /// a remote that hung mid-upload used to freeze the session for good.
 const WRITE_STALL: Duration = Duration::from_secs(15);
+/// How soon after a command's CR a LF or NUL still belongs to that line ending
+/// (the serial modem's `take_paired_eol`).  Longer than the serial modem's
+/// 100 ms because the two halves can reach us a pump cycle apart, which on a
+/// booted disk held to 2 MHz is some 67 ms.
+const PAIRED_EOL_WAIT: Duration = Duration::from_millis(250);
 
 /// Any async byte stream can back a live call (a peer `DuplexStream`, a
 /// `TcpStream`, …).
@@ -100,6 +105,10 @@ pub(in crate::telnet) struct CpmModem {
     /// The next byte may be the second half of the line ending that sent the
     /// dial (LF after CR, or a telnet NUL), which is not a keypress.
     placing_grace: bool,
+    /// When the last command line's CR came, until the next byte: a LF or NUL
+    /// close behind it is the rest of the line ending, whatever mode the
+    /// command left us in.
+    cr_at: Option<Instant>,
     echo: bool,
     /// Consecutive `+` count for the `+++` escape: the characters held back.
     plus_run: u8,
@@ -183,6 +192,7 @@ impl CpmModem {
             owes_no_carrier: false,
             placing: None,
             placing_grace: false,
+            cr_at: None,
             echo: true,
             plus_run: 0,
             plus_at: None,
@@ -335,12 +345,18 @@ impl CpmModem {
             self.placing_grace = false;
             self.mode = Mode::Command;
         }
-        if !on && self.incoming.take().is_some() {
+        if !on && self.drop_incoming() {
             glog!("CP/M modem: inbound call let go -- the program ended");
-            self.ring_at = None;
-            self.rings = 0;
         }
         self.sync_pool();
+    }
+
+    /// Let go of a call that is ringing in; true if there was one.  The caller
+    /// hears at once: its progress channel closes.
+    fn drop_incoming(&mut self) -> bool {
+        self.ring_at = None;
+        self.rings = 0;
+        self.incoming.take().is_some()
     }
 
     /// Take an inbound `CPM@<ip>` call and start ringing the guest.
@@ -383,6 +399,16 @@ impl CpmModem {
         // Dispatch per byte so a mode change mid-batch (an `ATD…` that dials
         // and flips to online) routes the remaining bytes correctly.
         for b in guest_tx {
+            // The LF of a CR LF, or the NUL of a CR NUL, that ended the command
+            // which took us out of command mode.  Sent on, it was the call's
+            // first byte: the gateway's menu took it as the answer to "press
+            // BACKSPACE".  Later, or after any other byte, it is data.
+            let paired = self.cr_at.take().is_some_and(|at| at.elapsed() < PAIRED_EOL_WAIT)
+                && matches!(b, 0x0A | 0x00);
+            if paired && self.mode != Mode::Command {
+                self.placing_grace = false;
+                continue;
+            }
             match self.mode {
                 Mode::Command => self.feed_command_byte(b, &mut out).await,
                 Mode::Dialing => {
@@ -449,11 +475,18 @@ impl CpmModem {
             }
             return;
         }
+        // Commands are printable ASCII, so nothing else is stored or echoed, as
+        // on the serial modem.  What a dropped upload was still sending lands
+        // here, and one byte over 7Fh made the next command an ERROR.
+        if !matches!(b, b'\r' | b'\n' | 0x00 | 0x20..=0x7E) {
+            return;
+        }
         if self.echo {
             out.push(b);
         }
         match b {
             b'\r' => {
+                self.cr_at = Some(Instant::now());
                 let line = std::mem::take(&mut self.line);
                 if std::mem::take(&mut self.line_overflow) {
                     self.result(out, "ERROR");
@@ -520,9 +553,23 @@ impl CpmModem {
                         self.result(out, "ERROR");
                         return;
                     }
+                    let target = &body[i..];
+                    // `ATDL` and `ATDS<n>` redial and dial a stored number on
+                    // the serial modem.  There is neither here, and they went
+                    // out as calls to hosts named `L` and `S`.
+                    if is_unsupported_dial(target) {
+                        self.result(out, "ERROR");
+                        return;
+                    }
                     self.owes_no_carrier = false;
+                    // A trailing `;` means "stay in command mode": OK and no
+                    // call, as on the serial modem.
+                    if target.trim_end().ends_with(';') {
+                        self.result(out, "OK");
+                        return;
+                    }
                     // Dial consumes the rest of the line.
-                    self.dial(&body[i..], out).await;
+                    self.dial(target, out).await;
                     return;
                 }
                 b'A' => {
@@ -562,16 +609,26 @@ impl CpmModem {
                 b'Z' => {
                     // ATZ restores the *saved* profile, as on a real modem
                     // (and as the physical port's ATZ does); AT&F below is
-                    // the one that ignores it and goes back to factory.
+                    // the one that ignores it and goes back to factory.  Both
+                    // hang up first, as that port does: a held call left up
+                    // had the next dial refused.
                     let _ = read_digit(b, &mut i);
+                    self.hangup(out, false);
                     let p = self.saved.clone();
                     self.apply_profile(&p);
                 }
                 b'I' => {
                     let _ = read_digit(b, &mut i);
-                    out.extend_from_slice(b"\r\nCP/M virtual modem (Ethernet Gateway)\r\n");
+                    if !self.quiet {
+                        out.extend_from_slice(b"\r\nCP/M virtual modem (Ethernet Gateway)\r\n");
+                    }
                 }
-                b'S' => self.parse_s_register(b, &mut i, out),
+                b'S' => {
+                    if !self.parse_s_register(b, &mut i, out) {
+                        self.result(out, "ERROR");
+                        return;
+                    }
+                }
                 b'&' if i < b.len() => {
                     let sub = b[i];
                     i += 1;
@@ -583,7 +640,11 @@ impl CpmModem {
                             return;
                         }
                         b'D' => {}                 // &D DTR: accepted, not modeled
-                        b'F' => self.reset_defaults(), // &F factory reset
+                        b'F' => {
+                            // &F factory reset
+                            self.hangup(out, false);
+                            self.reset_defaults();
+                        }
                         // &W used to fall into the catch-all below: it
                         // answered OK having stored nothing, which is the
                         // worst of both — the guest believed its init string
@@ -611,7 +672,8 @@ impl CpmModem {
 
     /// Carrier-wait timeout for a local serial-port peer-dial, from S7
     /// (seconds; power-on default 50).  `S7=0` selects the built-in
-    /// `ANSWER_WAIT` fallback.  Bounds a TCP `ATDT host:port` connect too.
+    /// `ANSWER_WAIT` fallback.  Bounds a TCP `ATDT host:port` too: its name
+    /// lookup, and each address tried.
     fn carrier_wait(&self) -> Duration {
         match self.s_regs[7] {
             0 => ANSWER_WAIT,
@@ -628,6 +690,11 @@ impl CpmModem {
         // not be the free line for its own call.  `service` resyncs.
         if let Some(reg) = self.pool.as_mut() {
             reg.set_idle(false);
+        }
+        // Dialling takes the line from a call still ringing in.  Left ringing,
+        // it could be answered later over the call this dial makes.
+        if self.drop_incoming() {
+            glog!("CP/M modem: inbound call let go -- the guest dialled out");
         }
         let t = strip_dial_modifier(target);
 
@@ -717,13 +784,12 @@ impl CpmModem {
             // -- looks hung for all of it.
             let wait = self.carrier_wait();
             self.start_call(Box::pin(async move {
-                let connect = tokio::net::TcpStream::connect((host.as_str(), port));
-                match tokio::time::timeout(wait, connect)
-                    .await
-                    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
-                {
+                match connect_host(&host, port, wait).await {
                     Ok(stream) => Placed::connected(stream),
-                    Err(_) => Placed::Failed("NO CARRIER"),
+                    Err(e) => {
+                        glog!("CP/M modem: dial to {host} port {port} failed: {e}");
+                        Placed::Failed("NO CARRIER")
+                    }
                 }
             }));
             return;
@@ -1051,22 +1117,34 @@ impl CpmModem {
 
     /// Parse an `S<n>` clause at `b[*i-1]=='S'`: `S<n>=<v>` sets a register,
     /// `S<n>?` queries it (emitting the value), bare `S<n>` selects it (no-op).
-    fn parse_s_register(&mut self, b: &[u8], i: &mut usize, out: &mut Vec<u8>) {
+    ///
+    /// False is an ERROR: no such register, or a value that is missing or over
+    /// 255.  Each used to answer OK having stored something else or nothing.
+    /// Spaces before the value are allowed, as on the serial modem.
+    fn parse_s_register(&mut self, b: &[u8], i: &mut usize, out: &mut Vec<u8>) -> bool {
         let reg = read_number(b, i) as usize;
         if *i < b.len() && b[*i] == b'=' {
             *i += 1;
-            let val = read_number(b, i).min(255) as u8;
-            if reg < self.s_regs.len() {
-                self.s_regs[reg] = val;
-                if reg == 0 {
-                    self.autoanswer = val; // S0 mirrors auto-answer
-                }
+            while b.get(*i) == Some(&b' ') {
+                *i += 1;
+            }
+            if !b.get(*i).is_some_and(u8::is_ascii_digit) {
+                return false;
+            }
+            let Ok(val) = u8::try_from(read_number(b, i)) else { return false };
+            let Some(slot) = self.s_regs.get_mut(reg) else { return false };
+            *slot = val;
+            if reg == 0 {
+                self.autoanswer = val; // S0 mirrors auto-answer
             }
         } else if *i < b.len() && b[*i] == b'?' {
             *i += 1;
-            let v = self.s_regs.get(reg).copied().unwrap_or(0);
-            out.extend_from_slice(format!("\r\n{v:03}\r\n").as_bytes());
+            let Some(v) = self.s_regs.get(reg).copied() else { return false };
+            if !self.quiet {
+                out.extend_from_slice(format!("\r\n{v:03}\r\n").as_bytes());
+            }
         }
+        true
     }
 
     /// Emit a Hayes result code, honouring `ATQ` (quiet), `ATV` (verbose vs
@@ -1311,6 +1389,49 @@ fn strip_dial_modifier(target: &str) -> &str {
     }
 }
 
+/// `ATDL` (redial) or `ATDS<n>` (dial a stored number): what follows the `D`,
+/// upper-cased.  Only the whole form, by the serial modem's rule, so a host
+/// that merely starts with those letters still dials.
+fn is_unsupported_dial(target: &str) -> bool {
+    let t = target.trim_end();
+    t == "L" || t.strip_prefix('S').is_some_and(|n| n.trim().bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Connect to `host`, trying each address its name has.  `wait` (S7) bounds
+/// the lookup and each attempt, as on the serial modem: one bound for them all
+/// was spent on a dead first address, and a good second was never tried.
+async fn connect_host(host: &str, port: u16, wait: Duration) -> std::io::Result<tokio::net::TcpStream> {
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::time::timeout(wait, tokio::net::lookup_host((host, port))).await??.collect();
+    let stream = first_to_connect(&addrs, wait, tokio::net::TcpStream::connect).await?;
+    // The guest's bytes are written one at a time; without this most of each
+    // block waits for the far end to acknowledge its first byte.
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// The first of `addrs` that `connect` reaches, each given `wait`; else the
+/// last one's error.
+async fn first_to_connect<T, F, Fut>(
+    addrs: &[std::net::SocketAddr],
+    wait: Duration,
+    connect: F,
+) -> std::io::Result<T>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+{
+    let mut failed = std::io::Error::new(std::io::ErrorKind::NotFound, "the name has no address");
+    for &addr in addrs {
+        match tokio::time::timeout(wait, connect(addr)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) => failed = e,
+            Err(_) => failed = std::io::ErrorKind::TimedOut.into(),
+        }
+    }
+    Err(failed)
+}
+
 /// Resolve an ordinary (non-keyword, non-serial-port) dial target to the host
 /// and port to connect to, or `None` for a target that can't be dialed.
 ///
@@ -1343,27 +1464,46 @@ fn resolve_host_port(t: &str) -> Option<(String, u16)> {
 mod tests {
     use super::*;
 
-    /// **The outbound TCP dial is bounded by S7.**  A connect to a host that
-    /// drops SYNs waited out the OS retry schedule -- minutes -- with the guest
-    /// polling for a result code.  Pinned on the source: no loopback peer can
-    /// make a connect hang, and a test reaching for a black-holed address is a
-    /// test that depends on the network it runs on.
-    #[test]
-    fn test_the_tcp_dial_is_bounded_by_s7() {
+    /// **The outbound TCP dial is bounded by S7, for each address.**  A connect
+    /// to a host that drops SYNs waited out the OS retry schedule -- minutes --
+    /// with the guest polling for a result code; and one bound for the whole
+    /// name was spent on a dead first address.  No loopback peer can make a
+    /// connect hang, so the connect is a stand-in; that the dial comes through
+    /// here with S7 is pinned on the source.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_tcp_dial_gives_each_address_its_s7() {
+        let addr = |last: u8| std::net::SocketAddr::from(([192, 0, 2, last], 23));
+        let connect = |a: std::net::SocketAddr| async move {
+            if a == addr(1) {
+                std::future::pending::<()>().await;
+            }
+            Ok::<_, std::io::Error>(a)
+        };
+        let wait = Duration::from_secs(50);
+        let started = Instant::now();
+        let got = first_to_connect(&[addr(1), addr(2)], wait, connect).await;
+        assert_eq!(got.unwrap(), addr(2), "the second address was never tried");
+        assert!(started.elapsed() >= wait && started.elapsed() < wait * 2);
+        let dead = first_to_connect(&[addr(1)], wait, connect).await;
+        assert_eq!(dead.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(first_to_connect(&[], wait, connect).await.is_err());
+
         let src = include_str!("cpm_modem.rs").replace("\r\n", "\n");
         let src = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
-        assert_eq!(src.matches("TcpStream::connect(").count(), 1, "a second TCP connect appeared");
-        let at = src.find("TcpStream::connect(").unwrap();
-        assert!(
-            src[at..].starts_with("TcpStream::connect((host.as_str(), port));\n                match tokio::time::timeout(wait, connect)"),
-            "the dial's connect is no longer bounded by S7"
-        );
-        let before = &src[..at];
-        let wait = before.rfind("let wait = ").expect("the bound is named");
-        assert!(
-            before[wait..].starts_with("let wait = self.carrier_wait();"),
-            "the dial's bound is no longer S7"
-        );
+        assert_eq!(src.matches("TcpStream::connect").count(), 1, "a second TCP connect appeared");
+        let before = &src[..src.find("connect_host(&host, port, wait)").expect("the dial moved")];
+        let bound = before.rfind("let wait = ").expect("the bound is named");
+        assert!(before[bound..].starts_with("let wait = self.carrier_wait();"), "the bound is no longer S7");
+    }
+
+    /// The guest's bytes go out one write each, so the socket must not hold
+    /// them back (`TCP_NODELAY`), as on the serial modem's dial.
+    #[tokio::test]
+    async fn test_a_dialled_socket_does_not_hold_bytes_back() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stream = connect_host("127.0.0.1", port, Duration::from_secs(10)).await.unwrap();
+        assert!(stream.nodelay().unwrap());
     }
 
     #[tokio::test]
@@ -1937,11 +2077,119 @@ mod tests {
 
     #[tokio::test]
     async fn test_tcp_dial_to_dead_port_reports_no_carrier() {
+        crate::logger::init();
         let mut m = CpmModem::new(true);
         // Port 1 on loopback is (almost certainly) closed → NO CARRIER.
         let mut out = m.service(b"ATDT 127.0.0.1:1\r".to_vec(), 65536, false).await;
         out.extend(settle(&mut m).await);
         assert!(String::from_utf8_lossy(&out).contains("NO CARRIER"));
+        // And the log says why, as it does for the serial modem's dial.
+        let why = "CP/M modem: dial to 127.0.0.1 port 1 failed";
+        assert!(crate::logger::snapshot(2000).iter().any(|l| l.contains(why)), "the failure was not logged");
+    }
+
+    /// **The LF or NUL of the command's own line ending is not the call's
+    /// first byte**, in the same batch as the CR or just after it.  A LF that
+    /// is typed later, or a second one, is data and is sent.
+    #[tokio::test(start_paused = true)]
+    async fn test_the_line_ending_of_a_command_does_not_reach_the_call() {
+        for eol in [b'\n', 0x00] {
+            for together in [true, false] {
+                let (mut near, far) = tokio::io::duplex(1024);
+                let (tx, _rx) = tokio::sync::mpsc::channel::<u8>(8);
+                let mut m = CpmModem::new(true);
+                m.accept_incoming(CpmIncomingCall { bridge: far, progress: tx });
+                let _ = m.service(vec![], 65536, false).await; // ring
+                if together {
+                    let _ = m.service([b"ATA\r".as_slice(), &[eol]].concat(), 65536, false).await;
+                } else {
+                    let _ = m.service(b"ATA\r".to_vec(), 65536, false).await;
+                    let _ = m.service(vec![eol], 65536, false).await;
+                }
+                assert!(m.mode == Mode::Online);
+                assert_eq!(peer_got(&mut near).await, b"", "the line ending was sent to the call");
+                let _ = m.service(vec![eol], 65536, false).await;
+                assert_eq!(peer_got(&mut near).await, [eol], "a second one is data");
+            }
+        }
+        // Later than a line ending can be, it is data.
+        let (mut m, mut near) = online_modem().await;
+        tokio::time::advance(PAIRED_EOL_WAIT * 2).await;
+        let _ = m.service(b"\n".to_vec(), 65536, false).await;
+        assert_eq!(peer_got(&mut near).await, b"\n");
+        // The same for ATO.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let _ = m.service(b"+++".to_vec(), 65536, false).await;
+        assert!(m.mode == Mode::Command);
+        let _ = m.service(b"ATO\r\n".to_vec(), 65536, false).await;
+        assert!(m.mode == Mode::Online);
+        assert_eq!(peer_got(&mut near).await, b"", "ATO's line ending was sent to the call");
+    }
+
+    /// **`ATZ` and `AT&F` hang up**, as on the serial modem, so a program that
+    /// resets before it dials is not refused by a call it still holds.
+    #[tokio::test]
+    async fn test_a_reset_hangs_up_a_held_call() {
+        for reset in ["ATZ\r", "AT&F\r"] {
+            let (mut m, _near) = online_modem().await;
+            let _ = m.service(b"+++".to_vec(), 65536, false).await;
+            assert!(m.mode == Mode::Command && m.conn.is_some(), "the call is not held");
+            let out = m.service(reset.as_bytes().to_vec(), 65536, false).await;
+            assert!(String::from_utf8_lossy(&out).contains("OK"), "{reset:?}");
+            assert!(m.conn.is_none() && m.can_answer(), "{reset:?} left the call up");
+        }
+    }
+
+    /// **Dialling lets go of a call still ringing in.**  Kept, it rang again
+    /// once the new call was held by `+++`, and answering it replaced that call.
+    #[tokio::test]
+    async fn test_a_dial_lets_go_of_a_ringing_call() {
+        let (_near, far) = tokio::io::duplex(64);
+        let (progress, mut heard) = tokio::sync::mpsc::channel::<u8>(8);
+        let mut m = CpmModem::new(true);
+        m.accept_incoming(CpmIncomingCall { bridge: far, progress });
+        let _ = m.service(vec![], 65536, false).await;
+        assert_eq!(heard.recv().await, Some(0), "the caller heard no RING");
+        let _ = m.service(b"ATDT 127.0.0.1:1\r".to_vec(), 65536, false).await;
+        assert!(m.incoming.is_none() && m.rings == 0, "the ring outlived the dial");
+        let gone = tokio::time::timeout(Duration::from_secs(5), heard.recv()).await;
+        assert_eq!(gone, Ok(None), "the caller was left waiting");
+    }
+
+    /// What a dropped upload still sends does not spoil the next command:
+    /// bytes that cannot be in a command are neither stored nor echoed.
+    #[tokio::test]
+    async fn test_binary_debris_does_not_spoil_the_next_command() {
+        let mut m = CpmModem::new(true);
+        let mut line = vec![0x80, 0xFF, 0x15, 0x01];
+        line.extend(std::iter::repeat_n(0xE5, 300));
+        let out = m.service(line, 65536, false).await;
+        assert!(out.is_empty(), "debris was echoed: {out:?}");
+        let out = m.service(b"AT\r".to_vec(), 65536, false).await;
+        let s = String::from_utf8_lossy(&out);
+        assert!(s.contains("OK") && !s.contains("ERROR"), "{s:?}");
+    }
+
+    /// `ATDL` and `ATDS<n>` are not here and say so; a trailing `;` answers OK
+    /// without a call, as on the serial modem; and a host that only starts
+    /// with those letters is still a host.
+    #[tokio::test]
+    async fn test_redial_and_stored_numbers_are_refused_not_dialled() {
+        let mut m = CpmModem::new(true);
+        for (cmd, want) in [
+            ("ATDL", "ERROR"),
+            ("ATDS", "ERROR"),
+            ("ATDS1", "ERROR"),
+            ("ATDS 1", "ERROR"),
+            ("ATDT 127.0.0.1:1;", "OK"),
+        ] {
+            let out = m.service(format!("{cmd}\r").into_bytes(), 65536, false).await;
+            assert!(String::from_utf8_lossy(&out).contains(want), "{cmd}: {:?}", String::from_utf8_lossy(&out));
+            assert!(m.mode == Mode::Command && m.placing.is_none(), "{cmd} dialled");
+        }
+        for host in ["LOCALHOST", "L.EXAMPLE", "SERVER", "S1.EXAMPLE", "S1:23", " L", "TL", "T S1"] {
+            assert!(!is_unsupported_dial(host), "{host:?} was refused");
+        }
     }
 
     #[tokio::test]
@@ -2416,6 +2664,34 @@ mod tests {
         assert_eq!(m.s_regs[7], 45);
         let out = m.service(b"ATS7?\r".to_vec(), 65536, false).await;
         assert!(String::from_utf8_lossy(&out).contains("045"));
+    }
+
+    /// A register clause that cannot be carried out is an ERROR and changes
+    /// nothing; a space before the value is allowed.  Each answered OK, and
+    /// `ATS0= 5` switched auto-answer off.
+    #[tokio::test]
+    async fn test_bad_s_register_clauses_answer_error() {
+        let mut m = CpmModem::new(true);
+        let _ = m.service(b"ATE0S7=45\r".to_vec(), 65536, false).await;
+        for cmd in ["ATS7=300", "ATS7=", "ATS7= ", "ATS7=X1", "ATS99=1", "ATS28?"] {
+            let out = m.service(format!("{cmd}\r").into_bytes(), 65536, false).await;
+            assert_eq!(out, b"\r\nERROR\r\n", "{cmd}");
+        }
+        assert_eq!(m.s_regs[7], 45);
+        let out = m.service(b"ATS0= 5\r".to_vec(), 65536, false).await;
+        assert_eq!(out, b"\r\nOK\r\n");
+        assert_eq!((m.s_regs[0], m.autoanswer), (5, 5));
+    }
+
+    /// `ATQ1` silences information text as well as result codes, as on the
+    /// serial modem.
+    #[tokio::test]
+    async fn test_quiet_silences_information_text() {
+        let mut m = CpmModem::new(true);
+        let _ = m.service(b"ATE0Q1\r".to_vec(), 65536, false).await;
+        for cmd in [b"ATI\r".as_slice(), b"ATS7?\r"] {
+            assert!(m.service(cmd.to_vec(), 65536, false).await.is_empty());
+        }
     }
 
     /// What `AT&W` stores must restore the modem exactly — otherwise a saved

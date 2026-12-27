@@ -475,13 +475,12 @@ const DEFAULT_KERMIT_STREAMING: bool = true;
 const DEFAULT_KERMIT_ATTRIBUTE_PACKETS: bool = true;
 const DEFAULT_KERMIT_REPEAT_COMPRESSION: bool = true;
 /// Kermit 8th-bit quoting policy: "auto" (only when peer asks),
-/// "on" (always), "off" (never).
+/// "on" (ask for it; used if the peer agrees), "off" (never).
 const DEFAULT_KERMIT_8BIT_QUOTE: &str = "auto";
-/// Resume partial uploads (Frank da Cruz spec §5.1, disposition='R').
-/// When true, the receiver tells the sender to skip bytes already on
-/// disk under `transfer_dir/<filename>`.  Default false: opt-in,
-/// because a peer that ignores disposition='R' would re-send from
-/// byte 0 against our pre-loaded partial and corrupt the result.
+/// Resume a partly sent file, in either direction, when the sender asks for it
+/// (`+R` in its A packet; C-Kermit's `RESEND`).  Default false: opt-in,
+/// because the part already on disk is trusted, not compared, and a different
+/// file of the same name would be joined to the new one.
 const DEFAULT_KERMIT_RESUME_PARTIAL: bool = false;
 /// Maximum age (hours) of a partial file we'll resume.  Older
 /// partials are treated as stale rot rather than legitimate
@@ -1222,9 +1221,8 @@ pub struct Config {
     pub kermit_repeat_compression: bool,
     /// 8th-bit quoting policy: "auto" / "on" / "off".
     pub kermit_8bit_quote: String,
-    /// Resume partial uploads via the spec's disposition='R' tag in the
-    /// receiver's A-packet ACK.  Off by default; flip on once both sides
-    /// are known to honor it (we ship sender support in a follow-up).
+    /// Resume a partly sent file when the sender asks for it, and ask for it
+    /// when sending.  Off by default: see `DEFAULT_KERMIT_RESUME_PARTIAL`.
     pub kermit_resume_partial: bool,
     /// Max age in hours for a partial file to qualify for resume.
     /// Older partials are ignored (treated as stale rot).
@@ -3904,22 +3902,25 @@ fn render_config(cfg: &Config) -> String {
 # kermit_long_packets:         advertise long-packet capability.
 # kermit_sliding_windows:      advertise sliding-window capability.
 # kermit_streaming:            advertise streaming-Kermit (no per-packet ACKs).
-#                              Big speed win on TCP/SSH; turn this off only if
+#                              Used only between two Ethernet Gateways.  Big
+#                              speed win on TCP/SSH; turn this off only if
 #                              your remote side bridges into an unreliable
 #                              serial line (some WiFi modems do this).
 # kermit_attribute_packets:    advertise A-packet (file metadata) support.
 # kermit_repeat_compression:   use repeat-count compression (RLE).
-# kermit_8bit_quote:           auto (only when peer asks), on, or off.
-# kermit_resume_partial:       resume partial uploads (spec disposition='R').
-#                              Off by default; turn on only when the peer is
-#                              known to honor disposition='R' in the A-packet
-#                              ACK, otherwise the transfer can corrupt the
-#                              file.
+# kermit_8bit_quote:           auto (only when peer asks), on (ask for it; used
+#                              if the peer agrees), or off (never).
+# kermit_resume_partial:       resume a partly sent file, in either direction,
+#                              when the sender asks (C-Kermit: RESEND).  Off by
+#                              default: the part already on disk is trusted,
+#                              not compared, so a different file of the same
+#                              name would be joined to the new one.
 # kermit_resume_max_age_hours: ignore on-disk partials older than this when
 #                              deciding whether to resume.  168 = one week.
 # kermit_locking_shifts:       advertise SO/SI region-shift capability for
 #                              8-bit transit on 7-bit links (Frank da Cruz
-#                              §3.4.5).  Off by default — no modern Kermit
+#                              §3.4.5).  Needs 8th-bit quoting agreed too, so
+#                              set kermit_8bit_quote = on.  Off by default — no modern Kermit
 #                              peer (C-Kermit, G-Kermit, Kermit-95, E-Kermit)
 #                              negotiates it; flip on only if you're talking
 #                              to a strict-spec implementation that does.

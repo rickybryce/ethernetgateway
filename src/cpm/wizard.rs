@@ -825,7 +825,7 @@ pub fn apply(plan: &Plan, transfer_dir: &str) -> Result<Vec<String>, String> {
     let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
     crate::config::update_config_values(&borrowed);
     let (mounted, errors) = super::image::apply_mount_selection(&base, &plan.disks);
-    crate::config::update_config_value("cpm_mounts", &super::image::current_mounts_value());
+    super::image::persist_mounts();
     let mut notes = Vec::new();
     if !errors.is_empty() {
         notes.push("The settings are saved, but these disks are not where the plan put them:".to_string());

@@ -49,9 +49,20 @@ pub const MAX_CPM_FILE_BYTES: u64 = 8 * 1024 * 1024;
 /// record, but locking reads would stop two people using the same drive at all
 /// — which is the ordinary case (a shared library of `.COM` files) and the one
 /// worth keeping cheap.
-static CPM_WRITERS: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
+static CPM_WRITERS: OnceLock<Mutex<HashMap<PathBuf, WriteClaim>>> = OnceLock::new();
 
-fn cpm_writers() -> &'static Mutex<HashMap<PathBuf, u64>> {
+/// One entry of [`CPM_WRITERS`].
+struct WriteClaim {
+    /// The session that owns it.
+    owner: u64,
+    /// `Some(user)` when the file is the owner's running batch (`A:$$$.SUB`),
+    /// written under that user number.  A batch spans many programs, so this
+    /// claim outlasts a close and goes when the batch does: see
+    /// [`CpmFs::hold_batch`].
+    batch: Option<u8>,
+}
+
+fn cpm_writers() -> &'static Mutex<HashMap<PathBuf, WriteClaim>> {
     CPM_WRITERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -147,8 +158,14 @@ impl Drop for CpmFs {
     /// the life of the gateway.  Leaving the emulator drops the `CpmFs`, and
     /// that is what guarantees the claim is temporary.
     fn drop(&mut self) {
+        // Leaving abandons a running batch, and this is the one place every
+        // way out passes: `EXIT`, a hang-up, an idle timeout, a write error.
+        // Left behind, the next session to open the emulator would run the
+        // rest of it.  This session's own write-protect must not stop that.
+        self.ro_drives = 0;
+        self.abandon_batch();
         let mut held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
-        held.retain(|_, owner| *owner != self.session);
+        held.retain(|_, claim| claim.owner != self.session);
         // Stop counting this session against any drive, so an operator is not
         // told a drive is in use by somebody who has gone.
         super::image::registry::session_end(self.session);
@@ -243,23 +260,97 @@ impl CpmFs {
     fn claim_write(&self, path: &Path) -> Result<bool, std::io::Error> {
         let mut held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
         match held.get(path) {
-            Some(owner) if *owner != self.session => Err(std::io::Error::new(
+            Some(claim) if claim.owner != self.session => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "another CP/M session is writing this file",
             )),
             Some(_) => Ok(false),
             None => {
-                held.insert(path.to_path_buf(), self.session);
+                held.insert(path.to_path_buf(), WriteClaim { owner: self.session, batch: None });
                 Ok(true)
             }
         }
     }
 
-    /// Give up a claim, if this session holds it.
+    /// Give up a claim, if this session holds it.  A running batch's is kept
+    /// until the batch ends ([`Self::end_batch`]).
     fn release_write(&self, path: &Path) {
         let mut held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
-        if held.get(path) == Some(&self.session) {
+        if held.get(path).is_some_and(|c| c.owner == self.session && c.batch.is_none()) {
             held.remove(path);
+        }
+    }
+
+    /// The FCB naming `A:$$$.SUB`, the batch file.
+    pub fn batch_fcb() -> Fcb {
+        let mut raw = [0u8; FCB_SIZE];
+        raw[0] = 1; // 1 = A: (0 would mean "current drive")
+        raw[1..9].copy_from_slice(b"$$$     ");
+        raw[9..12].copy_from_slice(b"SUB");
+        Fcb::from_bytes(&raw)
+    }
+
+    /// Does `fcb` name the batch file, however it spells drive A:?
+    fn is_batch_file(&self, fcb: &Fcb) -> bool {
+        let sub = Self::batch_fcb();
+        self.drive_index_for(fcb.drive) == Some(0) && fcb.name == sub.name && fcb.ext == sub.ext
+    }
+
+    /// Make the batch file `fcb` names this session's, until
+    /// [`Self::end_batch`]: the drives are shared, so without this another
+    /// session's prompt took the next line, or its `EXIT` erased the rest.
+    ///
+    /// `Some(true)` when this call took it, `Some(false)` when it was already
+    /// ours, `None` when another session has the file.
+    pub fn hold_batch(&self, fcb: &Fcb) -> Option<bool> {
+        let key = match self.mounted_for(fcb).and(self.drive_index_for(fcb.drive)) {
+            Some(drive0) => self.image_file_key(fcb, drive0)?,
+            None => self.resolve(fcb)?,
+        };
+        self.claim_write(&key).ok()?;
+        let mut held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
+        let claim = held.get_mut(&key).filter(|c| c.owner == self.session)?;
+        let fresh = claim.batch.is_none();
+        claim.batch = Some(self.user);
+        Some(fresh)
+    }
+
+    /// The user number this session's batch was started under, if it has one.
+    fn batch_user(&self) -> Option<u8> {
+        let held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
+        held.values().filter(|c| c.owner == self.session).find_map(|c| c.batch)
+    }
+
+    /// Run `f` under the user number the batch was started in: on a mounted
+    /// image the file belongs to that user, whatever `USER` says now.
+    pub fn as_batch_user<T>(&mut self, f: impl FnOnce(&mut CpmFs) -> T) -> T {
+        let now = self.user;
+        self.user = self.batch_user().unwrap_or(now);
+        let r = f(self);
+        self.user = now;
+        r
+    }
+
+    /// The batch is over: let another session have the file name.
+    pub fn end_batch(&self) {
+        let mut held = cpm_writers().lock().unwrap_or_else(|e| e.into_inner());
+        held.retain(|_, c| c.owner != self.session || c.batch.is_none());
+    }
+
+    /// Erase what is left of this session's batch.  Nothing happens when it
+    /// has none.  One that cannot be erased now (a write-protected drive)
+    /// stays this session's, and `Drop` tries again.
+    pub fn abandon_batch(&mut self) {
+        if self.batch_user().is_none() {
+            return;
+        }
+        let fcb = Self::batch_fcb();
+        let gone = self.as_batch_user(|fs| {
+            fs.delete(&fcb);
+            fs.file_size_records(&fcb).is_none()
+        });
+        if gone {
+            self.end_batch();
         }
     }
 
@@ -680,6 +771,8 @@ impl CpmFs {
                 if let (Some(k), true) = (&key, fresh) {
                     self.release_write(k);
                 }
+            } else if self.is_batch_file(fcb) {
+                self.hold_batch(fcb);
             }
             return made;
         }
@@ -700,7 +793,14 @@ impl CpmFs {
             return false;
         };
         match std::fs::File::create(&path) {
-            Ok(_) => true,
+            Ok(_) => {
+                // A batch is its writer's from the start, so no other prompt
+                // can take its first line.
+                if self.is_batch_file(fcb) {
+                    self.hold_batch(fcb);
+                }
+                true
+            }
             Err(_) => {
                 // Nothing was created, so hold nothing this call took — see
                 // write_record.

@@ -3963,11 +3963,14 @@ fn run_console_bridge<S>(
 /// `label` only names the source in the log — a local port ("A"), or a slave's
 /// port as the master sees it ("A@192.168.1.141") when the master is serving
 /// Kermit on a slave's behalf (`relay::run_master_relay_kermit`).
+///
+/// `Err` is the reason the file was not saved, which the server sends to the
+/// peer instead of acknowledging the file.
 pub(crate) fn commit_kermit_upload(
     label: &str,
     target_dir: &std::path::Path,
     rx: &crate::kermit::KermitReceive,
-) {
+) -> Result<(), &'static str> {
     use crate::telnet::TelnetSession;
     if TelnetSession::validate_filename(&rx.filename).is_err() {
         glog!(
@@ -3975,7 +3978,7 @@ pub(crate) fn commit_kermit_upload(
             label,
             crate::aichat::sanitize_for_terminal(&rx.filename)
         );
-        return;
+        return Err("Invalid filename");
     }
     // Defense-in-depth re-check: these serial paths bypass auth by
     // design, so re-validate the subdir before joining even though
@@ -3985,7 +3988,7 @@ pub(crate) fn commit_kermit_upload(
             "Serial Kermit server (Port {}): rejected upload {} — unsafe subdir",
             label, rx.filename
         );
-        return;
+        return Err("Invalid directory");
     }
     let dir = if rx.subdir.is_empty() {
         target_dir.to_path_buf()
@@ -3997,7 +4000,7 @@ pub(crate) fn commit_kermit_upload(
             "Serial Kermit server (Port {}): cannot create subdir {:?}: {}",
             label, dir, e
         );
-        return;
+        return Err("Folder could not be created");
     }
     let meta = crate::xmodem::YmodemReceiveMeta {
         size: rx.declared_size,
@@ -4026,16 +4029,17 @@ pub(crate) fn commit_kermit_upload(
                 "name collision"
             }
         ),
-        Err(e) => glog!(
-            "Serial Kermit server (Port {}): could not save {}: {:?}",
-            label, rx.filename, e
-        ),
+        Err(e) => {
+            glog!("Serial Kermit server (Port {}): could not save {}: {:?}", label, rx.filename, e);
+            return Err(e.for_peer());
+        }
     }
+    Ok(())
 }
 
 /// Run a persistent Kermit server directly on an already-open serial
 /// port.  Bridges the blocking wire to an async duplex (via
-/// [`run_kermit_bridge_inline`]) and runs [`crate::kermit::kermit_server_with_outcome`]
+/// [`run_kermit_bridge_inline`]) and runs [`crate::kermit::kermit_server_with_outcome_from`]
 /// on the async half — the same server entry point the `ATDT KERMIT`
 /// modem dial uses, but always-on and with no AT command layer.
 ///
@@ -4100,7 +4104,7 @@ fn run_kermit_server_port(
 ///
 /// **A failed exchange is not a lost port.**  Any transfer that fails --
 /// the user cancelled (their Kermit sends an Error packet), it ran out of
-/// retries, a packet arrived garbled -- comes back from the server as `Err`,
+/// retries, a file could not be saved -- comes back from the server as `Err`,
 /// and this loop used to `break` on it.  The bridge then saw the server's half
 /// close, the manager took that for the device going away, logged "closed;
 /// reopening when it returns" and reopened the port a second later: a wrong
@@ -4113,6 +4117,11 @@ fn run_kermit_server_port(
 /// and loop the same way.  When the device really goes, the bridge returns,
 /// drops its half -- so every read here ends at once -- and the caller aborts
 /// this task; the pause after an error keeps that short window from spinning.
+///
+/// **The `remote cd` folder is kept across a failed exchange**, because the
+/// peer still believes it is there: its next `remote delete` or `send` would
+/// otherwise act on the top folder.  It is forgotten when the peer ends the
+/// session or the idle timeout does, so the next caller starts at the top.
 async fn serve_kermit_on_wire<R, W>(
     r: &mut R,
     w: &mut W,
@@ -4124,20 +4133,29 @@ async fn serve_kermit_on_wire<R, W>(
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
+    let mut subdir = String::new();
     while !stop() {
         // is_tcp = false: raw serial wire, no telnet IAC escaping.
         // is_petscii = false: Kermit packets are protocol bytes, terminal
         // type is irrelevant on a serial line.  The on_file hook commits
         // each uploaded file to disk (the receiver only buffers in memory,
         // so without it uploads are silently dropped).
-        let served = crate::kermit::kermit_server_with_outcome(
+        let served = crate::kermit::kermit_server_with_outcome_from(
             r, w, false, false, verbose,
             |rx| commit_kermit_upload(label, target_dir, rx),
+            &mut subdir,
         )
         .await;
-        if let Err(e) = served {
-            glog!("Serial Kermit server (Port {}): transfer ended: {}; serving again", label, e);
-            tokio::time::sleep(Duration::from_millis(100)).await;
+        match served {
+            Ok(outcome) => {
+                if outcome.finished || outcome.idle_timeout {
+                    subdir.clear();
+                }
+            }
+            Err(e) => {
+                glog!("Serial Kermit server (Port {}): transfer ended: {}; serving again", label, e);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
         }
     }
 }
@@ -9711,7 +9729,7 @@ mod tests {
             resumed: false,
             subdir: String::new(),
         };
-        commit_kermit_upload(SerialPortId::A.label(), &dir, &rx);
+        commit_kermit_upload(SerialPortId::A.label(), &dir, &rx).expect("saved");
 
         let saved = std::fs::read(dir.join("hello.txt")).expect("file should be saved");
         assert_eq!(saved, b"kermit upload payload");
@@ -9737,7 +9755,7 @@ mod tests {
             resumed: false,
             subdir: String::new(),
         };
-        commit_kermit_upload(SerialPortId::A.label(), &dir, &rx);
+        assert!(commit_kermit_upload(SerialPortId::A.label(), &dir, &rx).is_err());
 
         // Nothing escaped the transfer dir.
         assert!(!dir.parent().unwrap().join("escape.txt").exists());
@@ -9765,9 +9783,9 @@ mod tests {
             resumed: false,
             subdir: String::new(),
         };
-        commit_kermit_upload(SerialPortId::A.label(), &dir, &mk(b"first"));
-        commit_kermit_upload(SerialPortId::A.label(), &dir, &mk(b"second"));
-        commit_kermit_upload(SerialPortId::A.label(), &dir, &mk(b"third"));
+        commit_kermit_upload(SerialPortId::A.label(), &dir, &mk(b"first")).unwrap();
+        commit_kermit_upload(SerialPortId::A.label(), &dir, &mk(b"second")).unwrap();
+        commit_kermit_upload(SerialPortId::A.label(), &dir, &mk(b"third")).unwrap();
 
         // Original untouched; the collisions land under dup0/dup1 (stem
         // is under 8 chars, so the number is appended).
@@ -12874,6 +12892,66 @@ mod tests {
         drop(peer);
         let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A failed transfer does not move the peer out of its `remote cd` folder;
+    /// FINISH does, so the next caller starts at the top.
+    #[tokio::test]
+    async fn test_a_failed_transfer_keeps_the_remote_cd_folder() {
+        use crate::kermit::{kermit_client_cwd, kermit_client_finish, kermit_client_mkdir};
+        use tokio::io::AsyncWriteExt;
+        let guard = crate::kermit::server_drill::DrillGuard::acquire("keepcd").await;
+        std::fs::create_dir_all(guard.dir.join("work")).unwrap();
+        let (server_end, peer) = tokio::io::duplex(4096);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let target = guard.dir.clone();
+        let server = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(server_end);
+            serve_kermit_on_wire(&mut r, &mut w, "T", &target, false, || stop_server.load(Ordering::SeqCst)).await;
+        });
+        let (mut r, mut w) = tokio::io::split(peer);
+        let pkt = |kind: u8, seq: u8, data: &[u8]| crate::kermit::build_packet(kind, seq, data, b'1', 0, 0, b'\r');
+        let drill = async {
+            kermit_client_cwd(&mut r, &mut w, "work", false, false, false).await.unwrap();
+            // An upload the peer cancels.  Its Send-Init's ACK is left unread;
+            // the reply to MKDIR is packet 0 as well, so read it away here.
+            w.write_all(&pkt(b'S', 0, b"~* @-#N1")).await.unwrap();
+            let mut state = crate::tnio::ReadState::default();
+            let ack = crate::kermit::read_packet(&mut r, false, false, b'1', b'\r', false, &mut state, None).await.unwrap();
+            assert_eq!(ack.kind, b'Y');
+            w.write_all(&pkt(b'E', 1, b"user cancelled")).await.unwrap();
+            kermit_client_mkdir(&mut r, &mut w, "here", false, false, false).await.unwrap();
+            kermit_client_finish(&mut r, &mut w, false, false, false).await.unwrap();
+            kermit_client_mkdir(&mut r, &mut w, "top", false, false, false).await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(60), drill).await.expect("the server stopped answering");
+        stop.store(true, Ordering::SeqCst);
+        drop((r, w));
+        let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+        assert!(guard.dir.join("work").join("here").is_dir(), "the failed transfer moved the peer to the top folder");
+        assert!(guard.dir.join("top").is_dir(), "FINISH did not return to the top folder");
+    }
+
+    /// The reason a file was not saved is handed back, so the peer can be told.
+    #[test]
+    fn test_commit_kermit_upload_reports_a_failed_save() {
+        let not_a_dir = std::env::temp_dir().join(format!("egw-knosave-{}", std::process::id()));
+        std::fs::write(&not_a_dir, b"in the way").unwrap();
+        let rx = crate::kermit::KermitReceive {
+            filename: "lost.txt".to_string(),
+            data: b"payload".to_vec(),
+            declared_size: None,
+            text_declared: false,
+            modtime: None,
+            mode: None,
+            flavor: crate::kermit::KermitFlavor::Unknown(String::new()),
+            resumed: false,
+            subdir: String::new(),
+        };
+        let saved = commit_kermit_upload("T", &not_a_dir, &rx);
+        let _ = std::fs::remove_file(&not_a_dir);
+        assert!(saved.is_err());
     }
 
     /// **Every Kermit server command, through an always-on serial port** --

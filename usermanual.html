@@ -946,7 +946,7 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>cpm_boot_speed</code></td><td>string</td><td><code>auto</code></td><td>How fast may a booted guest run?  <code>auto</code> = the speed the processor you chose actually ran at (2&nbsp;MHz for 8080, 4&nbsp;MHz for Z80); <code>unlimited</code> = as fast as this host can, which is what every version before 0.9.5 did; or a number of megahertz.  Measured, unlimited reached 16.65&nbsp;MHz while playing SPACEWAR over telnet &mdash; about eight times an Altair 8800 &mdash; so the Dazzler games were unplayable, delay loops vanished and music routines were noise.  Read when a boot starts.</td></tr>
         <tr><td><code>cpm_emu_max_minstr</code></td><td>u32</td><td><code>2000</code></td><td>CP/M emulator runaway ceiling, in millions of instructions per program run (2000&nbsp;=&nbsp;2&nbsp;billion). Bounds a compute-bound <code>.COM</code> that never reads the console; must be &ge;&nbsp;1, and anything above <strong>1000000</strong> is <em>capped</em> at that rather than refused &mdash; asking for &ldquo;no limit&rdquo; gets you as close as this goes, which at emulated speed is many hours of continuous running. Bounds one transient in the <em>emulator</em> only; a booted disk is the session and has no ceiling. See §8.11.</td></tr>
         <tr><td><code>cpm_emu_uart</code></td><td>string</td><td><code>rc2014_1b</code></td><td>How the emulated CP/M reaches the virtual modem. Defaults to <code>rc2014_1b</code> (0x82/0x83), the port the bundled EGT8080 terminal expects, so the two work together untouched; every UI offers a one-click &ldquo;Default port&rdquo; to come back to it. <code>off</code> = none; a machine/port profile such as <code>rc2014_1b</code> (RC2014 SIO/2 0x82/0x83) or <code>altair_2sio1</code> (Altair 88‑2SIO 0x10/0x11); <code>aux</code> (BDOS AUX: device, for SC126/RomWBW); or <code>hbios_1</code>/<code>hbios_2</code> (RomWBW HBIOS serial unit, via <code>RST 8</code>). Case does not matter, and a value it does not recognise is treated as <code>off</code>. See §8.11.</td></tr>
-        <tr><td><code>cpm_boot_image</code></td><td>string</td><td><em>(empty)</em></td><td>What the CP/M menu item runs. Empty = the CP/M emulator (our BDOS, drives A:&ndash;P:, EGT8080, the virtual modem). A bare filename in <code>CPM/images</code> instead cold-boots that disk on the emulated controller its boot loader names, and the disk&rsquo;s own operating system takes the whole machine &mdash; no jail, no <code>A&gt;</code> from us, no EGT8080. The image is opened <strong>writable</strong> unless <code>cpm_boot_writable</code> is turned off. A name that is not in the folder falls back to the emulator and is shown as <code>(missing)</code>; one that is there but will not start here &mdash; no boot program, or a boot program that runs into silence on this hardware &mdash; is shown as <code>(not bootable)</code> and does the same. See §8.11.</td></tr>
+        <tr><td><code>cpm_boot_image</code></td><td>string</td><td><em>(empty)</em></td><td>What the CP/M menu item runs. Empty = the CP/M emulator (our BDOS, drives A:&ndash;P:, EGT8080, the virtual modem). A bare filename in <code>CPM/images</code> instead cold-boots that disk on the emulated controller its boot loader names, and the disk&rsquo;s own operating system takes the whole machine &mdash; no jail, no <code>A&gt;</code> from us, no EGT8080. The image is opened <strong>writable</strong> unless <code>cpm_boot_writable</code> is turned off. A name that is not in the folder falls back to the emulator and is shown as <code>(missing)</code>; one that is there but is not known to start here &mdash; no boot program, or a boot program that runs into silence on this hardware &mdash; is shown as <code>(may not boot)</code> and is booted anyway, with a warning. See §8.11.</td></tr>
         <tr><td><code>cpm_boot_machine</code></td><td>string</td><td><code>auto</code></td><td>Which machine a <em>booted</em> disk runs on &mdash; its console <strong>and</strong> its disk controllers. <code>auto</code> reads the ports the disk&rsquo;s own boot loader drives, so ordinarily you set nothing; when a disk does not say plainly, the Altair 88-2SIO machine stands and the boot screen says which happened. Set it explicitly to override. Getting it wrong looks like a broken disk: the image loads, reads its sectors and then goes silent, because the guest is printing to hardware that is not there. See §8.11.</td></tr>
         <tr><td><code>cpm_boot_rom</code></td><td>string</td><td><code>off</code></td><td>A monitor ROM loaded into a <em>booted</em> disk&rsquo;s machine before it starts. Some disks print through a routine that was never on the disk, because on the machine they were built for it was already in memory; such a disk boots into silence and neither it nor the gateway is at fault. <code>DISK11.DSK</code> is one &mdash; it checks for CUTER at <code>0xC000</code> and says so in as many words. The files are not shipped: put one in <code>CPM/roms/</code>, or let any CP/M settings screen fetch it. Ignored by the emulator. See &sect;8.11.</td></tr>
         <tr><td><code>cpm_boot_backspace</code></td><td>string</td><td><code>backspace</code></td><td>What a <em>booted</em> disk is handed when you press Backspace. Your terminal&rsquo;s key sends DEL (<code>7Fh</code>), which most of these operating systems read as a Teletype <em>rubout</em>: they delete the character and then print the character they deleted, so <code>TESTING</code> backspaced over reads <code>TESTINGGNIT</code>. <code>backspace</code> sends BS (<code>08h</code>) instead, which they erase on; <code>rubout</code> passes the key through, which is what CP/M 1.x wants &mdash; there the rubout is the editing key and BS prints a literal <code>^H</code>. This is the whole answer now: the telnet boot picker that used to ask again per disk was removed in 0.9.2. Ignored by the CP/M emulator, which reads its own console line and accepts either. See §8.11.</td></tr>
@@ -978,13 +978,13 @@ second listener cannot bind, and the startup warning says
         <tr><td><code>kermit_block_check_type</code></td><td>u8</td><td><code>3</code></td><td>1 = 6-bit checksum, 2 = 12-bit checksum, 3 = CRC-16/KERMIT.</td></tr>
         <tr><td><code>kermit_long_packets</code></td><td>bool</td><td><code>true</code></td><td>Advertise long-packet capability.</td></tr>
         <tr><td><code>kermit_sliding_windows</code></td><td>bool</td><td><code>true</code></td><td>Advertise sliding-window capability.</td></tr>
-        <tr><td><code>kermit_streaming</code></td><td>bool</td><td><code>true</code></td><td>Skip per-packet ACKs on reliable links (TCP/SSH).</td></tr>
+        <tr><td><code>kermit_streaming</code></td><td>bool</td><td><code>true</code></td><td>Skip per-packet ACKs on reliable links (TCP/SSH). Used only between two Ethernet Gateways; other Kermits use sliding windows instead.</td></tr>
         <tr><td><code>kermit_attribute_packets</code></td><td>bool</td><td><code>true</code></td><td>Send/accept A-packets carrying size, mtime, mode, resume.</td></tr>
         <tr><td><code>kermit_repeat_compression</code></td><td>bool</td><td><code>true</code></td><td>Encode runs of identical bytes with the repeat-prefix.</td></tr>
-        <tr><td><code>kermit_8bit_quote</code></td><td>string</td><td><code>auto</code></td><td>8th-bit quoting policy: <code>auto</code> (when peer asks), <code>on</code>, or <code>off</code>.</td></tr>
-        <tr><td><code>kermit_resume_partial</code></td><td>bool</td><td><code>false</code></td><td>Resume partial uploads using A-packet disposition='R'. Off by default — a peer that ignores disposition='R' would corrupt the result.</td></tr>
+        <tr><td><code>kermit_8bit_quote</code></td><td>string</td><td><code>auto</code></td><td>8th-bit quoting policy: <code>auto</code> (when the peer asks), <code>on</code> (ask for it; used if the peer agrees), or <code>off</code> (never, even if the peer asks).</td></tr>
+        <tr><td><code>kermit_resume_partial</code></td><td>bool</td><td><code>false</code></td><td>Resume a partly sent file, in either direction, when both sides agree. The sending Kermit has to ask for it (C-Kermit: <code>RESEND</code>); a plain <code>SEND</code> sends the whole file. Off by default &mdash; the part already on disk is trusted, not compared.</td></tr>
         <tr><td><code>kermit_resume_max_age_hours</code></td><td>u32</td><td><code>168</code></td><td>Maximum age of a partial file we'll resume (default one week).</td></tr>
-        <tr><td><code>kermit_locking_shifts</code></td><td>bool</td><td><code>false</code></td><td>Use SO/SI region markers instead of per-byte 8th-bit prefix when the peer advertises CAPAS_LOCKING_SHIFT.</td></tr>
+        <tr><td><code>kermit_locking_shifts</code></td><td>bool</td><td><code>false</code></td><td>Use SO/SI region markers instead of a prefix on every 8-bit byte when the peer advertises CAPAS_LOCKING_SHIFT. Needs 8th-bit quoting negotiated too, so set <code>kermit_8bit_quote = on</code>. Two gateways using it must both be 1.1.4 or later, or both older.</td></tr>
         <tr><td><code>kermit_server_enabled</code></td><td>bool</td><td><code>false</code></td><td>Run the standalone Kermit-server TCP listener at startup.</td></tr>
         <tr><td><code>kermit_server_port</code></td><td>u16</td><td><code>2424</code></td><td>Kermit-server listen port.</td></tr>
         <tr><td><code>ftp_enabled</code></td><td>bool</td><td><code>false</code></td><td>Run the FTP server at startup (see &sect;8.12).</td></tr>
@@ -1625,6 +1625,12 @@ A relayed caller <em>is</em>: the slave authenticated to this master, the
 person at the far end did not. Up to and including version 1.0.0 none of
 them were asked, so on such a machine with security off any visitor who
 reached the telnet port could take the computer down.
+<br><br>
+A <code>NOPASSWD</code> rule for some <em>other</em> command can make
+<code>sudo</code> say that no password is needed here when one is. The
+computer then refuses the command after the goodbye screen. The page tells you
+that the computer is still running; choose the item again and it asks for the
+password.
 </aside>
 
 <aside class="note">
@@ -1709,7 +1715,7 @@ immediately to running services where possible.
     <dt><span class="kbd">G</span> Gateway Configuration</dt>
     <dd>Outbound gateway settings — <span class="kbd">T</span> telnet mode (Telnet / Raw TCP), <span class="kbd">C</span> cooperative TTYPE / NAWS, <span class="kbd">N</span> CR NUL, <span class="kbd">S</span> SSH-gateway auth mode, <span class="kbd">P</span> PETSCII translation, and <span class="kbd">W</span> / <span class="kbd">R</span> the terminal width and rows (0 = auto).</dd>
     <dt><span class="kbd">M</span> Serial Configuration</dt>
-    <dd>Opens an A/B picker submenu listing both ports with their current status.  Pick a port to enter that port's settings menu, where you can cycle its mode (per-port <span class="kbd">T</span>: <em>Mode: Modem/Console/Kermit</em>), set its device, baud, framing, flow control, saved AT profile (<span class="kbd">A</span>, modem mode: the <code>AT&amp;W</code> state &mdash; E/V/Q, X, &amp;D, &amp;K, &amp;C, S-registers and the four stored numbers, used at the next <code>ATZ</code> or port start), dialup mapping, and ring emulator.  Each port's settings are fully independent and persist under separate <code>serial_a_*</code> / <code>serial_b_*</code> keys (<code>serial_a_mode</code> / <code>serial_b_mode</code> = <code>modem</code>, <code>console</code>, or <code>kermit</code>).  The per-port <span class="kbd">T</span> item is hidden only on the port the caller arrived on (flipping that port would tear down the caller's own connection before it could confirm); the other port's <span class="kbd">T</span> stays available.</dd>
+    <dd>Opens an A/B picker submenu listing both ports with their current status.  Pick a port to enter that port's settings menu, where you can cycle its mode (per-port <span class="kbd">T</span>: <em>Mode: Modem/Console/Kermit</em>), set its device, baud, framing, flow control, saved AT profile (<span class="kbd">A</span>, modem mode: the <code>AT&amp;W</code> state &mdash; E/V/Q, X, &amp;D, &amp;K, &amp;C, S-registers and the four stored numbers, used at the next <code>ATZ</code> or port start), dialup mapping, and ring emulator.  Each port's settings are fully independent and persist under separate <code>serial_a_*</code> / <code>serial_b_*</code> keys (<code>serial_a_mode</code> / <code>serial_b_mode</code> = <code>modem</code>, <code>console</code>, or <code>kermit</code>).  The per-port <span class="kbd">T</span> item, like every setting that restarts the port, is hidden only on the port the caller arrived on (the restart would end the caller's own call); the other port's settings all stay available.</dd>
     <dt><span class="kbd">S</span> Server Configuration</dt>
     <dd>Listen ports and enable flags for telnet, SSH, the standalone Kermit server, the configuration web UI and the FTP server; max sessions, idle timeout, the connection-rate limit, the network-safety opt-out (<code>disable_ip_safety</code>), <span class="kbd">M</span> <em>Master/Slave</em>, Restart server, and <span class="kbd">F</span> <em>Test ports</em> (&sect;5.6.1).</dd>
     <dt><span class="kbd">F</span> File Transfer</dt>
@@ -3116,11 +3122,11 @@ File Transfer path also shows a per-file summary of received files
         <tr><td><code>remote space</code></td><td>G $</td><td>Report free disk bytes at the current effective directory.</td></tr>
         <tr><td><code>remote kermit</code></td><td>G K</td><td>Identify the server (<code>Ethernet Gateway Kermit 1.1.4</code>).</td></tr>
         <tr><td><code>remote help</code></td><td>G H / G ?</td><td>List supported subcommands.</td></tr>
-        <tr><td><code>remote delete &lt;file&gt;</code> / <code>remote era</code></td><td>G E</td><td>Delete a file in the current effective directory. Path-traversal rejected; missing files return E-packet (not silent ACK). One filename per call &mdash; no wildcard expansion. A disk image the CP/M emulator is using (mounted or booted), or a file a CP/M program is writing, is refused with an E-packet saying so.</td></tr>
-        <tr><td><code>remote rename &lt;old&gt; &lt;new&gt;</code></td><td>G R</td><td>Rename a file in place. Both names field-encoded per spec &sect;6.7. Server refuses if the destination already exists, to avoid silent clobber, and refuses to rename a disk image the CP/M emulator is using.</td></tr>
+        <tr><td><code>remote delete &lt;file&gt;</code> / <code>remote era</code></td><td>G E</td><td>Delete a file in the current effective directory. Path-traversal rejected; missing files return E-packet (not silent ACK). One filename per call &mdash; no wildcard expansion. A disk image the CP/M emulator is using (mounted or booted), or a file a CP/M program is writing, is refused with an E-packet saying so, and so is a file an FTP client is uploading.</td></tr>
+        <tr><td><code>remote rename &lt;old&gt; &lt;new&gt;</code></td><td>G R</td><td>Rename a file in place. Both names field-encoded per spec &sect;6.7. Server refuses if the destination already exists, to avoid silent clobber, and refuses to rename a disk image the CP/M emulator is using, the <code>CPM</code> folder or any folder in it, or a file an FTP client is uploading.</td></tr>
         <tr><td><code>remote type &lt;file&gt;</code></td><td>G T</td><td>Display a file's contents on the peer's terminal via the X+Z inverse-transfer pattern. Intended for text files; binaries will spew control bytes.</td></tr>
         <tr><td><code>remote mkdir &lt;dir&gt;</code></td><td>G m</td><td>Create an empty subdirectory under the current effective directory. Wire letter is <em>lowercase</em> <code>m</code> (per C-Kermit's <code>setgen('m', &hellip;)</code>) &mdash; distinct from <code>M</code> reserved for <code>remote message</code>.</td></tr>
-        <tr><td><code>remote rmdir &lt;dir&gt;</code></td><td>G d</td><td>Remove an <em>empty</em> directory. Lowercase <code>d</code> wire letter &mdash; distinct from <code>D</code> (DIRectory listing). Non-empty directories are refused; clear contents first with <code>remote delete</code>.</td></tr>
+        <tr><td><code>remote rmdir &lt;dir&gt;</code></td><td>G d</td><td>Remove an <em>empty</em> directory. Lowercase <code>d</code> wire letter &mdash; distinct from <code>D</code> (DIRectory listing). Non-empty directories are refused; clear contents first with <code>remote delete</code>. The <code>CPM</code> folder and the folders in it are refused too.</td></tr>
         <tr><td><code>finish</code> / <code>bye</code> / <code>logout</code> / <code>remote exit</code></td><td>G F / G L / G I / G X</td><td>End the protocol session politely. The gateway accepts all four since C-Kermit emits different letters for them (e.g. <code>logout</code> sends G I, <code>remote exit</code> sends G X).</td></tr>
         <tr><td><em>any other</em> <code>remote ...</code></td><td>G <em>letter</em></td><td>Refused with an explicit E-packet (per spec &sect;6) so the peer's UI surfaces a clean &ldquo;command not supported&rdquo; error instead of a phantom-success ACK.</td></tr>
     </tbody>
@@ -3186,6 +3192,11 @@ This behavior is identical across all five Kermit-server entry paths
 &mdash; the telnet/SSH File Transfer menu, the standalone TCP listener,
 serial Kermit Server Mode, <code>ATDT KERMIT</code> (&sect;9), and a slave's
 relayed Kermit port (&sect;9.14.3).
+</p>
+<p>
+If a file cannot be saved, for example because the disk is full, your Kermit
+is told so with an Error packet, and does not report the file as sent.  An
+upload is refused at its start when the disk is more than 90% full.
 </p>
 </aside>
 
@@ -3253,17 +3264,25 @@ Kermit ends it the same way.
 The gateway negotiates the full set of modern Kermit extensions: long
 packets (up to 9024 bytes per packet), sliding windows (up to 31
 outstanding packets with selective-repeat retransmit), streaming
-(no per-packet ACKs on reliable links), CRC-16 block check, attribute
-packets carrying file size + mtime + mode + record format + creator ID +
-~10 other typed metadata fields, repeat-count compression, RESEND
-(resume partial uploads), and locking shifts (SO/SI region quoting for
+(no per-packet ACKs on reliable links, between two Ethernet Gateways),
+CRC-16 block check, attribute packets carrying the file's size, date,
+permissions, type and system, repeat-count compression, RESEND
+(resume a partly sent file), and locking shifts (SO/SI region quoting for
 8-bit transit on 7-bit links).
 </p>
 
 <p>
+The receiving Kermit may refuse a file after reading its attributes, for
+example because it already has a newer copy.  The gateway then skips that
+file, sends the rest, and ends with <code>Refused by receiver</code>, the
+file's name and the reason.
+</p>
+
+<p>
 Two of these are off by default and gated behind config keys:
-<code>kermit_resume_partial</code> for RESEND (off because a peer that
-doesn't honor <code>disposition='R'</code> would corrupt the result), and
+<code>kermit_resume_partial</code> for RESEND (off because the part already
+on disk is trusted, not compared: a different file of the same name would be
+joined to the new one), and
 <code>kermit_locking_shifts</code> for SO/SI quoting (off because no
 modern peer uses it &mdash; QBIN per-byte 8th-bit prefixing covers the
 same use case).
@@ -3426,14 +3445,14 @@ shows where you are: <code>A&gt;</code> at the drive root, and
     <tbody>
         <tr><td><code>DIR [pattern]</code></td><td><code>LS</code></td><td>List the current directory, or a wildcard / path match. Naming a subdirectory lists its contents (<code>DIR&nbsp;SUB</code> is the same as <code>DIR&nbsp;SUB/</code>). Directories show as <code>&lt;DIR&gt;</code>, files with their size.</td></tr>
         <tr><td><code>FIND pattern</code></td><td><code>WHERE</code></td><td>Recursively search <em>all</em> of drive A: (not just the current directory) for files whose name matches the wildcard, printing each hit's full A: path. Matches files only; the walk is bounded (scan + result caps) and never follows symlinks, so it stays inside the transfer-directory jail.</td></tr>
-        <tr><td><code>TYPE file</code></td><td>&mdash;</td><td>Display a <em>text</em> file a screenful at a time (see pagination below). Binary files are refused.</td></tr>
+        <tr><td><code>TYPE file</code></td><td>&mdash;</td><td>Display a <em>text</em> file a screenful at a time (see pagination below). Lines may end in CR&nbsp;LF, LF, or CR alone (Commodore), and the <code>^Z</code> padding CP/M adds at the end is not shown. Binary files are refused.</td></tr>
         <tr><td><code>DUMP file</code></td><td>&mdash;</td><td>Hex + ASCII dump, paginated (8 bytes/row on a 40-column PETSCII screen, 16 on wider terminals).</td></tr>
         <tr><td><code>ERA file</code></td><td><code>DEL</code>, <code>RM</code></td><td>Erase a file, or every file matching a wildcard (mass erase asks <code>(Y/N)</code> first). Refuses directories.</td></tr>
         <tr><td><code>REN new=old</code></td><td><code>RENAME</code></td><td>Rename a file <em>within one directory</em> (also accepts <code>REN old new</code>). Refuses to overwrite an existing name. Cross-directory relocation is <code>MOVE</code>.</td></tr>
         <tr><td><code>COPY dst src</code></td><td><code>PIP dst=src</code>, <code>CP</code></td><td>Copy a file; either operand may be path-qualified. Never overwrites an existing destination. A wildcard source copies each match into a directory destination.</td></tr>
         <tr><td><code>MOVE dst src</code></td><td><code>MV</code></td><td>Relocate a file across directories. Never overwrites an existing destination. (An invented verb &mdash; stock CP/M has no move.)</td></tr>
         <tr><td><code>MKDIR name</code></td><td><code>MD</code></td><td>Create a subdirectory.</td></tr>
-        <tr><td><code>RMDIR name</code></td><td><code>RD</code></td><td>Remove an <em>empty</em> subdirectory (refuses a non-empty directory, the current directory, and the drive root).</td></tr>
+        <tr><td><code>RMDIR name</code></td><td><code>RD</code></td><td>Remove an <em>empty</em> subdirectory (refuses a non-empty directory, the current directory, the drive root, and the CP/M emulator&rsquo;s own folders under <code>CPM</code>).</td></tr>
         <tr><td><code>CD [path]</code></td><td><code>CHDIR</code></td><td>Change directory. <code>CD</code> or <code>CD /</code> returns to the root, <code>CD ..</code> goes up one level, <code>CD name</code> descends.</td></tr>
         <tr><td><code>PWD</code></td><td>&mdash;</td><td>Print the current drive-A path.</td></tr>
         <tr><td><code>STAT [file]</code></td><td>&mdash;</td><td>With no argument, summarise the directory (file count, bytes used, disk-space indicator); with a file, show its size and, on 80-column terminals, its 128-byte record count.</td></tr>
@@ -3507,7 +3526,10 @@ the CP/M / DOS wildcards <code>*</code> (any run of characters) and
 <code>?</code> (exactly one character), matched case-insensitively against
 the whole filename &mdash; e.g. <code>DIR&nbsp;*.TXT</code>,
 <code>ERA&nbsp;*.BAK</code>, <code>COPY&nbsp;BACKUP/&nbsp;*.DAT</code>. A
-wildcard <code>ERA</code> confirms before deleting.
+wildcard <code>ERA</code> confirms before deleting. A wildcard
+<code>COPY</code> skips a file that already exists in the destination, is over
+8&nbsp;MB, or could not be written, and reports how many it skipped
+(<code>3 copied, 1 skipped.</code>).
 </p>
 
 <p>
@@ -3517,7 +3539,9 @@ machine &mdash; and a file a CP/M program has open for writing, and say why
 (<code>In use by the CP/M emulator.</code>). Deleting or renaming one would
 lose the work saved to it. A wildcard <code>ERA</code> erases the rest and
 reports how many it kept. Unmount the disk, or leave the booted machine, and
-the file is an ordinary file again.
+the file is an ordinary file again. A name that an FTP client is uploading to
+is left alone too, also as a <code>COPY</code>, <code>MOVE</code> or
+<code>REN</code> destination (<code>Being uploaded by FTP.</code>).
 </p>
 
 <h3>Pagination</h3>
@@ -3892,8 +3916,11 @@ have worked is a fault you could not work around, while letting one through
 only costs a session.  And if you want a disk the list does not show, every
 surface has a way to name one directly: <code>T</code> on the telnet picker
 prompts for a filename, the web page has a box under the dropdown, and the
-desktop has a Browse button beside it.  None of them re-applies the test &mdash;
-that would refuse exactly the disk you are reaching for.
+desktop has a Browse button beside it.  A disk you name this way is booted even
+if it is not known to start here.  The setting is marked
+<code>(may not boot)</code>, and a warning is shown before the disk starts.  If
+the screen stays blank, press ESC twice to leave.  If the disk has no boot
+program at all, the gateway says so and waits for a key.
 </p>
 
 <p>
@@ -3939,7 +3966,9 @@ disk, mount another <em>hard disk</em> image.
 <strong>Booting is not mounting.</strong> Inside a booted disk there is no jail,
 no <code>A&gt;</code> from us, no <code>EXIT</code>, no EGT8080 and no drives
 A:&ndash;P: of ours &mdash; the guest owns the machine and talks to hardware.
-Press <strong>ESC twice</strong> to return to the gateway. The image is opened
+Press <strong>ESC twice</strong> (on a Commodore, the back-arrow
+<span class="kbd">&larr;</span> twice) to return to the gateway. One ESC goes to
+the guest, and an ESC followed by an arrow key does not leave. The image is opened
 <strong>writable</strong> and held by <strong>one session</strong> at a time: a
 booted guest writes raw sectors and nothing above it understands the format well
 enough to catch a mistake, but an operating system that cannot save loses the
@@ -4050,22 +4079,28 @@ finishes.
 </p>
 
 <p>
-Three behaviours are inherited from real CP/M&nbsp;2.2 rather than invented, and
-are worth knowing because two of them surprise people:
+A few behaviours are worth knowing; the first two come from real
+CP/M&nbsp;2.2 and surprise people:
 </p>
 
 <ul>
     <li><strong>An error ends the batch.</strong> A command the processor does
     not recognise erases <code>$$$.SUB</code> and returns you to the keyboard;
     the remaining lines do not run. This is CP/M&rsquo;s behaviour, not a
-    limitation of the emulator.</li>
+    limitation of the emulator. Stopping a program with
+    <span class="kbd">ESC</span> twice, or a program that reaches the
+    instruction ceiling, ends the batch too.</li>
     <li><strong>Batches only work from drive A:.</strong> The command processor
     reads <code>$$$.SUB</code> from A: whatever drive is current, while
     <code>SUBMIT.COM</code> writes it to the <em>current</em> drive. Start a
     submit from B: and the file lands on B:, where nothing reads it &mdash; so
     nothing happens. That is exactly how real CP/M&nbsp;2.2 behaves.</li>
     <li><strong>Leaving the emulator abandons a running batch</strong> rather
-    than resuming it in a later session.</li>
+    than resuming it in a later session. A dropped connection counts as
+    leaving.</li>
+    <li><strong>One batch at a time.</strong> The drives are shared, so a batch
+    belongs to the session that started it. Other sessions keep working from the
+    keyboard, and cannot start a batch of their own until it ends.</li>
 </ul>
 
 <p>
@@ -4488,6 +4523,15 @@ pipe; <code>+++</code> returns to command mode and <code>ATH</code> hangs up.
 </p>
 
 <p>
+<strong>A connected call stays up when the program ends</strong>, as it does on a
+real modem. It is still there for the next program you run, and until then
+nothing reads it and the far end stays busy. It ends when a program sends
+<code>ATH</code> (after <code>+++</code>), when the far end hangs up, or when you
+leave the emulator. A dial still in progress, or a call still ringing, does not
+stay: it is dropped when the program ends.
+</p>
+
+<p>
 It can also dial <strong>this gateway&rsquo;s own menu</strong>:
 <code>ATDT ethernetgateway</code> (or <code>ethernet-gateway</code>, or the
 built-in number <code>1001000</code>) &mdash; the same targets the physical
@@ -4524,7 +4568,12 @@ character, above 127 none, <code>S3</code>/<code>S4</code> the line endings
 around result codes, <code>S7</code> peer-dial carrier wait, <code>S12</code>
 escape guard time),
 <code>&amp;C</code>/<code>&amp;D</code> DCD/DTR, <code>ATZ</code> / <code>AT&amp;F</code>
-reset, and <code>ATI</code> identify. Carrier is surfaced to the guest as the
+reset (both hang up first, as on the serial ports), and <code>ATI</code> identify.
+A register above <code>S27</code>, or a value that is missing or above 255,
+answers <code>ERROR</code>. So do <code>ATDL</code> and
+<code>ATDS</code><em>n</em>: this modem has no redial and no stored numbers.
+<code>S7</code> also limits a network dial: the name lookup, and each address the
+name has. Carrier is surfaced to the guest as the
 UART&rsquo;s DCD bit, and flow control is honoured both ways (the UART reports
 transmit-not-ready and the peer is back-pressured rather than dropping bytes
 when either side outruns the other).
@@ -4606,7 +4655,8 @@ at once.
   make or remove folders. Wildcards work, so <code>mget&nbsp;*.prg</code> and
   <code>mdelete</code> behave as they do on any FTP server. Everything stays
   inside the transfer directory. While one session uploads a file, another
-  session cannot replace, delete or rename it. An upload is written to a
+  session cannot replace, delete or rename it, or rename the folder it is
+  going into. An upload is written to a
   hidden <code>.egw-ftp-</code> file beside its target and renamed into place
   when complete; one left behind by a crash or power cut never shows in a
   listing, and can be deleted on the gateway machine itself.</li>
@@ -4721,12 +4771,14 @@ the other port.
 </p>
 
 <aside class="warn">
-<span class="label">Serial lockout protection</span>
-When you change parameters from a serial session (i.e. through the modem
-itself), the server asks for confirmation and <em>reverts</em> if you don't
-respond within 60 seconds. If your new baud rate is wrong, your serial
-terminal will stop echoing and you will simply wait out the timer — your old
-settings come back unchanged.
+<span class="label">Changing the port you are connected through</span>
+While you are dialed in on a port, you cannot change the settings of that port
+that need a restart, because the restart would end your call. These are
+enabled, mode, device, baud rate, framing, flow control, carrier and PETSCII
+(<code>AT+PETSCII</code> still sets PETSCII from the terminal). The menu does not
+offer them and says why. The gateway PETSCII choice, the dialup mapping and the
+AT profile can still be changed. For the rest, connect by telnet or SSH, or
+through the other port, or use the web page or the desktop window.
 </aside>
 
 <p>
@@ -4856,7 +4908,9 @@ CP/M copy to keep in step.  A built-in entry, <code>1001000</code>, always maps 
 the local gateway menu (equivalent to <code>ATDT ethernetgateway</code>) and
 cannot be deleted &mdash; that one works from the emulator too.  Numbers are matched by digits only — dashes, spaces,
 and parentheses are ignored — so <code>555-1234</code> and <code>5551234</code>
-hit the same entry.
+hit the same entry.  In <code>dialup.conf</code> a line that starts with
+<code>#</code> is a comment, so a <code>#</code> typed at the start of a number
+is left off when the mapping is saved.
 </p>
 
 <aside class="note">
@@ -5344,7 +5398,7 @@ standalone TCP listener serves (§8.8), but permanent instead of dialed.
 
 <ul>
     <li>Point a Kermit client on the attached hardware at the wire and drive its server commands (<code>SEND</code>, <code>GET</code>, <code>DIR</code>, <code>FINISH</code>, <code>BYE</code>).  Uploaded files land in the configured <code>transfer_dir</code> with the same filename / path-safety validation as every other Kermit path.  An upload whose name already exists is <strong>renamed</strong>, never dropped or overwritten: the base name is numbered DOS/CP-M-Kermit style, kept within 8 characters (e.g. <code>abcdefgh.txt</code> &rarr; <code>abcdefg0.txt</code> &hellip; <code>abcdefg9.txt</code> &rarr; <code>abcdef10.txt</code>; a shorter name like <code>hi.txt</code> &rarr; <code>hi0.txt</code>).  A verified resume still replaces its own partial in place.</li>
-    <li>The server re-arms after every completed exchange (FINISH / BYE / idle) so the wire stays a live server for as long as the port is open, and it reopens the device automatically if it disappears (e.g. a USB-serial adapter or socat bridge that comes and goes) &mdash; the same reopen policy as modem mode.</li>
+    <li>The server re-arms after every completed exchange (FINISH / BYE / idle) so the wire stays a live server for as long as the port is open, and it reopens the device automatically if it disappears (e.g. a USB-serial adapter or socat bridge that comes and goes) &mdash; the same reopen policy as modem mode.  A <code>remote cd</code> folder is kept when a transfer fails or is cancelled; FINISH, BYE or the idle timeout returns the port to the top of <code>transfer_dir</code>.</li>
     <li>Authentication and the telnet menu are bypassed by design, the same posture as <code>allow_atdt_kermit</code> and the dedicated Kermit TCP listener.  Enable it only on trusted serial lines.</li>
     <li>A Kermit-Server-mode port only ever <em>serves</em>: it is not a Serial Gateway bridge target and is not dialable via peer-dial (§9.2.3), so it does not appear as a selectable target in those menus.</li>
 </ul>
@@ -6398,9 +6452,11 @@ timeout, tagged with the protocol (<code>XMODEM recv:</code>,
 <h2>16.8 Stuck Serial Session After Parameter Change</h2>
 
 <p>
-If you change baud from a serial session with mismatched terminal settings,
-don't panic. The gateway waits up to 60 seconds for confirmation and reverts
-automatically on timeout. Within 60 seconds your old settings come back.
+If the terminal on a serial port shows garbage or nothing after the port's baud
+rate or framing was changed, the terminal and the port no longer match. Set the
+terminal to the new values, or connect by telnet or SSH (or open the web page)
+and set the port back. A caller dialed in on a port cannot change that port's
+baud rate or framing, so this only follows a change made from somewhere else.
 </p>
 
 <h2 id="ch16-c64garble">16.9 Garbled Input from a Commodore 64 (Bit-Banged Serial)</h2>
@@ -6951,7 +7007,7 @@ above a stated maximum is clamped to that maximum.
         <tr><td><code>conn_rate_max</code></td><td>u32</td><td><code>20</code></td><td>0 = off</td><td>Per-IP connection rate limit for telnet, SSH and FTP: the most connections one address may open inside <code>conn_rate_window_secs</code>. Separate from the login lockout (§7.3); never applied to the web listener. See §3.3.</td></tr>
         <tr><td><code>conn_rate_window_secs</code></td><td>u64</td><td><code>60</code></td><td>&ge; 1</td><td>The window, in seconds, that <code>conn_rate_max</code> is counted over.</td></tr>
         <tr><td><code>cpm_boot_backspace</code></td><td>string</td><td><code>backspace</code></td><td><code>backspace</code>, <code>rubout</code></td><td>Which byte a <em>booted</em> disk gets for the Backspace key. Measured across 38 bootable images: 30 erase on BS (<code>08h</code>), most reading DEL as a rubout that reprints the deleted character; 8 of them accept either; CP/M 1.3, 1.4, the 1975 build and Tarbell CP/M 1.3 are the opposite and need <code>rubout</code>. Ignored by the emulator. See §8.11.</td></tr>
-        <tr><td><code>cpm_boot_image</code></td><td>string</td><td><em>(empty)</em></td><td>empty, or a filename in <code>CPM/images</code></td><td>What the CP/M menu item runs. Empty = the CP/M emulator. A bare filename cold-boots that disk on the emulated controller its boot loader names and gives the disk&rsquo;s own operating system the whole machine &mdash; no jail, no <code>A&gt;</code> from us, no EGT8080, no <code>EXIT</code>; press ESC twice to leave. Over telnet a long paste is held back while the guest reads it rather than dropped, so ESC ESC typed behind one waits its turn &mdash; or about two seconds, if the guest has stopped reading. Opened <strong>writable</strong> unless <code>cpm_boot_writable</code> is turned off, and held by one session. A name that is not in the folder falls back to the emulator and is shown as <code>(missing)</code>; one that will not start here, whether because it carries no boot program or because it needs hardware this gateway does not emulate, shows <code>(not bootable)</code>. See §8.11.</td></tr>
+        <tr><td><code>cpm_boot_image</code></td><td>string</td><td><em>(empty)</em></td><td>empty, or a filename in <code>CPM/images</code></td><td>What the CP/M menu item runs. Empty = the CP/M emulator. A bare filename cold-boots that disk on the emulated controller its boot loader names and gives the disk&rsquo;s own operating system the whole machine &mdash; no jail, no <code>A&gt;</code> from us, no EGT8080, no <code>EXIT</code>; press ESC twice to leave. Over telnet a long paste is held back while the guest reads it rather than dropped, so ESC ESC typed behind one waits its turn &mdash; or about two seconds, if the guest has stopped reading. Opened <strong>writable</strong> unless <code>cpm_boot_writable</code> is turned off, and held by one session. A name that is not in the folder falls back to the emulator and is shown as <code>(missing)</code>; one that is not known to start here, whether because it carries no boot program or because it needs hardware this gateway does not emulate, shows <code>(may not boot)</code> and is booted anyway, with a warning. See §8.11.</td></tr>
         <tr><td><code>cpm_boot_machine</code></td><td>string</td><td><code>auto</code></td><td><code>auto</code>, <code>altair_2sio</code>, <code>altair_sio</code>, <code>console_04</code>, <code>console_04_cuter</code>, <code>z80pack</code>, <code>cromemco</code></td><td>Which machine a <em>booted</em> disk runs on &mdash; its console <strong>and</strong> the set of disk controllers it carries, which is why a machine is one setting rather than two: z80pack&rsquo;s disk device answers on the same ports as the Altair console, so the two cannot be mixed. <code>auto</code> reads the ports the disk&rsquo;s own boot loader drives and falls back to <code>altair_2sio</code>; the boot screen reports which happened. See §8.11.</td></tr>
         <tr><td><code>cpm_boot_rom</code></td><td>string</td><td><code>off</code></td><td><code>off</code>, <code>cuter_vdm</code></td><td>A monitor ROM loaded into a <em>booted</em> disk&rsquo;s machine before it starts, and left <strong>writable</strong> &mdash; these monitors were loaded into RAM on the real machines too, and their callers patch them. Off by default because a ROM occupies memory the guest may want (2&nbsp;KB at <code>0xC000</code> for the one on offer). The synthesised entry behind <code>console_04_cuter</code> is a different and much narrower thing: it is six instructions at one address, and a disk that calls several of the monitor&rsquo;s routines or patches its image needs the real file. Ignored by the emulator, which has no console to place. See &sect;8.11.</td></tr>
         <tr><td><code>cpm_boot_speed</code></td><td>string</td><td><code>auto</code></td><td><code>auto</code>, <code>unlimited</code>, a number of MHz</td><td>How fast a <em>booted</em> guest runs: <code>auto</code> = what the chosen processor really ran at (2&nbsp;MHz 8080, 4&nbsp;MHz Z80). Read when a boot starts. See §3.3.</td></tr>

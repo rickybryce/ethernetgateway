@@ -1020,11 +1020,11 @@
                     <tr><th>Capability</th><th>Effect</th></tr>
                     <tr><td><strong>Long packets</strong></td><td>Packets up to <code>kermit_max_packet_length</code> (default 4096, max 9024) instead of the classic 94-byte cap &mdash; far less per-packet overhead.</td></tr>
                     <tr><td><strong>Sliding windows</strong></td><td>Up to <code>kermit_window_size</code> (default 4; max 31) packets in flight at once, with selective retransmit &mdash; hides round-trip latency.</td></tr>
-                    <tr><td><strong>Streaming</strong></td><td>On a reliable link (TCP / SSH) the sender skips per-packet ACKs entirely &mdash; a big speed win.</td></tr>
-                    <tr><td><strong>Attribute packets</strong></td><td>Carry file size, mtime, mode, type, and ~10 other typed fields so metadata survives the transfer.</td></tr>
+                    <tr><td><strong>Streaming</strong></td><td>On a reliable link (TCP / SSH) the sender skips per-packet ACKs entirely. Used only between two Ethernet Gateways; other Kermits get sliding windows.</td></tr>
+                    <tr><td><strong>Attribute packets</strong></td><td>Carry file size, date, permissions, type and system, so they survive the transfer. The receiver can refuse a file here; the gateway then skips it, sends the rest and reports <code>Refused by receiver</code>.</td></tr>
                     <tr><td><strong>Repeat compression</strong></td><td>Runs of identical bytes collapse to the <code>~</code> prefix + count.</td></tr>
-                    <tr><td><strong>Locking shifts</strong></td><td>SO/SI region quoting for 8-bit transit on 7-bit links (off by default; per-byte <code>&amp;</code> prefixing covers the same need).</td></tr>
-                    <tr><td><strong>RESEND (resume)</strong></td><td>Resume a partial upload via attribute disposition (off by default; see the full reference).</td></tr>
+                    <tr><td><strong>Locking shifts</strong></td><td>SO/SI region quoting for 8-bit transit on 7-bit links (off by default; used together with <code>&amp;</code> prefixing, which covers the same need alone).</td></tr>
+                    <tr><td><strong>RESEND (resume)</strong></td><td>Resume a partly sent file when the sender asks to, as C-Kermit does with <code>RESEND</code> (off by default; see the full reference).</td></tr>
                 </table>
                 <div class="callout callout-tip">
                     <strong>Negotiation is an intersection.</strong> The gateway never forces

@@ -99,6 +99,27 @@ enum Stage {
     Col(u8),
 }
 
+/// What a key typed at BDOS 1 shows: itself, or nothing for a control.
+///
+/// Only the controls that move along the line of text are echoed.  Any other
+/// is a command to the terminal: `^Z`, which `ED` uses all the time, clears
+/// the screen, and an ESC swallows what is printed next.
+pub(in crate::telnet) fn key_echo(b: u8) -> Vec<u8> {
+    match b & 0x7F {
+        c @ (b'\r' | b'\n' | b'\t' | 0x08 | 0x20..=0x7F) => vec![c],
+        _ => vec![],
+    }
+}
+
+/// What a key typed into a BDOS 10 line shows: a control as `^X`, a TAB (which
+/// the caller expands) and everything else as itself.
+pub(in crate::telnet) fn line_echo(b: u8) -> Vec<u8> {
+    match b & 0x7F {
+        c if c < 0x20 && c != b'\t' => vec![b'^', c + 0x40],
+        c => vec![c],
+    }
+}
+
 impl Adm3a {
     /// BDOS console output (functions 2 and 9) as CP/M 2.2's `conout` does
     /// it: a TAB becomes spaces to the next multiple of eight, and the column
@@ -500,6 +521,23 @@ mod tests {
         }
         assert_eq!(raw, 3, "a new raw console write: BIOS CONOUT, BDOS 6 and 5 are the raw ones");
         assert_eq!(cooked, 6, "functions 1, 2, 9 and 10's three");
+    }
+
+    /// A typed control never reaches the terminal as itself: `^Z` cleared the
+    /// screen of anyone using `ED`.
+    #[test]
+    fn test_typed_controls_are_not_echoed_raw() {
+        for b in 0..=0xFFu8 {
+            let c = b & 0x7F;
+            let line = line_echo(b);
+            assert!(line.iter().all(|&e| e >= 0x20 || e == b'\t'), "BDOS 10, {b:02X}: {line:?}");
+            let key = key_echo(b);
+            let plain = c >= 0x20 || matches!(c, b'\r' | b'\n' | b'\t' | 0x08);
+            assert_eq!(key, if plain { vec![c] } else { vec![] }, "BDOS 1, {b:02X}");
+        }
+        assert_eq!(line_echo(0x1A), b"^Z");
+        assert_eq!(line_echo(0x1B), b"^[");
+        assert_eq!(line_echo(b'A'), b"A");
     }
 
     /// Bit 7 never reaches a terminal: on a C64 0x93 would clear the screen.

@@ -366,6 +366,7 @@ impl Drop for Scratch {
             ("password", self.old.password.clone()),
             ("idle_timeout_secs", self.old.idle_timeout_secs.to_string()),
             ("gateway_role", self.old.gateway_role.clone()),
+            ("ftp_passive_ports", self.old.ftp_passive_ports.clone()),
         ] {
             config::update_config_value(k, &v);
         }
@@ -1208,6 +1209,253 @@ async fn test_another_name_for_a_file_is_still_that_file() {
     assert_eq!(c.cmd("DELE UPALIAS.TXT").await.0, 250);
 }
 
+/// **A single passive port serves one transfer after another.**  A refused
+/// transfer keeps its listener for a retry, and the next PASV or EPSV must
+/// take the port over from it -- the bind came first and found it in use.
+#[tokio::test]
+async fn test_a_single_passive_port_survives_a_refused_transfer() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let _s = Scratch::new("oneport", false);
+    let mut c = connect(no_lockouts()).await;
+    c.cmd("USER x").await;
+    c.cmd("PASS y").await;
+    // The first port nothing else on this machine holds.
+    let mut free = false;
+    for port in 21000..21100 {
+        config::update_config_value("ftp_passive_ports", &port.to_string());
+        if c.cmd("PASV").await.0 == 227 {
+            free = true;
+            break;
+        }
+    }
+    assert!(free, "no free port to test with");
+    assert_eq!(c.cmd("RETR MISSING.TXT").await.0, 550);
+    let (code, text) = c.cmd("PASV").await;
+    assert_eq!(code, 227, "{text}");
+    let (code, text) = c.cmd("EPSV").await;
+    assert_eq!(code, 229, "{text}");
+}
+
+/// **A folder being uploaded into is not renamed.**  The upload finishes by
+/// path, so it was lost -- refused at the end, its data left in a hidden file.
+#[tokio::test]
+async fn test_a_folder_being_uploaded_into_is_busy() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("busydir", false);
+    std::fs::create_dir_all(s.dir.join("DIR").join("SUB")).unwrap();
+    std::fs::create_dir_all(s.dir.join("DIR2")).unwrap();
+    let mut a = connect(no_lockouts()).await;
+    a.cmd("USER x").await;
+    a.cmd("PASS y").await;
+    let addr = a.pasv().await;
+    a.w.write_all(b"STOR DIR/SUB/F.BIN\r\n").await.unwrap();
+    let mut data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(a.reply().await.0, 150);
+    data.write_all(b"upload").await.unwrap();
+    let mut b = connect(no_lockouts()).await;
+    b.cmd("USER x").await;
+    b.cmd("PASS y").await;
+    assert_eq!(b.cmd("RNFR DIR").await.0, 450, "a folder above the upload");
+    assert_eq!(b.cmd("RNFR DIR/SUB").await.0, 450, "the upload's own folder");
+    assert_eq!(b.cmd("RNFR DIR2").await.0, 350, "another folder is free");
+    data.shutdown().await.unwrap();
+    drop(data);
+    assert_eq!(a.reply().await.0, 226);
+    assert_eq!(std::fs::read(s.dir.join("DIR").join("SUB").join("F.BIN")).unwrap(), b"upload");
+    assert_eq!(b.cmd("RNFR DIR").await.0, 350, "free once the upload is done");
+}
+
+/// **A folder the emulator's images are linked to is the emulator's too.**
+/// `CPM/images` may be a link to a folder elsewhere under the transfer
+/// directory; moving that folder breaks the link.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_folder_linked_into_cpm_cannot_be_moved() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("imglink", false);
+    std::fs::create_dir_all(s.dir.join("CPM")).unwrap();
+    std::fs::create_dir_all(s.dir.join("STORE").join("DISKS")).unwrap();
+    std::fs::create_dir_all(s.dir.join("OTHER")).unwrap();
+    std::os::unix::fs::symlink(s.dir.join("STORE").join("DISKS"), s.dir.join("CPM").join("images")).unwrap();
+    let mut c = connect(no_lockouts()).await;
+    c.cmd("USER x").await;
+    c.cmd("PASS y").await;
+    for name in ["STORE/DISKS", "STORE"] {
+        let (code, text) = c.cmd(&format!("RNFR {name}")).await;
+        assert_eq!(code, 550, "{name}: {text}");
+    }
+    assert_eq!(c.cmd("RNFR OTHER").await.0, 350, "an ordinary folder is free");
+    let (_, facts) = c.cmd("MLST /").await;
+    assert!(facts.contains("perm=elcmpdf;"), "the transfer folder itself is not the emulator's: {facts}");
+}
+
+/// A folder counts as in use while a disk below it is mounted, and while one
+/// is booted without being mounted anywhere.
+#[test]
+fn test_a_folder_holding_a_disk_in_use_is_known() {
+    use crate::cpm::image::registry;
+    let _lock = config::CONFIG_TEST_LOCK.blocking_lock();
+    let _g = registry::tests_lock();
+    registry::tests_reset();
+    let s = Scratch::new("diskuse", false);
+    let deep = s.dir.join("STORE").join("DISKS");
+    std::fs::create_dir_all(&deep).unwrap();
+    std::fs::create_dir_all(s.dir.join("OTHER")).unwrap();
+    let disk = deep.join("work.dsk");
+    std::fs::write(&disk, b"disk").unwrap();
+    let in_use = |name: &str| crate::ftp::store::holds_a_disk_in_use(&s.dir.join(name));
+
+    let idle = in_use("STORE");
+    let key = registry::claim_booted_image(&disk).expect("the boot claim");
+    let booted = (in_use("STORE"), in_use("OTHER"));
+    registry::release_booted_image(&key);
+    let mut m = registry::test_mount("work.dsk");
+    m.path = disk;
+    registry::mount(1, m).unwrap();
+    let mounted = (in_use("STORE"), in_use("OTHER"));
+    registry::tests_reset();
+
+    assert!(!idle, "nothing is using it yet");
+    assert_eq!(booted, (true, false), "a booted disk");
+    assert_eq!(mounted, (true, false), "a mounted disk");
+}
+
+/// **RNTO does not replace a link**, as STOR does not: one may be the
+/// emulator's own `CPM`, and the rename put a plain file in its place.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_a_rename_does_not_replace_a_link() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("rntolink", false);
+    std::fs::create_dir_all(s.dir.join("cpm-store").join("A")).unwrap();
+    std::os::unix::fs::symlink(s.dir.join("cpm-store"), s.dir.join("CPM")).unwrap();
+    std::fs::write(s.dir.join("JUNK.TXT"), b"junk").unwrap();
+    let mut c = connect(no_lockouts()).await;
+    c.cmd("USER x").await;
+    c.cmd("PASS y").await;
+    assert_eq!(c.cmd("RNFR JUNK.TXT").await.0, 350);
+    let (code, text) = c.cmd("RNTO CPM").await;
+    assert_eq!(code, 550, "{text}");
+    assert!(std::fs::symlink_metadata(s.dir.join("CPM")).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(s.dir.join("JUNK.TXT")).unwrap(), b"junk");
+}
+
+/// **An upload cancelled while it is being saved leaves no temporary file.**
+/// The save is dropped at each point where it waits in turn; at every one the
+/// folder holds the finished file or nothing.
+#[tokio::test]
+async fn test_a_save_cancelled_at_any_point_leaves_no_temporary_file() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("cancelsave", false);
+    let store = super::store::LocalStore;
+    let temps = || -> Vec<String> {
+        std::fs::read_dir(&s.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(super::store::TEMP_PREFIX))
+            .collect()
+    };
+    let mut finished = false;
+    for polls in 1..=20 {
+        let mut up = store.begin_write("/F.BIN", super::store::WriteMode::Replace).await.unwrap();
+        up.file.write_all(b"data").await.unwrap();
+        let mut save = Box::pin(up.finish());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for n in 0..polls {
+            if n > 0 {
+                // Long enough for the step it waits on to be done.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            if let std::task::Poll::Ready(r) = save.as_mut().poll(&mut cx) {
+                r.unwrap();
+                finished = true;
+                break;
+            }
+        }
+        drop(save);
+        assert!(poll(|| temps().is_empty()).await, "cancelled after {polls} polls, left {:?}", temps());
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "the save never completed, so not every point was tried");
+    assert_eq!(std::fs::read(s.dir.join("F.BIN")).unwrap(), b"data");
+}
+
+/// **A file that cannot be written is not a network fault.**  The store's own
+/// error is the reply (here 451), not `426 Transfer interrupted`.  The upload
+/// is given a read-only handle, so every write to it fails.
+#[tokio::test]
+async fn test_a_failed_write_is_reported_as_one() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("writefail", false);
+    std::fs::write(s.dir.join("RO.TXT"), b"x").unwrap();
+    let store = super::store::LocalStore;
+    let mut up = store.begin_write("/F.BIN", super::store::WriteMode::Replace).await.unwrap();
+    up.file = tokio::fs::File::open(s.dir.join("RO.TXT")).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = tokio::spawn(async move {
+        let mut data = TcpStream::connect(addr).await.unwrap();
+        // More than one buffer, so the error meets a later write; the server
+        // hanging up on the rest is expected.
+        let _ = data.write_all(&vec![7u8; 1 << 20]).await;
+    });
+    let done = session::run_job(
+        session::DataPlan::Passive(listener),
+        "127.0.0.1".parse().unwrap(),
+        session::Job::Stor(super::backend::Sink::Local(up)),
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        "STOR /F.BIN".into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await;
+    assert_eq!(done.code, 451);
+    client.await.unwrap();
+    assert!(!s.dir.join("F.BIN").exists());
+}
+
+/// **STOU passes over a name another session is uploading.**  That file is
+/// not on disk under its name yet, so it looked free and STOU answered 450.
+#[tokio::test]
+async fn test_stou_passes_over_a_name_being_uploaded() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let _s = Scratch::new("stoubusy", false);
+    let store = super::store::LocalStore;
+    let up = store.begin_write("/NOTE", super::store::WriteMode::Replace).await.unwrap();
+    assert_eq!(store.unique_name("/", Some("NOTE".into())).await.unwrap(), "/NOTE.1");
+    drop(up);
+    assert_eq!(store.unique_name("/", Some("NOTE".into())).await.unwrap(), "/NOTE");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(_s.dir.join("GONE"), _s.dir.join("NOTE")).unwrap();
+        assert_eq!(store.unique_name("/", Some("NOTE".into())).await.unwrap(), "/NOTE.1", "a dangling link");
+    }
+}
+
+/// **A failed STOU leaves nothing.**  The client did not choose the name, and
+/// each retry left another partial file.  A finished one stays.
+#[tokio::test]
+async fn test_an_aborted_stou_removes_its_file() {
+    let _lock = config::CONFIG_TEST_LOCK.lock().await;
+    let s = Scratch::new("stouabort", false);
+    let mut c = connect(no_lockouts()).await;
+    c.cmd("USER x").await;
+    c.cmd("PASS y").await;
+    let addr = c.pasv().await;
+    c.w.write_all(b"STOU PART\r\n").await.unwrap();
+    let mut data = TcpStream::connect(addr).await.unwrap();
+    assert_eq!(c.reply().await.0, 150);
+    data.write_all(b"half").await.unwrap();
+    assert!(s.dir.join("PART").exists(), "the upload never started");
+    assert_eq!(c.cmd("ABOR").await.0, 426);
+    assert_eq!(c.reply().await.0, 226);
+    assert!(poll(|| !s.dir.join("PART").exists()).await, "an aborted STOU left its file");
+    drop(data);
+    assert_eq!(c.put("STOU PART", b"whole").await.0, 226);
+    assert_eq!(std::fs::read(s.dir.join("PART")).unwrap(), b"whole");
+}
+
 /// **A slave never falls back to its own folder.**  With no master to reach,
 /// the login is refused (421) and the connection closed; nothing it could
 /// send lands in the slave's own transfer directory.
@@ -1441,6 +1689,30 @@ mod store_wire {
         write_frame(&mut ch, 0x84, &[]).await.unwrap();
         write_frame(&mut ch, 0x84, &[]).await.unwrap();
         assert_eq!(call(&mut ch, 1, Enc::default().str("/BIG.BIN").0).await.0, 0x80);
+    }
+
+    /// **A slow download is not cut off by the master.**  A credit comes once
+    /// per 32 KiB delivered: 1000 s apart (virtual time) is about 33 bytes a
+    /// second, slow but moving.  The master gave up after 150 s.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_slow_download_keeps_its_channel() {
+        let _lock = config::CONFIG_TEST_LOCK.lock().await;
+        let s = Scratch::new("wire_slow", false);
+        let body = vec![9u8; 6 * MAX_CHUNK];
+        std::fs::write(s.dir.join("BIG.BIN"), &body).unwrap();
+        let mut ch = pair();
+        assert_eq!(call(&mut ch, 3, Enc::default().str("/BIG.BIN").u64(0).0).await.0, 0x80);
+        let mut got = 0;
+        for frame in 0..6 {
+            if frame >= 4 {
+                tokio::time::sleep(std::time::Duration::from_secs(1000)).await;
+                write_frame(&mut ch, 0x84, &[]).await.expect("the master hung up on a slow download");
+            }
+            let (tag, data) = read_frame(&mut ch, MAX_CHUNK).await.expect("the master hung up on a slow download");
+            assert_eq!(tag, 0x82);
+            got += data.len();
+        }
+        assert_eq!(got, body.len());
     }
 
     /// **Every write mode, error and lock flag crosses intact.**  APPE sent

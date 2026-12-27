@@ -489,6 +489,16 @@ pub(crate) enum SaveError {
     WriteFailed,
 }
 
+impl SaveError {
+    /// What a Kermit server tells the sender of a file it could not save.
+    pub(crate) fn for_peer(self) -> &'static str {
+        match self {
+            SaveError::AlreadyExists => "No free name for the file",
+            SaveError::WriteFailed => "File could not be saved",
+        }
+    }
+}
+
 /// What `TelnetSession::save_uploads` did with an upload's files.
 #[derive(Debug, Default, PartialEq)]
 pub(in crate::telnet) struct UploadSaves {
@@ -1610,12 +1620,10 @@ pub(crate) struct TelnetSession {
     /// peer (the slave's IP).  False for every local/telnet/SSH session.
     is_relay: bool,
     /// When `is_serial = true`, this records WHICH physical port the
-    /// caller dialed in on (Port A or Port B).  Used by
-    /// `modem_apply_settings` to scope the 60-s warn-+-revert flow to
-    /// the caller's own port: editing the OTHER port's settings from
-    /// inside a serial session can't tear down this session, so the
-    /// warn flow there would just be noise.  `None` for non-serial
-    /// sessions.
+    /// caller dialed in on (Port A or Port B).  Used by the port
+    /// settings screen: on the caller's own port nothing that needs a
+    /// restart is offered, because the restart would end this call.
+    /// `None` for non-serial sessions.
     serial_port_id: Option<crate::config::SerialPortId>,
     is_ssh: bool,
     idle_timeout: std::time::Duration,
@@ -3037,8 +3045,8 @@ pub fn start_server(
 ///
 /// Files received are saved into `cfg.transfer_dir` using the same
 /// validation + AlreadyExists/WriteFailed handling as the in-band
-/// kermit-server path; unsafe filenames and collisions are skipped,
-/// not clobbered.
+/// kermit-server path: a name clash is numbered, never clobbered, and the
+/// sender of a file that could not be saved is told so.
 pub fn start_kermit_server(
     shutdown: Arc<AtomicBool>,
     shutdown_notify: Arc<tokio::sync::Notify>,
@@ -3128,7 +3136,7 @@ pub(crate) async fn serve_kermit_connection(stream: tokio::net::TcpStream, addr:
             if TelnetSession::validate_filename(&rx.filename).is_err() {
                 // Sanitize before the name can reach the terminal summary.
                 skipped.push((crate::aichat::sanitize_for_terminal(&rx.filename), "invalid filename"));
-                return;
+                return Err("Invalid filename");
             }
             // Defense-in-depth: re-validate the subdir before joining.  This
             // standalone listener bypasses auth and the IP allowlist by
@@ -3136,7 +3144,7 @@ pub(crate) async fn serve_kermit_connection(stream: tokio::net::TcpStream, addr:
             // set after kermit's own is_safe_relative_subdir today.
             if !crate::kermit::is_safe_relative_subdir(&rx.subdir) {
                 skipped.push((rx.filename.clone(), "unsafe subdir"));
-                return;
+                return Err("Invalid directory");
             }
             let dir = if rx.subdir.is_empty() {
                 target_dir.clone()
@@ -3150,7 +3158,7 @@ pub(crate) async fn serve_kermit_connection(stream: tokio::net::TcpStream, addr:
                     e
                 );
                 skipped.push((rx.filename.clone(), "subdir create failed"));
-                return;
+                return Err("Folder could not be created");
             }
             let meta = crate::xmodem::YmodemReceiveMeta {
                 size: rx.declared_size,
@@ -3166,12 +3174,17 @@ pub(crate) async fn serve_kermit_connection(stream: tokio::net::TcpStream, addr:
                 Some(&meta),
                 rx.resumed,
             ) {
-                Ok(saved_name) => saved.push((saved_name, rx.data.len())),
-                Err(SaveError::AlreadyExists) => {
-                    skipped.push((rx.filename.clone(), "already exists"));
+                Ok(saved_name) => {
+                    saved.push((saved_name, rx.data.len()));
+                    Ok(())
                 }
-                Err(SaveError::WriteFailed) => {
-                    skipped.push((rx.filename.clone(), "write failed"));
+                Err(e) => {
+                    let why = match e {
+                        SaveError::AlreadyExists => "already exists",
+                        SaveError::WriteFailed => "write failed",
+                    };
+                    skipped.push((rx.filename.clone(), why));
+                    Err(e.for_peer())
                 }
             }
         },

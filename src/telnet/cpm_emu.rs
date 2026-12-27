@@ -62,6 +62,7 @@
 use super::*;
 use super::cpm_modem::CpmModem;
 use super::cpm_term::{self, Adm3a};
+use super::gateway::{EscStep, GW_ESC_KEY};
 use crate::cpm::{parse_afn, parse_command_fcb, parse_dir_operand, split_8_3, Cpm, CpmFs, Fcb, Stop, FCB_SIZE, TPA_BASE, TPA_BYTES, TPA_TOP};
 use std::collections::VecDeque;
 
@@ -501,6 +502,90 @@ fn place_one_terminal(dir: &std::path::Path, where_: &str, name: &str, bytes: &[
     }
 }
 
+/// Two ESCs in a row stop a CP/M program, however far apart they are.
+///
+/// An arrow key also starts with an ESC (`ESC [ A`), so one ESC for an editor
+/// command and then an arrow is two ESCs in a row as well, and used to stop
+/// the program with its unsaved work.  So the ESC that would complete the pair
+/// is held for up to `GW_ESC_KEY`: a `[` or `O` after it makes it a key,
+/// anything else, or nothing, is the leave.  The gateways' `EscHold` has the
+/// same rule with a time limit on the pair, which CP/M does not have.
+///
+/// A Commodore sends no such sequences, so nothing is held for one.
+#[derive(Default)]
+pub(in crate::telnet) struct EscPair {
+    /// The byte before this one was an ESC.
+    armed: bool,
+    /// The second ESC of a pair, held until this moment.
+    held: Option<tokio::time::Instant>,
+}
+
+impl EscPair {
+    /// One byte from the user.  `Pass`: hand it on.  `Hold`: hand on nothing
+    /// yet.  `Release`: the held ESC began a key, so hand on an ESC and then
+    /// this byte.  `Leave`: stop the program; if [`Self::is_held`] was true
+    /// before the call, this byte came after the pair and is still unread.
+    pub(in crate::telnet) fn key(&mut self, b: u8, petscii: bool, now: tokio::time::Instant) -> EscStep {
+        if self.held.take().is_some() {
+            self.armed = false;
+            return if b == b'[' || b == b'O' { EscStep::Release } else { EscStep::Leave };
+        }
+        let second = std::mem::replace(&mut self.armed, is_esc_key(b, petscii));
+        if !(second && self.armed) {
+            return EscStep::Pass;
+        }
+        self.armed = false;
+        if petscii {
+            return EscStep::Leave;
+        }
+        self.held = Some(now + GW_ESC_KEY);
+        EscStep::Hold
+    }
+
+    /// Is the second ESC of a pair being held?
+    pub(in crate::telnet) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// While an ESC is held, how long until it counts as a leave.  Zero means
+    /// now -- once the reader has been looked at and is empty.
+    pub(in crate::telnet) fn time_left(&self, now: tokio::time::Instant) -> Option<std::time::Duration> {
+        self.held.map(|until| until.saturating_duration_since(now))
+    }
+
+    /// The last ESC turned out to begin a key, so it is no half of a pair.
+    pub(in crate::telnet) fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// How a program run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunEnd {
+    /// By itself.
+    Ended,
+    /// Stopped: ESC twice, or the instruction ceiling.  Ends a batch too.
+    Broken,
+    /// The session closed or idled out: leave the emulator.
+    Gone,
+}
+
+/// Print notices kept while a guest owns the screen; a guest that prints
+/// without end would otherwise add one per job for as long as it runs.
+const HELD_NOTICES_MAX: usize = 10;
+
+/// Stands first in place of the notices that no longer fit.
+const EARLIER_NOTICES: &str = "[earlier print notices: see the log]";
+
+/// Hold `notice`, dropping the oldest when the list is full.
+fn hold_print_notice(held: &mut Vec<String>, notice: String) {
+    if held.len() >= HELD_NOTICES_MAX {
+        held.remove(1);
+        held[0] = EARLIER_NOTICES.to_string();
+    }
+    held.push(notice);
+}
+
 /// Outcome of a single console-input read while a program runs.
 enum ConIn {
     /// A translated data byte to hand to the guest.
@@ -744,6 +829,10 @@ fn cpmemu_petscii_key(byte: u8) -> u8 {
     if byte == 0x14 {
         return 0x08;
     }
+    // The back-arrow is a Commodore's ESC, whichever path the key came by.
+    if is_esc_key(byte, true) {
+        return 0x1B;
+    }
     // A cursor key is a single PETSCII byte and has an ADM-3A code of its own.
     if let Some(code) = cpm_term::petscii_key_to_adm3a(byte) {
         return code;
@@ -956,11 +1045,17 @@ impl TelnetSession {
                 self.green(&format!("[printed {bytes} bytes to {name}]"))
             }
             Err(e) => {
+                let notice = self.red(&format!("[printer: {e}]"));
+                // The same refusal again (a full spool folder, say) is one
+                // fact: said and logged once.
+                if self.held_print_notices.last() == Some(&notice) {
+                    return Ok(());
+                }
                 glog!("CP/M printer: could not write the spool file: {e}");
-                self.red(&format!("[printer: {e}]"))
+                notice
             }
         };
-        self.held_print_notices.push(notice);
+        hold_print_notice(&mut self.held_print_notices, notice);
         Ok(())
     }
 
@@ -976,6 +1071,19 @@ impl TelnetSession {
             self.send_line(&format!("  {notice}")).await?;
         }
         self.flush().await
+    }
+
+    /// [`crate::cpm::boot::boot_target`] for the current settings, on a
+    /// blocking thread as its own doc asks of async callers.  Cached behind it,
+    /// so a screen that calls this before drawing makes its own synchronous
+    /// lookups (`cpm_runs_row`, `MountContext::resolve`) a hash hit.
+    pub(in crate::telnet) async fn boot_target_off_runtime() -> crate::cpm::boot::BootTarget {
+        let cfg = config::get_config();
+        let (dir, image) = (cfg.transfer_dir.clone(), cfg.cpm_boot_image.clone());
+        match tokio::task::spawn_blocking(move || crate::cpm::boot::boot_target(&dir, &image)).await {
+            Ok(target) => target,
+            Err(_) => crate::cpm::boot::boot_target(&cfg.transfer_dir, &cfg.cpm_boot_image),
+        }
     }
 
     /// The disk `cpm_boot_image` names, if it names one that is really there.
@@ -994,19 +1102,6 @@ impl TelnetSession {
     /// Resolved off the runtime ([`Self::boot_target_off_runtime`]): the first
     /// call for an image reads the whole of it and cold-starts it, which on a
     /// Pi's SD card stalls every other session on this worker.
-    /// [`crate::cpm::boot::boot_target`] for the current settings, on a
-    /// blocking thread as its own doc asks of async callers.  Cached behind it,
-    /// so a screen that calls this before drawing makes its own synchronous
-    /// lookups (`cpm_runs_row`, `MountContext::resolve`) a hash hit.
-    pub(in crate::telnet) async fn boot_target_off_runtime() -> crate::cpm::boot::BootTarget {
-        let cfg = config::get_config();
-        let (dir, image) = (cfg.transfer_dir.clone(), cfg.cpm_boot_image.clone());
-        match tokio::task::spawn_blocking(move || crate::cpm::boot::boot_target(&dir, &image)).await {
-            Ok(target) => target,
-            Err(_) => crate::cpm::boot::boot_target(&cfg.transfer_dir, &cfg.cpm_boot_image),
-        }
-    }
-
     async fn cpmemu_boot_target(&mut self) -> Option<PathBuf> {
         let target = Self::boot_target_off_runtime().await;
         match &target {
@@ -1016,18 +1111,13 @@ impl TelnetSession {
             crate::cpm::boot::BootTarget::Missing(name) => {
                 glog!("CP/M: cpm_boot_image '{}' is not in CPM/images — running the emulator", name);
             }
-            // The third fallback, and the one that would otherwise be silent
-            // in the worst way: the disk IS there, so nothing looks wrong.
-            // Before the boot lists began cold-starting images, a disk like
-            // this reached the boot session and printed its `BootError` in red
-            // on the operator's terminal; now it never gets that far, so
-            // without this line the only trace is a `(not bootable)` mark on a
-            // configuration screen they have no reason to open.
-            crate::cpm::boot::BootTarget::NotBootable(name) => {
+            // Not a fallback: it was named, so it boots.  Logged because a disk
+            // like this often shows nothing at all, and the log is then the
+            // only place that says why.
+            crate::cpm::boot::BootTarget::Withheld(path) => {
                 glog!(
-                    "CP/M: cpm_boot_image '{}' carries no boot program — running the emulator. \
-                     A disk of programs for another disk is one to MOUNT, not to boot.",
-                    name
+                    "CP/M: {} is not known to boot here — booting it because cpm_boot_image names it",
+                    path.display()
                 );
             }
             _ => {}
@@ -1142,7 +1232,7 @@ impl TelnetSession {
         // user stranded at `B>`.
         let mut ccp_drive = fs.current_drive();
         // ESC at the prompt is half of the break-out, exactly as it is while a
-        // transient runs (`cpmemu_conin`'s `last_esc`): the first one cancels
+        // transient runs (`cpmemu_conin`'s `EscPair`): the first one cancels
         // the line, the second leaves, and anything else breaks the pair.
         // A single ESC used to leave outright -- not because that was chosen,
         // but because `get_line_input` reports ESC and a dropped session with
@@ -1288,8 +1378,10 @@ impl TelnetSession {
                 "USER" => self.cpmemu_user(trimmed, fs).await?,
                 "HELLO" => {
                     // Non-interactive BDOS print-string demo.
-                    if !self.cpmemu_run_program(&mut cpm, &mut modem, &Self::cpmemu_demo_hello(), "", fs).await? {
-                        return Ok(());
+                    match self.cpmemu_run_program(&mut cpm, &mut modem, &Self::cpmemu_demo_hello(), "", fs).await? {
+                        RunEnd::Ended => {}
+                        RunEnd::Broken => Self::cpmemu_abort_submit(fs),
+                        RunEnd::Gone => return Ok(()),
                     }
                 }
                 "ECHO" => {
@@ -1300,16 +1392,20 @@ impl TelnetSession {
                         self.dim("Echoing keys; '.' ends, ESC ESC aborts.")
                     ))
                     .await?;
-                    if !self.cpmemu_run_program(&mut cpm, &mut modem, &Self::cpmemu_demo_echo(), "", fs).await? {
-                        return Ok(());
+                    match self.cpmemu_run_program(&mut cpm, &mut modem, &Self::cpmemu_demo_echo(), "", fs).await? {
+                        RunEnd::Ended => {}
+                        RunEnd::Broken => Self::cpmemu_abort_submit(fs),
+                        RunEnd::Gone => return Ok(()),
                     }
                 }
                 other => {
                     // Not a built-in: try to load and run `<verb>.COM` from
                     // the drive.  `None` = no such file (CP/M prints VERB?).
                     match self.cpmemu_try_run_com(&mut cpm, &mut modem, fs, &verb, trimmed).await? {
-                        Some(true) => {}                    // ran; back to A>
-                        Some(false) => return Ok(()),       // session gone
+                        Some(RunEnd::Ended) => {}           // ran; back to A>
+                        // Stopping a program stops the batch it was part of.
+                        Some(RunEnd::Broken) => Self::cpmemu_abort_submit(fs),
+                        Some(RunEnd::Gone) => return Ok(()),
                         None => {
                             self.send_line(&format!("  {}?", self.red(other))).await?;
                             // "if an error is encountered, the $$$.SUB file is
@@ -1343,11 +1439,7 @@ impl TelnetSession {
     /// `B:$$$.SUB`), while the CCP only ever reads A:. Submitting from B:
     /// therefore does nothing, on real CP/M and here alike.
     fn cpmemu_sub_fcb() -> Fcb {
-        let mut raw = [0u8; FCB_SIZE];
-        raw[0] = 1; // 1 = A: (0 would mean "current drive")
-        raw[1..9].copy_from_slice(b"$$$     ");
-        raw[9..12].copy_from_slice(b"SUB");
-        Fcb::from_bytes(&raw)
+        CpmFs::batch_fcb()
     }
 
     /// Take the next command line from `A:$$$.SUB`, or `None` when no batch is
@@ -1381,50 +1473,75 @@ impl TelnetSession {
     /// batch (or an unreadable or corrupt record, which the CCP skips), or a
     /// batch whose record could not be consumed -- only that one is worth
     /// telling the user about.
+    ///
+    /// The batch belongs to the session that wrote it, or that took its first
+    /// line ([`CpmFs::hold_batch`]): the drives are shared, and another
+    /// session's prompt must not take a line of it.  It is read under the user
+    /// number it was started in, so a `USER` line does not lose the rest.
     fn cpmemu_take_submit_line(fs: &mut CpmFs) -> SubmitTake {
-        let fcb = Self::cpmemu_sub_fcb();
-        let Some(records) = fs.file_size_records(&fcb) else { return SubmitTake::Nothing };
-        if records == 0 {
-            // An empty batch file is a finished one.
-            fs.delete(&fcb);
-            return SubmitTake::Nothing;
-        }
-        let last = records - 1;
-        let Some(rec) = fs.read_record(&fcb, last).ok().flatten() else { return SubmitTake::Nothing };
-        // Consume first, then interpret -- and **a record that cannot be
-        // consumed is not run**.  Otherwise the same last record came back at
-        // every prompt: a `$$$.SUB` on a read-only drive (BDOS 28, a read-only
-        // image, a damaged directory), marked R/O itself, or a read-only host
-        // file reran its command for ever.  It cannot be erased either (that
-        // is the trouble), so it is held, and the prompt says so once.
-        let consumed = if last == 0 {
-            fs.delete(&fcb) > 0
-        } else {
-            fs.truncate_to_records(&fcb, last).is_some()
-        };
-        if !consumed {
-            // Said by the prompt loop, which can tell the user.
-            return SubmitTake::Stuck;
-        }
-        // A count of 0 is a blank line; anything past the record is junk, so a
-        // count that cannot fit is treated as a corrupt record rather than
-        // trusted (it would otherwise read uninitialised bytes as a command).
-        let len = rec[0] as usize;
-        if len > 127 {
-            return SubmitTake::Nothing;
-        }
-        let text: String = rec[1..1 + len]
-            .iter()
-            .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { ' ' })
-            .collect();
-        SubmitTake::Line(text.trim().to_string())
+        fs.as_batch_user(|fs| {
+            let fcb = Self::cpmemu_sub_fcb();
+            let Some(records) = fs.file_size_records(&fcb) else {
+                fs.end_batch();
+                return SubmitTake::Nothing;
+            };
+            // `None`: another session's batch, or one it is still writing.
+            let Some(fresh) = fs.hold_batch(&fcb) else { return SubmitTake::Nothing };
+            if records == 0 {
+                // An empty batch file is a finished one.
+                fs.delete(&fcb);
+                fs.end_batch();
+                return SubmitTake::Nothing;
+            }
+            let last = records - 1;
+            let Some(rec) = fs.read_record(&fcb, last).ok().flatten() else {
+                if fresh {
+                    fs.end_batch();
+                }
+                return SubmitTake::Nothing;
+            };
+            // Consume first, then interpret -- and **a record that cannot be
+            // consumed is not run**.  Otherwise the same last record came back at
+            // every prompt: a `$$$.SUB` on a read-only drive (BDOS 28, a read-only
+            // image, a damaged directory), marked R/O itself, or a read-only host
+            // file reran its command for ever.  It cannot be erased either (that
+            // is the trouble), so it is held, and the prompt says so once.
+            let consumed = if last == 0 {
+                fs.delete(&fcb) > 0
+            } else {
+                fs.truncate_to_records(&fcb, last).is_some()
+            };
+            if !consumed {
+                if fresh {
+                    fs.end_batch();
+                }
+                // Said by the prompt loop, which can tell the user.
+                return SubmitTake::Stuck;
+            }
+            if last == 0 {
+                fs.end_batch();
+            }
+            // A count of 0 is a blank line; anything past the record is junk, so a
+            // count that cannot fit is treated as a corrupt record rather than
+            // trusted (it would otherwise read uninitialised bytes as a command).
+            let len = rec[0] as usize;
+            if len > 127 {
+                return SubmitTake::Nothing;
+            }
+            let text: String = rec[1..1 + len]
+                .iter()
+                .map(|&b| if (0x20..0x7F).contains(&b) { b as char } else { ' ' })
+                .collect();
+            SubmitTake::Line(text.trim().to_string())
+        })
     }
 
-    /// Abandon any running batch: erase `A:$$$.SUB`.  The CCP's `EXITSB` does
-    /// exactly this, and calls it on a keyboard break, on a command error, and
-    /// when the last line has run.
+    /// Abandon this session's batch: erase `A:$$$.SUB`.  The CCP's `EXITSB`
+    /// does exactly this, and calls it on a keyboard break, on a command
+    /// error, and when the last line has run.  Another session's batch is left
+    /// alone.  A session that simply goes away is covered by `CpmFs`'s `Drop`.
     fn cpmemu_abort_submit(fs: &mut CpmFs) {
-        fs.delete(&Self::cpmemu_sub_fcb());
+        fs.abandon_batch();
     }
 
     async fn cpmemu_dir(&mut self, fs: &CpmFs, line: &str) -> Result<(), std::io::Error> {
@@ -1703,10 +1820,14 @@ impl TelnetSession {
             let mut rec = [0u8; 128];
             rec[..chunk.len()].copy_from_slice(chunk);
             if fs.write_record(&fcb, i as u32, &rec).is_err() {
+                fs.release_file(&fcb);
                 self.send_line(&format!("  {}", self.red("[write error]"))).await?;
                 return Ok(());
             }
         }
+        // Finished with, as a program's close (BDOS 16) says: other sessions
+        // may write the file now rather than when this one leaves.
+        fs.release_file(&fcb);
         Ok(())
     }
 
@@ -1858,7 +1979,7 @@ impl TelnetSession {
         program: &[u8],
         tail: &str,
         fs: &mut CpmFs,
-    ) -> Result<bool, std::io::Error> {
+    ) -> Result<RunEnd, std::io::Error> {
         // Sampled once, here, and threaded down: the alternative is a full
         // `Config` clone per printed character.  See `cpmemu_print`.
         let cfg = config::get_config();
@@ -1874,7 +1995,8 @@ impl TelnetSession {
         // a call.  (A session dropped mid-run takes the modem, and its
         // membership, with it.)
         modem.set_answering(true);
-        let result = self
+        let mut pair = EscPair::default();
+        let mut result = self
             .cpmemu_run_program_inner(
                 cpm,
                 modem,
@@ -1882,11 +2004,28 @@ impl TelnetSession {
                 tail,
                 fs,
                 &mut spool,
+                &mut pair,
                 print_format,
                 print_auto_lf,
                 &transfer_dir,
             )
             .await;
+        // The program ended while the second ESC of a pair was still held:
+        // the user asked to stop, and a batch must hear it.
+        if matches!(result, Ok(RunEnd::Ended)) && pair.is_held() {
+            result = Ok(RunEnd::Broken);
+        }
+        // What the program wrote to a modem port just before it ended (an
+        // `ATH`, a last ACK) has not been through the loop's modem pass yet.
+        // Left in the ring it went out when the next program started.
+        if modem.enabled() && matches!(result, Ok(RunEnd::Ended | RunEnd::Broken)) {
+            let tx = cpm.modem_drain_tx();
+            if !tx.is_empty() {
+                let rx = modem.service(tx, cpm.modem_rx_free(), true).await;
+                cpm.modem_queue_rx(&rx);
+                cpm.set_carrier(modem.carrier_asserted());
+            }
+        }
         modem.set_answering(false);
         if let Some(format) = print_format {
             let _ = self.cpmemu_spool_close(&mut spool, format, &transfer_dir).await;
@@ -1898,9 +2037,7 @@ impl TelnetSession {
 
     /// Run a loaded program on the emulated CPU, servicing the console BDOS
     /// group against the live session, until it warm-boots, the user breaks
-    /// out, or the instruction ceiling is hit.  Returns `Ok(false)` if the
-    /// session disconnected (the caller should leave the emulator), else
-    /// `Ok(true)` (return to the `A>` prompt).
+    /// out, or the instruction ceiling is hit.  Says which: see [`RunEnd`].
     #[allow(clippy::too_many_arguments)]
     async fn cpmemu_run_program_inner(
         &mut self,
@@ -1910,10 +2047,11 @@ impl TelnetSession {
         tail: &str,
         fs: &mut CpmFs,
         spool: &mut Option<crate::cpm::printer::SpoolJob>,
+        pair: &mut EscPair,
         print_format: Option<crate::cpm::printer::Format>,
         print_auto_lf: bool,
         transfer_dir: &str,
-    ) -> Result<bool, std::io::Error> {
+    ) -> Result<RunEnd, std::io::Error> {
         cpm.load_com(program);
         // Lay down page zero (command tail + default FCBs) so a real `.COM`
         // finds its arguments where CP/M puts them.  Built-in demos pass an
@@ -1947,13 +2085,13 @@ impl TelnetSession {
         let max_instructions =
             config::get_config().cpm_emu_max_minstr as u64 * 1_000_000;
         let abort = AtomicBool::new(false);
-        // A SINGLE double-`ESC` tracker shared by `cpmemu_conin` (which reads
+        let is_petscii = self.terminal_type == TerminalType::Petscii;
+        // `pair` is a SINGLE double-`ESC` tracker shared by `cpmemu_conin` (which reads
         // the wire while the program blocks on a console read) and the
         // between-batch out-of-band drain (which reads while the program
         // computes).  Sharing it is essential: an `ESC ESC` split across the
         // two — e.g. the CSI-arrow peek pushes the 2nd ESC back and the drain
         // then reads it — must still pair and break out.
-        let mut last_esc = false;
         // Bytes the out-of-band drain reads while the program is computing
         // (not blocked in a console read) are buffered here for the next
         // CONIN; the drain also breaks out on a double-`ESC` so a program that
@@ -1994,6 +2132,10 @@ impl TelnetSession {
         let mut idle_polls: u32 = 0;
         // Since when a program has only looked for a key with BDOS 6, for the
         // session's idle timeout; and since when half a key sequence waits.
+        // BDOS 11 and BIOS CONST do not count towards the timeout, on purpose:
+        // a terminal or BBS program polls them all day while it waits for the
+        // modem to ring, and must not be closed for it.  BDOS 6 does because
+        // it used to wait for the key, with the timeout running.
         let mut key_wait: Option<tokio::time::Instant> = None;
         let mut csi_since: Option<tokio::time::Instant> = None;
         // Ring depth before this pass serviced the modem, so the pacing below can
@@ -2027,7 +2169,7 @@ impl TelnetSession {
                     self.red("[aborted: instruction budget]")
                 ))
                 .await?;
-                return Ok(true);
+                return Ok(RunEnd::Broken);
             }
             match cpm.run(CPM_RUN_BATCH, &abort) {
                 Stop::Bdos(func) => {
@@ -2037,7 +2179,7 @@ impl TelnetSession {
                             match self
                                 .cpmemu_conin(
                                     &mut pending_input,
-                                    &mut last_esc,
+                                    pair,
                                     &mut ConinSpool::new(spool, print_format, transfer_dir),
                                 )
                                 .await?
@@ -2046,15 +2188,17 @@ impl TelnetSession {
                                     // The echo is BDOS output too: a typed
                                     // TAB expands, and the column it is
                                     // counted from moves with what was typed.
-                                    let echo = term.bdos_conout(&[b]);
+                                    // A control is not echoed: `^Z` would
+                                    // clear the user's screen.
+                                    let echo = term.bdos_conout(&cpm_term::key_echo(b));
                                     self.cpmemu_emit(&mut term, &echo).await?;
                                     cpm.bdos_return(b);
                                 }
                                 ConIn::BreakOut => {
                                     self.cpmemu_break_notice().await?;
-                                    return Ok(true);
+                                    return Ok(RunEnd::Broken);
                                 }
-                                ConIn::Disconnect => return Ok(false),
+                                ConIn::Disconnect => return Ok(RunEnd::Gone),
                             }
                         }
                         2 => {
@@ -2086,28 +2230,13 @@ impl TelnetSession {
                             // waiting, else 0 (no echo), as CP/M 2.2 does;
                             // E=0xFE status, else output E.
                             let e = cpm.arg_e();
-                            let mut no_key = pending_input.is_empty();
-                            if e == 0xFF && self.terminal_type != TerminalType::Petscii {
-                                // A key sequence is handed over whole or not at
-                                // all, as `cpmemu_conin` does from the wire.
-                                match pending_csi(&pending_input) {
-                                    PendingCsi::Partial => {
-                                        let since = csi_since.get_or_insert_with(tokio::time::Instant::now);
-                                        no_key = since.elapsed() < std::time::Duration::from_millis(50);
-                                    }
-                                    PendingCsi::Unknown(n) => {
-                                        pending_input.drain(..n);
-                                        no_key = true;
-                                        csi_since = None;
-                                    }
-                                    PendingCsi::Deliver => csi_since = None,
-                                }
-                            }
+                            let ready = e >= 0xFE
+                                && Self::cpmemu_key_ready(&mut pending_input, &mut csi_since, is_petscii);
                             match e {
                                 // It waited for a key until 1.1.3, which stopped
                                 // every program that looks for one while doing
                                 // something else.
-                                0xFF if no_key => {
+                                0xFF if !ready => {
                                     idle_poll = true;
                                     looked_for_key = true;
                                     cpm.bdos_return(0);
@@ -2115,25 +2244,22 @@ impl TelnetSession {
                                 0xFF => match self
                                     .cpmemu_conin(
                                         &mut pending_input,
-                                        &mut last_esc,
+                                        pair,
                                         &mut ConinSpool::new(spool, print_format, transfer_dir),
                                     )
                                     .await?
                                 {
-                                    ConIn::Byte(b) => {
-                                        csi_since = None;
-                                        cpm.bdos_return(b);
-                                    }
+                                    ConIn::Byte(b) => cpm.bdos_return(b),
                                     ConIn::BreakOut => {
                                         self.cpmemu_break_notice().await?;
-                                        return Ok(true);
+                                        return Ok(RunEnd::Broken);
                                     }
-                                    ConIn::Disconnect => return Ok(false),
+                                    ConIn::Disconnect => return Ok(RunEnd::Gone),
                                 },
                                 // Status: 0xFF if a key is buffered, else 0.
                                 0xFE => {
-                                    idle_poll = pending_input.is_empty();
-                                    cpm.bdos_return(if pending_input.is_empty() { 0x00 } else { 0xFF });
+                                    idle_poll = !ready;
+                                    cpm.bdos_return(if ready { 0xFF } else { 0x00 });
                                 }
                                 _ => {
                                     self.cpmemu_emit(&mut term, &[e]).await?;
@@ -2157,7 +2283,7 @@ impl TelnetSession {
                                 .cpmemu_read_line(
                                     &mut term,
                                     &mut pending_input,
-                                    &mut last_esc,
+                                    pair,
                                     &mut ConinSpool::new(spool, print_format, transfer_dir),
                                     max,
                                 )
@@ -2169,9 +2295,9 @@ impl TelnetSession {
                                 }
                                 LineRead::BreakOut => {
                                     self.cpmemu_break_notice().await?;
-                                    return Ok(true);
+                                    return Ok(RunEnd::Broken);
                                 }
-                                LineRead::Disconnect => return Ok(false),
+                                LineRead::Disconnect => return Ok(RunEnd::Gone),
                             }
                         }
                         3 => {
@@ -2199,8 +2325,9 @@ impl TelnetSession {
                             // by the out-of-band drain), else 0 — so the classic
                             // `LD C,11 / CALL 5 / OR A / JR Z` poll idiom sees a
                             // keypress instead of spinning to the budget ceiling.
-                            idle_poll = pending_input.is_empty();
-                            cpm.bdos_return(if pending_input.is_empty() { 0x00 } else { 0xFF });
+                            let ready = Self::cpmemu_key_ready(&mut pending_input, &mut csi_since, is_petscii);
+                            idle_poll = !ready;
+                            cpm.bdos_return(if ready { 0xFF } else { 0x00 });
                         }
                         12 => cpm.bdos_return(0x22), // version: CP/M 2.2
                         _ => {
@@ -2238,19 +2365,20 @@ impl TelnetSession {
                         // next `A>` prompt onto its last output line.
                         1 => {
                             self.send_line("").await?;
-                            return Ok(true);
+                            return Ok(RunEnd::Ended);
                         }
                         // CONST: 0xFF if a key is buffered (out-of-band
                         // drain), else 0 — the non-blocking status poll.
                         2 => {
-                            idle_poll = pending_input.is_empty();
-                            cpm.bios_return(if pending_input.is_empty() { 0x00 } else { 0xFF })
+                            let ready = Self::cpmemu_key_ready(&mut pending_input, &mut csi_since, is_petscii);
+                            idle_poll = !ready;
+                            cpm.bios_return(if ready { 0xFF } else { 0x00 })
                         }
                         // CONIN: blocking keyboard read (no echo).
                         3 => match self
                             .cpmemu_conin(
                                 &mut pending_input,
-                                &mut last_esc,
+                                pair,
                                 &mut ConinSpool::new(spool, print_format, transfer_dir),
                             )
                             .await?
@@ -2258,9 +2386,9 @@ impl TelnetSession {
                             ConIn::Byte(b) => cpm.bios_return(b),
                             ConIn::BreakOut => {
                                 self.cpmemu_break_notice().await?;
-                                return Ok(true);
+                                return Ok(RunEnd::Broken);
                             }
-                            ConIn::Disconnect => return Ok(false),
+                            ConIn::Disconnect => return Ok(RunEnd::Gone),
                         },
                         // CONOUT: character in C to the console.
                         4 => {
@@ -2330,9 +2458,9 @@ impl TelnetSession {
                     // program's last output line.  One `send_line("")`
                     // guarantees the prompt starts on a fresh line.
                     self.send_line("").await?;
-                    return Ok(true);
+                    return Ok(RunEnd::Ended);
                 }
-                Stop::Aborted => return Ok(true),
+                Stop::Aborted => return Ok(RunEnd::Broken),
                 Stop::BudgetExhausted => {}
             }
             // Service the virtual modem at the batch seam: hand it whatever the
@@ -2365,13 +2493,13 @@ impl TelnetSession {
             // now (non-blocking) so a double-`ESC` aborts even a program that
             // never reads the console; other bytes are buffered for CONIN.
             let pending_before = pending_input.len();
-            match self.cpmemu_oob_drain(&mut pending_input, &mut last_esc).await {
+            match self.cpmemu_oob_drain(&mut pending_input, pair).await {
                 Ok(OobDrain::Continue) => {}
                 Ok(OobDrain::BreakOut) => {
                     self.cpmemu_break_notice().await?;
-                    return Ok(true);
+                    return Ok(RunEnd::Broken);
                 }
-                Ok(OobDrain::Disconnect) => return Ok(false),
+                Ok(OobDrain::Disconnect) => return Ok(RunEnd::Gone),
                 Err(e) => return Err(e),
             }
             // Cooperative yield every batch so a BDOS-frequent loop whose
@@ -2403,7 +2531,7 @@ impl TelnetSession {
                     let since = *key_wait.get_or_insert_with(tokio::time::Instant::now);
                     if !self.idle_timeout.is_zero() && since.elapsed() >= self.idle_timeout {
                         glog!("CP/M: session idle timeout while a program waited for a key");
-                        return Ok(false);
+                        return Ok(RunEnd::Gone);
                     }
                 }
                 if let Some(nap) = idle_nap(idle_polls) {
@@ -2440,7 +2568,7 @@ impl TelnetSession {
                 let since = *hbios_parked_since.get_or_insert_with(tokio::time::Instant::now);
                 if !self.idle_timeout.is_zero() && since.elapsed() >= self.idle_timeout {
                     glog!("CP/M: session idle timeout while a program waited on the modem");
-                    return Ok(false);
+                    return Ok(RunEnd::Gone);
                 }
             } else {
                 hbios_parked_since = None; // the guest progressed
@@ -2455,9 +2583,7 @@ impl TelnetSession {
     /// into page zero for the program.
     ///
     /// Returns `Ok(None)` when no such `.COM` exists (so the caller can print
-    /// CP/M's `VERB?`), `Ok(Some(true))` when the program ran and control
-    /// should return to the `A>` prompt, and `Ok(Some(false))` when the
-    /// session disconnected mid-run (leave the emulator).
+    /// CP/M's `VERB?`), else how the run ended.
     async fn cpmemu_try_run_com(
         &mut self,
         cpm: &mut Cpm,
@@ -2465,7 +2591,7 @@ impl TelnetSession {
         fs: &mut CpmFs,
         verb: &str,
         line: &str,
-    ) -> Result<Option<bool>, std::io::Error> {
+    ) -> Result<Option<RunEnd>, std::io::Error> {
         // Parse the verb's drive prefix + name; force the extension to COM.
         let (drive, name, _ext) = parse_command_fcb(verb);
         let fcb = Fcb {
@@ -2484,7 +2610,7 @@ impl TelnetSession {
             Err(_) => {
                 self.send_line(&format!("  {}", self.red("[load error]")))
                     .await?;
-                return Ok(Some(true));
+                return Ok(Some(RunEnd::Ended));
             }
         };
         // The command tail is everything after the first token (the verb).
@@ -2492,8 +2618,8 @@ impl TelnetSession {
             .split_once(char::is_whitespace)
             .map(|x| x.1)
             .unwrap_or("");
-        let cont = self.cpmemu_run_program(cpm, modem, &bytes, tail, fs).await?;
-        Ok(Some(cont))
+        let end = self.cpmemu_run_program(cpm, modem, &bytes, tail, fs).await?;
+        Ok(Some(end))
     }
 
     /// Read a console line for BDOS 10 (read-console-buffer) using
@@ -2506,13 +2632,16 @@ impl TelnetSession {
         &mut self,
         term: &mut Adm3a,
         pending: &mut VecDeque<u8>,
-        last_esc: &mut bool,
+        pair: &mut EscPair,
         spool: &mut ConinSpool<'_>,
         max: usize,
     ) -> Result<LineRead, std::io::Error> {
         let mut buf: Vec<u8> = Vec::new();
+        // Columns each byte of `buf` took on the screen (`^Z` is two, a TAB up
+        // to eight), so the erase key takes back as many.
+        let mut widths: Vec<usize> = Vec::new();
         loop {
-            match self.cpmemu_conin(pending, last_esc, spool).await? {
+            match self.cpmemu_conin(pending, pair, spool).await? {
                 ConIn::BreakOut => return Ok(LineRead::BreakOut),
                 ConIn::Disconnect => return Ok(LineRead::Disconnect),
                 ConIn::Byte(b) => match b {
@@ -2524,7 +2653,8 @@ impl TelnetSession {
                     b'\n' => {} // swallow a LF that trails a CR
                     0x08 | 0x7F => {
                         if buf.pop().is_some() {
-                            let erase = term.bdos_conout(b"\x08 \x08");
+                            let width = widths.pop().unwrap_or(1);
+                            let erase = term.bdos_conout(&b"\x08 \x08".repeat(width));
                             self.cpmemu_emit(term, &erase).await?; // erase
                         }
                     }
@@ -2532,8 +2662,11 @@ impl TelnetSession {
                         if buf.len() < max {
                             buf.push(b);
                             // Through the BDOS, as function 1's echo is: a
-                            // typed TAB expands, and the column follows.
-                            let echo = term.bdos_conout(&[b]);
+                            // typed TAB expands, and the column follows.  A
+                            // control shows as `^X`, never raw: `^Z` would
+                            // clear the user's screen.
+                            let echo = term.bdos_conout(&cpm_term::line_echo(b));
+                            widths.push(echo.len());
                             self.cpmemu_emit(term, &echo).await?; // echo
                         }
                     }
@@ -2545,7 +2678,7 @@ impl TelnetSession {
     /// Pop and translate the next byte the out-of-band drain already buffered,
     /// returning the ADM-3A / ASCII key code, or `None` if nothing is buffered.
     /// Non-blocking — shared by `cpmemu_conin`'s fast path and by non-blocking
-    /// direct console input (BDOS 6, E=0xFF).  Does not touch `last_esc` (the
+    /// direct console input (BDOS 6, E=0xFF).  Does not touch the ESC pair (the
     /// drain already escape-tracked these bytes and never buffers the 2nd `ESC`
     /// of a break-out pair).
     fn cpmemu_pending_key(pending: &mut VecDeque<u8>, is_petscii: bool) -> Option<u8> {
@@ -2582,94 +2715,156 @@ impl TelnetSession {
     async fn cpmemu_conin(
         &mut self,
         pending: &mut VecDeque<u8>,
-        last_esc: &mut bool,
+        pair: &mut EscPair,
         spool: &mut ConinSpool<'_>,
     ) -> Result<ConIn, std::io::Error> {
         let is_petscii = self.terminal_type == TerminalType::Petscii;
-        // Bytes the out-of-band drain already read (while the program was
-        // computing) are delivered first.  The drain already escape-tracked
-        // them via the shared `last_esc` and never buffers the 2nd ESC of a
-        // break-out pair, so don't retrack here (leave `last_esc` to the drain
-        // / wire path) — just translate.
-        if let Some(code) = Self::cpmemu_pending_key(pending, is_petscii) {
-            if self.trace_bytes {
-                glog!(
-                    "cpmkey CONIN from-buffer {} (0x{:02X}) last_esc={} pending_left={}",
-                    keyname(code),
-                    code,
-                    *last_esc,
-                    pending.len()
-                );
-            }
-            return Ok(ConIn::Byte(code));
-        }
         loop {
-            let b = match self.cpmemu_read_printing(spool).await {
-                Ok(Some(b)) => b,
-                Ok(None) => return Ok(ConIn::Disconnect),
-                // An idle timeout ends the program (and the session).
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                    return Ok(ConIn::Disconnect)
+            // Bytes the out-of-band drain already read (while the program was
+            // computing) are delivered first.  The drain already escape-tracked
+            // them via the shared `pair`, so don't retrack here -- just
+            // translate.  A key sequence is handed over whole or not at all,
+            // exactly as from the wire: its tail may still be on the way, and
+            // one no CP/M program knows (F5, Home) is dropped whole.
+            if !is_petscii {
+                while !pair.is_held() && pending_csi(pending) == PendingCsi::Partial {
+                    let Some(b) = self.cpmemu_peek_byte().await? else { break };
+                    if self.cpmemu_buffer_key(b, pending, pair) {
+                        return Ok(ConIn::BreakOut);
+                    }
                 }
-                Err(e) => return Err(e),
+                if let PendingCsi::Unknown(n) = pending_csi(pending) {
+                    pending.drain(..n);
+                    continue;
+                }
+            }
+            if let Some(code) = Self::cpmemu_pending_key(pending, is_petscii) {
+                if self.trace_bytes {
+                    glog!(
+                        "cpmkey CONIN from-buffer {} (0x{:02X}) pending_left={}",
+                        keyname(code),
+                        code,
+                        pending.len()
+                    );
+                }
+                return Ok(ConIn::Byte(code));
+            }
+            let b = if let Some(left) = pair.time_left(tokio::time::Instant::now()) {
+                // The second ESC of a pair is held: a key's next byte is right
+                // behind it, or this is the break-out.
+                match tokio::time::timeout(left, self.session_read_byte()).await {
+                    Err(_) => return Ok(ConIn::BreakOut),
+                    Ok(read) => match read? {
+                        Some(b) => b,
+                        None => return Ok(ConIn::Disconnect),
+                    },
+                }
+            } else {
+                match self.cpmemu_read_printing(spool).await {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return Ok(ConIn::Disconnect),
+                    // An idle timeout ends the program (and the session).
+                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                        return Ok(ConIn::Disconnect)
+                    }
+                    Err(e) => return Err(e),
+                }
             };
 
+            let was_held = pair.is_held();
+            let step = pair.key(b, is_petscii, tokio::time::Instant::now());
             if self.trace_bytes {
                 glog!(
-                    "cpmkey CONIN wire {} (0x{:02X}) last_esc={} petscii={}",
+                    "cpmkey CONIN wire {} (0x{:02X}) -> {:?} petscii={}",
                     keyname(b),
                     b,
-                    *last_esc,
+                    step,
                     is_petscii
                 );
             }
-
-            // A pending first ESC + another ESC = break-out (slow, human).
-            if is_esc_key(b, is_petscii) {
-                if *last_esc {
-                    *last_esc = false;
-                    if self.trace_bytes {
-                        glog!("cpmkey CONIN second ESC -> BREAKOUT");
+            match step {
+                EscStep::Leave => {
+                    if was_held {
+                        self.pushback = Some(b); // typed after the pair
                     }
                     return Ok(ConIn::BreakOut);
                 }
-                // Peek for a fast CSI arrow (ANSI terminals only).
-                if !is_petscii {
-                    let peek = self.cpmemu_peek_arrow().await?;
-                    if self.trace_bytes {
-                        glog!(
-                            "cpmkey CONIN ESC peek -> {}",
-                            match peek {
-                                ArrowPeek::Arrow(c) => format!("Arrow(0x{c:02X})"),
-                                ArrowPeek::UnknownCsi => "UnknownCsi (swallowed)".to_string(),
-                                ArrowPeek::NotCsi => "NotCsi (deliver ESC)".to_string(),
-                            }
-                        );
+                EscStep::Hold => continue,
+                // The held ESC began a key; the peek below reads this byte.
+                EscStep::Release => self.pushback = Some(b),
+                EscStep::Pass if is_esc_key(b, is_petscii) => {}
+                EscStep::Pass if is_petscii => return Ok(ConIn::Byte(cpmemu_petscii_key(b))),
+                EscStep::Pass => return Ok(ConIn::Byte(b)),
+            }
+            // An ESC.  Peek for a fast CSI arrow (ANSI terminals only).
+            if !is_petscii {
+                match self.cpmemu_peek_arrow().await? {
+                    ArrowPeek::Arrow(code) => {
+                        pair.clear();
+                        return Ok(ConIn::Byte(code));
                     }
-                    match peek {
-                        ArrowPeek::Arrow(code) => return Ok(ConIn::Byte(code)),
-                        // A non-arrow CSI was consumed whole; read the next key.
-                        ArrowPeek::UnknownCsi => continue,
-                        ArrowPeek::NotCsi => {} // fall through: deliver the ESC
+                    // A non-arrow CSI was consumed whole; read the next key.
+                    ArrowPeek::UnknownCsi => {
+                        pair.clear();
+                        continue;
                     }
+                    ArrowPeek::NotCsi => {}
                 }
-                // Lone ESC: deliver it; a following ESC becomes the break-out.
-                *last_esc = true;
-                if self.trace_bytes {
-                    glog!("cpmkey CONIN first ESC delivered to guest, last_esc:=true");
-                }
-                return Ok(ConIn::Byte(0x1B));
             }
-            if self.trace_bytes && *last_esc {
-                glog!("cpmkey CONIN non-ESC after ESC -> last_esc cleared (pair broken)");
-            }
-            *last_esc = false;
-
-            if is_petscii {
-                return Ok(ConIn::Byte(cpmemu_petscii_key(b)));
-            }
-            return Ok(ConIn::Byte(b));
+            // A lone ESC: deliver it; a following ESC becomes the break-out.
+            return Ok(ConIn::Byte(0x1B));
         }
+    }
+
+    /// Is a key waiting in the buffer?  What BDOS 6 and 11 and BIOS CONST
+    /// answer.  A key sequence counts once it is whole -- `since` is when its
+    /// first part was seen, and after 50 ms a lone ESC is a key -- and one no
+    /// CP/M program knows is dropped, or the program would be told of a key
+    /// and the read behind it would then wait.
+    fn cpmemu_key_ready(
+        pending: &mut VecDeque<u8>,
+        since: &mut Option<tokio::time::Instant>,
+        is_petscii: bool,
+    ) -> bool {
+        if !is_petscii {
+            loop {
+                match pending_csi(pending) {
+                    PendingCsi::Unknown(n) => {
+                        pending.drain(..n);
+                        *since = None;
+                    }
+                    PendingCsi::Partial => {
+                        let since = since.get_or_insert_with(tokio::time::Instant::now);
+                        return since.elapsed() >= std::time::Duration::from_millis(50);
+                    }
+                    PendingCsi::Deliver => break,
+                }
+            }
+        }
+        *since = None;
+        !pending.is_empty()
+    }
+
+    /// Put one byte from the wire in the key buffer, tracking ESC ESC on the
+    /// way.  `true`: the user asked to stop the program.
+    fn cpmemu_buffer_key(&mut self, b: u8, pending: &mut VecDeque<u8>, pair: &mut EscPair) -> bool {
+        let is_petscii = self.terminal_type == TerminalType::Petscii;
+        let was_held = pair.is_held();
+        // Bounded so a flood can't grow the buffer.
+        let room = pending.len() < 4096;
+        match pair.key(b, is_petscii, tokio::time::Instant::now()) {
+            EscStep::Leave => {
+                if was_held {
+                    self.pushback = Some(b); // typed after the pair
+                }
+                return true;
+            }
+            EscStep::Hold => return false,
+            EscStep::Release if room => pending.extend([0x1B, b]),
+            EscStep::Pass if room => pending.push_back(b),
+            EscStep::Release | EscStep::Pass => {}
+        }
+        false
     }
 
     /// After an `ESC`, briefly peek for a CSI arrow sequence (`[ A..D`).
@@ -2737,45 +2932,31 @@ impl TelnetSession {
     async fn cpmemu_oob_drain(
         &mut self,
         pending: &mut VecDeque<u8>,
-        last_esc: &mut bool,
+        pair: &mut EscPair,
     ) -> Result<OobDrain, std::io::Error> {
-        let is_petscii = self.terminal_type == TerminalType::Petscii;
         loop {
             // `None` ⇒ still pending ⇒ nothing waiting on the wire right now.
             let Some(read) = poll_once(self.session_read_byte()) else {
+                // Nothing followed the second ESC of a pair in time.
+                if pair.time_left(tokio::time::Instant::now()).is_some_and(|left| left.is_zero()) {
+                    return Ok(OobDrain::BreakOut);
+                }
                 return Ok(OobDrain::Continue);
             };
             match read {
                 Ok(Some(b)) => {
-                    // Escape tracking uses the SAME `last_esc` as cpmemu_conin,
+                    // Escape tracking uses the SAME `pair` as cpmemu_conin,
                     // so a double-`ESC` split across the two still pairs.
                     if self.trace_bytes {
                         glog!(
-                            "cpmkey DRAIN wire {} (0x{:02X}) last_esc={} pending={}",
+                            "cpmkey DRAIN wire {} (0x{:02X}) pending={}",
                             keyname(b),
                             b,
-                            *last_esc,
                             pending.len()
                         );
                     }
-                    if is_esc_key(b, is_petscii) {
-                        if *last_esc {
-                            *last_esc = false;
-                            if self.trace_bytes {
-                                glog!("cpmkey DRAIN second ESC -> BREAKOUT");
-                            }
-                            return Ok(OobDrain::BreakOut);
-                        }
-                        *last_esc = true;
-                    } else {
-                        if self.trace_bytes && *last_esc {
-                            glog!("cpmkey DRAIN non-ESC after ESC -> last_esc cleared (pair broken)");
-                        }
-                        *last_esc = false;
-                    }
-                    // Buffer for CONIN, bounded so a flood can't grow it.
-                    if pending.len() < 4096 {
-                        pending.push_back(b);
+                    if self.cpmemu_buffer_key(b, pending, pair) {
+                        return Ok(OobDrain::BreakOut);
                     }
                 }
                 Ok(None) => return Ok(OobDrain::Disconnect),
@@ -2954,7 +3135,7 @@ mod repl_tests {
             due: |_| true,
         };
         let mut pending = VecDeque::new();
-        let mut last_esc = false;
+        let mut pair = EscPair::default();
         let typist = async {
             for _ in 0..100 {
                 let there = std::fs::read_dir(&printed)
@@ -2969,7 +3150,7 @@ mod repl_tests {
             false
         };
         let (key, typed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            tokio::join!(sess.cpmemu_conin(&mut pending, &mut last_esc, &mut spool), typist)
+            tokio::join!(sess.cpmemu_conin(&mut pending, &mut pair, &mut spool), typist)
         })
         .await
         .expect("the console read never delivered the document, so no key was typed");
@@ -3152,7 +3333,7 @@ mod repl_tests {
     /// The two ESCs may also arrive as separate keypresses -- which is how a
     /// human sends them, far slower than the 50 ms drain window -- and a
     /// command between them breaks the pair, exactly as a non-ESC key does
-    /// while a transient is running (`cpmemu_conin`'s `last_esc`).
+    /// while a transient is running (`cpmemu_conin`'s `EscPair`).
     #[allow(clippy::await_holding_lock)]
     #[tokio::test]
     async fn test_a_command_between_two_escs_breaks_the_pair() {
@@ -3206,6 +3387,244 @@ mod repl_tests {
             "two arrow presses were read as ESC ESC and left CP/M. Got {out:?}"
         );
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One console read as a running program's makes it, bounded.
+    async fn conin(sess: &mut TelnetSession, pending: &mut VecDeque<u8>, pair: &mut EscPair) -> ConIn {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sess.cpmemu_conin(pending, pair, &mut ConinSpool::new(&mut None, None, "")),
+        )
+        .await
+        .expect("the console read hung")
+        .unwrap()
+    }
+
+    /// **ESC and then an arrow key is two keys, not the break-out.**  The
+    /// arrow is `ESC [ A`, so its ESC followed the first one and the program
+    /// was stopped with its unsaved work.  Both readers: the one a program
+    /// blocks in, and the drain that runs while it computes.
+    #[tokio::test]
+    async fn test_esc_then_an_arrow_does_not_stop_the_program() {
+        use tokio::io::AsyncWriteExt;
+        let (mut sess, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+        let mut pending = VecDeque::new();
+        let mut pair = EscPair::default();
+
+        peer.write_all(b"\x1b").await.unwrap();
+        assert!(matches!(conin(&mut sess, &mut pending, &mut pair).await, ConIn::Byte(0x1B)));
+        peer.write_all(b"\x1b[A").await.unwrap();
+        let key = conin(&mut sess, &mut pending, &mut pair).await;
+        assert!(matches!(key, ConIn::Byte(cpm_term::ADM_UP)), "ESC then Up stopped the program");
+        // The arrow is no half of a pair either: the next ESC is a first one.
+        peer.write_all(b"\x1b").await.unwrap();
+        assert!(matches!(conin(&mut sess, &mut pending, &mut pair).await, ConIn::Byte(0x1B)));
+        // And ESC again still stops it, leaving what was typed after it.
+        peer.write_all(b"\x1bX").await.unwrap();
+        assert!(matches!(conin(&mut sess, &mut pending, &mut pair).await, ConIn::BreakOut));
+        assert_eq!(sess.pushback.take(), Some(b'X'), "a key typed after the pair was lost");
+
+        // The same through the drain.
+        let mut pair = EscPair::default();
+        peer.write_all(b"\x1b\x1b[A").await.unwrap();
+        let drained = sess.cpmemu_oob_drain(&mut pending, &mut pair).await.unwrap();
+        assert!(matches!(drained, OobDrain::Continue), "the drain read ESC, Up as the break-out");
+        assert_eq!(pending, b"\x1b\x1b[A".iter().copied().collect::<VecDeque<u8>>());
+        pending.clear();
+        peer.write_all(b"\x1b\x1b").await.unwrap();
+        let mut left = false;
+        for _ in 0..100 {
+            if matches!(sess.cpmemu_oob_drain(&mut pending, &mut pair).await.unwrap(), OobDrain::BreakOut) {
+                left = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(left, "ESC ESC no longer stops a program that never reads a key");
+    }
+
+    /// A key that reached the buffer first is the same key as one read from
+    /// the wire: the back-arrow is a Commodore's ESC, F5 is nothing, and an
+    /// arrow whose tail is still on the way is one key.
+    #[tokio::test]
+    async fn test_buffered_keys_reach_the_program_as_wire_keys_do() {
+        use tokio::io::AsyncWriteExt;
+        let mut q: VecDeque<u8> = [0x5F].into_iter().collect();
+        assert_eq!(TelnetSession::cpmemu_pending_key(&mut q, true), Some(0x1B), "`<-` arrived as `_`");
+
+        let (mut sess, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+        let mut pair = EscPair::default();
+        let mut pending: VecDeque<u8> = b"\x1b[15~k".iter().copied().collect();
+        let key = conin(&mut sess, &mut pending, &mut pair).await;
+        assert!(matches!(key, ConIn::Byte(b'k')), "F5 was typed into the program");
+        peer.write_all(b"[A").await.unwrap();
+        pending.push_back(0x1B);
+        let key = conin(&mut sess, &mut pending, &mut pair).await;
+        assert!(matches!(key, ConIn::Byte(cpm_term::ADM_UP)), "a split arrow came in pieces");
+
+        // The status calls agree: F5 is no key, half an arrow is none yet.
+        let mut since = None;
+        let mut pending: VecDeque<u8> = b"\x1b[15~".iter().copied().collect();
+        assert!(!TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false), "F5 reported as a key");
+        assert!(pending.is_empty());
+        pending.push_back(0x1B);
+        assert!(!TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false));
+        since = Some(tokio::time::Instant::now() - std::time::Duration::from_millis(60));
+        assert!(TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false), "a lone ESC never counts");
+        pending = b"a".iter().copied().collect();
+        assert!(TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false));
+    }
+
+    /// `^Z` in a BDOS 10 line shows as two columns and rubs out as two.
+    #[tokio::test]
+    async fn test_a_control_in_a_line_is_shown_and_erased_as_two_columns() {
+        use tokio::io::AsyncWriteExt;
+        let (mut sess, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+        peer.write_all(b"a\x1a\x7f\r").await.unwrap();
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sess.cpmemu_read_line(
+                &mut Adm3a::default(),
+                &mut VecDeque::new(),
+                &mut EscPair::default(),
+                &mut ConinSpool::new(&mut None, None, ""),
+                80,
+            ),
+        )
+        .await
+        .expect("the line reader hung")
+        .unwrap();
+        assert!(matches!(line, LineRead::Line(l) if l == b"a"));
+        assert_eq!(drain(&mut peer).await, "a^Z\x08 \x08\x08 \x08\r\n");
+    }
+
+    /// `SAVE` finishes with its file, so another session may write it while
+    /// this one is still in CP/M.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn test_save_lets_go_of_the_file_it_wrote() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        crate::cpm::image::registry::tests_reset();
+        let (base, mut fs) = scratch_fs("saveclaim");
+        run_ccp(&mut fs, &[b"SAVE 1 X.COM\r", b"EXIT\r"]).await;
+        let x = TelnetSession::cpmemu_fcb(b"X       ", b"COM");
+        assert_eq!(fs.file_size_records(&x), Some(2), "SAVE wrote nothing");
+        let other = CpmFs::new(base.clone());
+        assert!(other.write_record(&x, 0, &[0; 128]).is_ok(), "the saved file is still claimed");
+        drop(other);
+        drop(fs);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// **A batch belongs to one session.**  Another session's prompt takes no
+    /// line of it and its leaving erases nothing; the owner still gets every
+    /// line, from another drive and user area too; and when the owner goes,
+    /// however it goes, nothing is left for the next session to run.
+    #[test]
+    fn test_a_batch_belongs_to_the_session_running_it() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        crate::cpm::image::registry::tests_reset();
+        let (base, mut fs) = scratch_fs("subowner");
+        std::fs::create_dir_all(base.join("B")).unwrap();
+        write_sub_file(&base.join("A"), &["VER", "DIR", "HELLO"]);
+        let path = base.join("A").join("$$$.SUB");
+        let next = |fs: &mut CpmFs| TelnetSession::cpmemu_next_submit_line(fs);
+        assert_eq!(next(&mut fs).as_deref(), Some("VER"));
+
+        let mut other = CpmFs::new(base.clone());
+        assert!(matches!(TelnetSession::cpmemu_take_submit_line(&mut other), SubmitTake::Nothing));
+        TelnetSession::cpmemu_abort_submit(&mut other);
+        assert!(!other.make(&CpmFs::batch_fcb()), "a second batch overwrote the first");
+        drop(other);
+        assert!(path.exists(), "another session erased the batch");
+
+        // A program closing the file does not give the batch away.
+        fs.release_file(&CpmFs::batch_fcb());
+        fs.select(1);
+        fs.set_user(3);
+        assert_eq!(fs.as_batch_user(|fs| fs.current_user()), 0, "read under the wrong user");
+        assert_eq!(next(&mut fs).as_deref(), Some("DIR"));
+        assert_eq!((fs.current_drive(), fs.current_user()), (1, 3), "taking a line moved the session");
+        // Gone without `EXIT`, and with drive A: write-protected.
+        fs.select(0);
+        fs.set_drive_ro();
+        drop(fs);
+        assert!(!path.exists(), "the next session would run the rest");
+
+        // One just written, no line taken yet, is its writer's too.
+        let writer = CpmFs::new(base.clone());
+        assert!(writer.make(&CpmFs::batch_fcb()));
+        assert!(writer.write_record(&CpmFs::batch_fcb(), 0, &[0; 128]).is_ok());
+        writer.release_file(&CpmFs::batch_fcb());
+        let mut other = CpmFs::new(base.clone());
+        assert_eq!(next(&mut other), None, "another prompt took the first line");
+        drop(other);
+        drop(writer);
+        assert!(!path.exists());
+
+        // One nobody has taken is not erased by a session that has no batch.
+        write_sub_file(&base.join("A"), &["VER"]);
+        TelnetSession::cpmemu_abort_submit(&mut CpmFs::new(base.clone()));
+        assert!(path.exists(), "a session without a batch erased one");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// ESC twice stops the batch, not only the program it was running.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn test_esc_twice_ends_the_batch() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        crate::cpm::image::registry::tests_reset();
+        let (base, mut fs) = scratch_fs("subbreak");
+        write_sub_file(&base.join("A"), &["ECHO", "HELLO"]);
+        let out = run_ccp(&mut fs, &[b"", b"\x1b", b"\x1b", b"", b"", b"EXIT\r"]).await;
+        assert!(out.contains("Echoing keys"), "the batch never started: {out:?}");
+        assert!(!out.contains("CPU online"), "the next line ran after ESC ESC: {out:?}");
+        assert!(!base.join("A").join("$$$.SUB").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The modem gets what a program wrote just before it ended, then and not
+    /// when the next program starts.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn test_the_last_modem_bytes_of_a_program_are_sent() {
+        let _g = crate::cpm::image::registry::tests_lock();
+        let (base, mut fs) = scratch_fs("lastmodem");
+        let (mut sess, _peer) = make_test_session_with_peer(TerminalType::Ascii);
+        let access = crate::cpm::resolve_access(crate::cpm::uart::DEFAULT_UART);
+        let crate::cpm::ModemAccess::Ports(uart) = access else {
+            panic!("the default is a port profile");
+        };
+        let mut cpm = Cpm::new();
+        cpm.set_modem_access(access);
+        let mut modem = CpmModem::new(true);
+        // MVI A,c / OUT data for each of `AT` CR, then RST 0: no BDOS call and
+        // no full batch between the last OUT and the end.
+        let mut program = Vec::new();
+        for c in *b"AT\r" {
+            program.extend_from_slice(&[0x3E, c, 0xD3, uart.data_port]);
+        }
+        program.push(0xC7);
+        sess.cpmemu_run_program(&mut cpm, &mut modem, &program, "", &mut fs).await.unwrap();
+        assert!(cpm.modem_drain_tx().is_empty(), "the bytes wait for the next program");
+        assert!(cpm.modem_rx_len() > 0, "the modem never saw the command");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Held print notices are bounded: the newest are kept, and the first line
+    /// says there were more.
+    #[test]
+    fn test_held_print_notices_are_bounded() {
+        let mut held = Vec::new();
+        for i in 0..50 {
+            hold_print_notice(&mut held, format!("job {i}"));
+        }
+        assert_eq!(held.len(), HELD_NOTICES_MAX);
+        assert_eq!(held[0], EARLIER_NOTICES);
+        assert_eq!(held[1], "job 41");
+        assert_eq!(held[HELD_NOTICES_MAX - 1], "job 49");
+        assert!(held[0].len() + 2 <= PETSCII_WIDTH);
     }
 
     /// Write a `$$$.SUB` the way DRI's `SUBMIT.COM` does: 128-byte records,
@@ -3465,7 +3884,7 @@ mod repl_tests {
         .await
         .expect("no idle timeout")
         .unwrap();
-        assert!(!stayed);
+        assert_eq!(stayed, RunEnd::Gone);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3947,13 +4366,13 @@ mod repl_tests {
 
         let mut term = Adm3a::default();
         let mut pending = VecDeque::new();
-        let mut last_esc = false;
+        let mut pair = EscPair::default();
         let line = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             sess.cpmemu_read_line(
                 &mut term,
                 &mut pending,
-                &mut last_esc,
+                &mut pair,
                 &mut ConinSpool::new(&mut None, None, ""),
                 128,
             ),
@@ -4392,8 +4811,8 @@ mod egt80_tests {
         // there were two, which is exactly the mistake that would otherwise
         // pin each binary against the other one's hash and pass.
         const PINNED: &[(&str, &str)] = &[
-            ("EGT8080.COM", "02a0d225a69cbe830b74439b231da02cff546127efa91cfde8b840a441ad659d"),
-            ("EGT80.COM", "22275bc81530b706b53f4da8b8b9c6ce6d373c1ed20f57f2399717cd95968ade"),
+            ("EGT8080.COM", "e28c5e81084db1c98fbb10a2918c3d7294f9ef530e411a55c10f481a7608c5cf"),
+            ("EGT80.COM", "b6fa2b033b6c7fcfd42ba44876c702638527358cc4ec83f8e60e225c0bf51a50"),
         ];
 
         for ((name, bytes), (pin_name, pinned)) in BUNDLED_TERMINALS.iter().zip(PINNED) {

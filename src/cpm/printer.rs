@@ -793,7 +793,7 @@ impl SpoolJob {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let staged = dir.join(format!(".{stem}.{}.{seq}.part", std::process::id()));
-        std::fs::write(&staged, &body)?;
+        Self::stage(&staged, &body)?;
 
         // The first free name: `PRINT-…`, then `PRINT-…-2` and so on, each
         // **claimed atomically** rather than probed.  `exists()` then `rename`
@@ -814,6 +814,15 @@ impl SpoolJob {
         // somewhere to fetch this, and a bare file name would send them looking
         // in the transfer root where it is not.
         Ok(format!("{SPOOL_DIR}/{name}"))
+    }
+
+    /// Write the staging file, taking a partial one away if the write fails.
+    /// A full disk is the likely reason, and a hidden file left on it holds the
+    /// very space the operator is trying to find.
+    fn stage(staged: &Path, body: &[u8]) -> std::io::Result<()> {
+        std::fs::write(staged, body).inspect_err(|_| {
+            let _ = std::fs::remove_file(staged);
+        })
     }
 
     /// Give the staged document the first free name, never replacing one.
@@ -2210,6 +2219,21 @@ mod tests {
         assert!(xml.contains("<text:s text:c=\"4\"/>INDENTED"), "the indent was lost");
         assert!(xml.contains("PAGE TWO"));
         assert!(xml.contains("fo:break-before=\"page\""), "the form feed did not become a break");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A staging write that fails takes its partial file with it.  `/dev/full`
+    /// is a disk with no room: it opens, and every write to it fails.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_a_failed_staging_write_leaves_nothing_behind() {
+        let dir = std::env::temp_dir().join(format!("egw_stage_fail_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join(".PRINT-x.1.0.part");
+        std::os::unix::fs::symlink("/dev/full", &staged).unwrap();
+        assert!(SpoolJob::stage(&staged, b"REPORT").is_err(), "the write must fail here");
+        assert!(std::fs::symlink_metadata(&staged).is_err(), "the staging file was left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

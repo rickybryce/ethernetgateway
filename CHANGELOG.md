@@ -7,6 +7,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Port settings while dialed in on that port:** only what needs no restart
+  can be changed (AT profile, dialup numbers, gateway PETSCII); the screen says
+  why. This replaces the 60-second "Y or revert" prompt.
+- **CP/M boot disk:** a disk named by hand is booted even when the list leaves
+  it out, marked `(may not boot)` and with a warning. A start that fails keeps
+  its reason on screen until a key is pressed.
+- **Kermit dates** are local time in both directions, as in C-Kermit. They were
+  sent and read as UTC.
+- **Commodore back-arrow** is ESC in a booted CP/M disk, as in the emulator.
+
+### Fixed
+
+- **Kermit attributes** follow C-Kermit's layout. C-Kermit refused a file sent
+  with permissions while the gateway reported success, and the size and date of
+  its uploads were not read. Files between this version and 1.1.3 or older
+  arrive whole, without date and permissions in one direction.
+- **Kermit download:** a file the receiver refuses is reported as refused.
+  Compressed or random data no longer overflows a short packet and fails the
+  transfer at the same byte every time. 8th-bit quoting is used only when both
+  sides agree, and resume only when the sender asks.
+- **Kermit server:** an upload that cannot be saved is reported to the sender,
+  not acknowledged, and uploads are refused when the disk is nearly full. A
+  damaged command is asked for again; it ended the session. The CP/M folders
+  and files being uploaded by FTP cannot be renamed or removed. An always-on
+  serial port keeps the `remote cd` folder after a failed transfer.
+- **FTP:** a single passive port works again after a refused transfer; a slow
+  download through a relay is not cut off; a folder in use cannot be moved; a
+  full disk is reported as one; a failed unique-name upload (STOU) removes its
+  file.
+- **CP/M emulator:** ESC and then an arrow key no longer stops the program.
+  A `SUBMIT` batch belongs to the session that started it, and ends with ESC
+  ESC, a hang-up or an idle timeout. `SAVE` lets go of its file. Typed controls
+  are not echoed raw. The console status calls count an arrow key once it is
+  complete.
+- **CP/M modem:** the line ending of a dial command is not sent to the call,
+  `ATZ` and `AT&F` hang up, each address of a host gets its own S7 wait, bad
+  `S` registers answer ERROR, and what a program sends just before it ends goes
+  out.
+- **Booted disks:** a linked image is saved into the real file, the last
+  characters printed are kept, printing counts as activity, and lent drives
+  come back before the wait for a key. Mounting on one screen no longer undoes
+  a mount made on another.
+- **Gateway Shell:** `TYPE` shows files with CR line ends or `^Z` padding,
+  `COPY` and `ERA` say how many files were left out, and files being uploaded
+  by FTP are protected, in the menu's Delete too.
+- **Restart and shutdown:** when `sudo` refuses after all, the session stays
+  and the next try asks for the password.
+- **Telnet:** the rest of an over-long paste is dropped; an arrow or function
+  key at "Press any key" is one key; an option turned off can be turned on
+  again. A dialup number typed with a leading `#` works.
+- **EGT8080 / EGT80:** digits are accepted in a filename at the transfer
+  prompt.
+
 ## [1.1.3] - 2026-12-20
 
 ### Added

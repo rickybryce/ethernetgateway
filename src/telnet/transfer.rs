@@ -2306,7 +2306,7 @@ impl TelnetSession {
                     if Self::validate_filename(&rx.filename).is_err() {
                         // Sanitize before the name can reach the terminal summary.
                         skipped.push((crate::aichat::sanitize_for_terminal(&rx.filename), "invalid filename"));
-                        return;
+                        return Err("Invalid filename");
                     }
                     // Defense-in-depth: re-validate the subdir before joining
                     // it.  rx.subdir is only ever set after kermit's own
@@ -2316,7 +2316,7 @@ impl TelnetSession {
                     // re-check above.
                     if !crate::kermit::is_safe_relative_subdir(&rx.subdir) {
                         skipped.push((rx.filename.clone(), "unsafe subdir"));
-                        return;
+                        return Err("Invalid directory");
                     }
                     // Honor any `remote cwd <subdir>` the peer set —
                     // server-mode stamps `rx.subdir` with its current
@@ -2344,12 +2344,17 @@ impl TelnetSession {
                         Some(&meta),
                         rx.resumed,
                     ) {
-                        Ok(saved_name) => saved.push((saved_name, rx.data.len())),
-                        Err(SaveError::AlreadyExists) => {
-                            skipped.push((rx.filename.clone(), "already exists"));
+                        Ok(saved_name) => {
+                            saved.push((saved_name, rx.data.len()));
+                            Ok(())
                         }
-                        Err(SaveError::WriteFailed) => {
-                            skipped.push((rx.filename.clone(), "write failed"));
+                        Err(e) => {
+                            let why = match e {
+                                SaveError::AlreadyExists => "already exists",
+                                SaveError::WriteFailed => "write failed",
+                            };
+                            skipped.push((rx.filename.clone(), why));
+                            Err(e.for_peer())
                         }
                     }
                 },
@@ -2533,9 +2538,10 @@ impl TelnetSession {
                             let (ref filename, _) = page_files[num - 1];
                             // The menu can browse into the CP/M emulator's
                             // folders: a disk it is using, or a file a CP/M
-                            // program is writing, is not offered for deletion.
+                            // program or an FTP upload is writing, is not
+                            // offered for deletion.
                             if let Some(why) =
-                                crate::cpm::outside_change_refusal(&self.transfer_path().join(filename))
+                                Self::file_change_refusal(&self.transfer_path().join(filename))
                             {
                                 self.show_error(why).await?;
                                 continue;
@@ -2568,7 +2574,7 @@ impl TelnetSession {
                                     // prompt can wait as long as the user
                                     // does, and another session may have
                                     // mounted or booted the disk meanwhile.
-                                    if let Some(why) = crate::cpm::outside_change_refusal(&path) {
+                                    if let Some(why) = Self::file_change_refusal(&path) {
                                         self.show_error(why).await?;
                                         continue;
                                     }

@@ -1577,9 +1577,11 @@ fn apply_form_post(body: &[u8]) -> (String, SaveAction) {
     }
 
     if fields.keys().any(|k| k.starts_with("cpm_mount_")) {
-        let (mount_notice, mounts_value) = apply_cpm_mount_form(&fields, &old_cfg);
+        let mount_notice = apply_cpm_mount_form(&fields, &old_cfg);
         updates.retain(|(k, _)| k != "cpm_mounts");
-        updates.push(("cpm_mounts".to_string(), mounts_value));
+        // Written now, by itself: added to the values below, it could land
+        // after a newer table saved by another screen.
+        crate::cpm::image::persist_mounts();
         if !mount_notice.is_empty() {
             notice = if notice.is_empty() {
                 mount_notice
@@ -1655,7 +1657,7 @@ fn requested_new_disk(fields: &HashMap<String, String>) -> Option<(String, Strin
     Some((token.clone(), name.clone()))
 }
 
-/// Apply the mount screen's sixteen selects, returning (notice, `cpm_mounts`).
+/// Apply the mount screen's sixteen selects, returning what to tell the user.
 ///
 /// A drive whose select is **absent** from the submission is left exactly as it
 /// is.  That is not laziness: a busy drive renders its select `disabled`, and a
@@ -1664,7 +1666,7 @@ fn requested_new_disk(fields: &HashMap<String, String>) -> Option<(String, Strin
 fn apply_cpm_mount_form(
     fields: &HashMap<String, String>,
     cfg: &Config,
-) -> (String, String) {
+) -> String {
     use crate::cpm::image;
     let current = image::drive_image_names();
     let mut desired: Vec<(u8, String)> = Vec::new();
@@ -1693,7 +1695,7 @@ fn apply_cpm_mount_form(
         }
         notice.push_str(&errors.join(" "));
     }
-    (notice, image::current_mounts_value())
+    notice
 }
 
 /// Pure transformation from a parsed form + the current Config to a
@@ -4766,8 +4768,8 @@ fn render_more_popups(cfg: &Config) -> String {
              <input type=\"text\" name=\"cpm_boot_image_typed\" value=\"\" \
              placeholder=\"filename in the images folder\">\
              <span class=\"hint\">The list holds only disks measured to boot \
-             here. If you built one of your own, type its filename -- it is \
-             taken as typed, and nothing checks that it starts. Leave it empty \
+             here. To try another, type its filename: it is booted anyway, \
+             with a warning if it is not known to start. Leave it empty \
              to use the list above.</span>\
              <span class=\"label\">Booted disk's machine:</span>\
              <select name=\"cpm_boot_machine\">{cpm_machine_options}</select>\
@@ -9398,7 +9400,8 @@ mod tests {
             transfer_dir: root.to_string_lossy().to_string(),
             ..Default::default()
         };
-        let (_notice, value) = apply_cpm_mount_form(&fields, &cfg);
+        apply_cpm_mount_form(&fields, &cfg);
+        let value = crate::cpm::image::current_mounts_value();
         assert_eq!(
             value, "B=altair8_one.dsk,C=altair8_two.dsk",
             "a save must not drop the operator's drives"
@@ -9482,7 +9485,8 @@ mod tests {
         let mut fields: HashMap<String, String> = HashMap::new();
         // Only drive B: submitted, and empty (an explicit "drive folder").
         fields.insert("cpm_mount_b".to_string(), String::new());
-        let (_notice, value) = apply_cpm_mount_form(&fields, &cfg);
+        apply_cpm_mount_form(&fields, &cfg);
+        let value = crate::cpm::image::current_mounts_value();
         // Nothing is mounted — the reset above makes that true rather than
         // assumed — so the point is that it did not panic and did not invent
         // mounts for the fifteen drives whose selects were absent.

@@ -82,11 +82,11 @@ impl Source {
 }
 
 impl Sink {
-    pub async fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+    pub async fn write_all(&mut self, data: &[u8]) -> Result<(), StoreError> {
         use tokio::io::AsyncWriteExt;
         match self {
-            Sink::Local(u) => u.file.write_all(data).await,
-            Sink::Remote(w) => w.write_all(data).await,
+            Sink::Local(u) => u.file.write_all(data).await.map_err(super::store::io_err),
+            Sink::Remote(w) => w.write_all(data).await.map_err(super::remote::lost),
         }
     }
     pub async fn finish(self) -> Result<(), StoreError> {

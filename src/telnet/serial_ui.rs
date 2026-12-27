@@ -49,12 +49,13 @@ pub(in crate::telnet) fn port_list_pages(n: usize) -> usize {
 /// The keys the port settings screen answers, for one port mode, as lowercase
 /// letters in alphabetical order.
 ///
-/// `on_own_port` is a caller dialled in on this very port: `T` and `I` are
-/// hidden from them -- flipping the mode would tear down the connection they
-/// are typing on, and a port takes a ring only while its line is free
-/// (`serial::line_free_for_incoming`), which it is not while their own call is
-/// up, so the ring screen would wait for nothing.  Any mode other than `modem` is a
-/// raw wire and loses every Hayes-only key; only `console` gains the erase key.
+/// `on_own_port` is a caller dialled in on this very port.  Every setting that
+/// needs a restart is hidden from them: the restart ends the call they are
+/// typing on, so they could never confirm it.  `I` goes too -- a port takes a
+/// ring only while its line is free (`serial::line_free_for_incoming`), which
+/// it is not while their own call is up.  What is left is saved without a
+/// restart: `A`, `D` and `G`.  Any mode other than `modem` is a raw wire and
+/// loses every Hayes-only key; only `console` gains the erase key.
 ///
 /// **This is the one statement of the rule**, and both the screen's wrong-key
 /// hint and its key arms are measured against it.  The hint used to be four
@@ -63,17 +64,17 @@ pub(in crate::telnet) fn port_list_pages(n: usize) -> usize {
 /// full modem line printed at 47 columns on a 40-column C64.
 pub(in crate::telnet) fn serial_menu_keys(mode: &str, on_own_port: bool) -> Vec<char> {
     let modem = mode == "modem";
-    let mut keys = vec!['b', 'e', 'f', 'h', 'p', 'q', 's'];
-    if !on_own_port {
-        keys.push('t');
-    }
-    if mode == "console" {
-        keys.push('k');
-    }
+    let mut keys = vec!['h', 'q'];
     if modem {
-        keys.extend(['a', 'c', 'd', 'g', 'x']);
-        if !on_own_port {
-            keys.push('i');
+        keys.extend(['a', 'd', 'g']);
+    }
+    if !on_own_port {
+        keys.extend(['b', 'e', 'f', 'p', 's', 't']);
+        if mode == "console" {
+            keys.push('k');
+        }
+        if modem {
+            keys.extend(['c', 'i', 'x']);
         }
     }
     keys.sort_unstable();
@@ -114,6 +115,13 @@ pub(in crate::telnet) fn serial_menu_key_hint(keys: &[char]) -> String {
 /// Held from reading the dialup list to writing it back, so two sessions
 /// changing it at once both keep their change.
 static DIALUP_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A typed phone number as it is stored: without a leading `#`, which would
+/// make its line in `dialup.conf` a comment -- the mapping was reported saved
+/// and never dialled.  Nothing is lost: numbers are matched by digits only.
+pub(in crate::telnet) fn dialup_number_to_store(typed: &str) -> &str {
+    typed.trim_start_matches(|c: char| c == '#' || c.is_whitespace())
+}
 
 impl TelnetSession {
     // ─── MODEM EMULATOR ──────────────────────────────────────
@@ -275,6 +283,7 @@ impl TelnetSession {
             self.show_error("That is the gateway's own number.").await?;
             return Ok(());
         }
+        let number = dialup_number_to_store(&number).to_string();
 
         self.send(&format!("  {} ", self.cyan("Host:")))
             .await?;
@@ -612,7 +621,6 @@ impl TelnetSession {
         // drops inside a sub-screen (parity, flow, ...) has already saved what
         // it changed there, and leaving that unapplied would hide it -- the
         // next visit snapshots it as the starting point and sees no change.
-        // On the caller's own port, the apply finds the link gone and reverts.
         let applied = self.modem_apply_settings(id, &original_cfg).await;
         shown.and(applied)
     }
@@ -745,11 +753,22 @@ impl TelnetSession {
                 .await?;
             }
             self.send_line("").await?;
-            self.send_line(&format!(
-                "  {}  Toggle enabled/disabled",
-                self.cyan("E")
-            ))
-            .await?;
+            if on_own_port {
+                // Said here, or a caller looks for the baud rate and finds no key.
+                for line in Self::own_port_note_lines() {
+                    self.send_line(&format!("  {}", self.dim(line))).await?;
+                }
+                if keys.contains(&'g') {
+                    self.send_line("").await?;
+                }
+            }
+            if keys.contains(&'e') {
+                self.send_line(&format!(
+                    "  {}  Toggle enabled/disabled",
+                    self.cyan("E")
+                ))
+                .await?;
+            }
             // Shown directly above the Mode line, because Mode is what decides
             // whether this applies at all -- and omitted outright in the other
             // two modes rather than greyed, which a 40-column screen cannot
@@ -770,9 +789,9 @@ impl TelnetSession {
             }
             // T moved here from the Configuration menu so each port's
             // mode toggle lives next to the rest of its settings.
-            // Hidden only when the caller is dialed in on THIS port —
-            // flipping their own port to console mid-session would
-            // tear down their connection before they could confirm.
+            // Hidden, like every key that restarts the port, only when the
+            // caller is dialed in on THIS port: the restart would end
+            // their call before they could confirm.
             // Hiding T for the OTHER port would be over-conservative:
             // restarting Port B from a Port A serial session is safe.
             if keys.contains(&'t') {
@@ -786,20 +805,29 @@ impl TelnetSession {
             // screen is at the 22-row PETSCII budget, the same reason the
             // erase key and PETSCII already share rows here.  Hidden with the
             // rest of the modem-only settings on a raw console/Kermit wire,
-            // where no gateway session can arrive.
-            let gw = if keys.contains(&'g') { Some(("G", "Gw PETSCII")) } else { None };
-            self.send_line(&self.serial_menu_row("S", "Select serial port", gw))
+            // where no gateway session can arrive.  On the caller's own port,
+            // where S is hidden, it has the row to itself.
+            if keys.contains(&'s') {
+                let gw = if keys.contains(&'g') { Some(("G", "Gw PETSCII")) } else { None };
+                self.send_line(&self.serial_menu_row("S", "Select serial port", gw))
+                    .await?;
+            } else if keys.contains(&'g') {
+                self.send_line(&self.serial_menu_row("G", "Gw PETSCII", None)).await?;
+            }
+            if keys.contains(&'b') {
+                self.send_line(&format!(
+                    "  {}  Set baud rate",
+                    self.cyan("B")
+                ))
                 .await?;
-            self.send_line(&format!(
-                "  {}  Set baud rate",
-                self.cyan("B")
-            ))
-            .await?;
-            self.send_line(&format!(
-                "  {}  Set data/parity/stop",
-                self.cyan("P")
-            ))
-            .await?;
+            }
+            if keys.contains(&'p') {
+                self.send_line(&format!(
+                    "  {}  Set data/parity/stop",
+                    self.cyan("P")
+                ))
+                .await?;
+            }
             // X (PETSCII xlate) shares this row in modem mode to keep the
             // menu within the 22-row PETSCII budget.  The erase key shares it
             // in console mode for the same reason.  Offered only in console
@@ -814,8 +842,10 @@ impl TelnetSession {
             } else {
                 None
             };
-            self.send_line(&self.serial_menu_row("F", "Set flow control", second))
-                .await?;
+            if keys.contains(&'f') {
+                self.send_line(&self.serial_menu_row("F", "Set flow control", second))
+                    .await?;
+            }
             // Dialup mapping and ring emulator are modem-emulator
             // features only — they don't apply to a raw console bridge
             // or the Kermit server.
@@ -831,7 +861,7 @@ impl TelnetSession {
             //
             // `A`, the saved AT profile, rides the Ring row -- this screen is at
             // the 22-row budget -- and takes a row of its own on the caller's
-            // own port, where Ring (and T) are hidden and the row is free.
+            // own port, where Ring is hidden and rows are free.
             if keys.contains(&'a') {
                 let row = if keys.contains(&'i') {
                     self.serial_menu_row("I", "Ring emulator", Some(("A", "AT profile")))
@@ -859,7 +889,15 @@ impl TelnetSession {
             self.send(&prompt).await?;
             self.flush().await?;
 
-            let input = match self.get_menu_input(false).await? {
+            let typed = self.get_menu_input(false).await;
+            // A change saved from elsewhere while this screen waited (AT+PETSCII
+            // on the line, a Save on the web page) is not this operator's: it
+            // moves into the baseline, so leaving neither asks about it, nor
+            // restarts the port for it, nor puts it back.  Before the `?`, so
+            // that holds for a dropped connection too.
+            let now = config::get_config().port(id).clone();
+            keep_outside_changes(baseline.port_mut(id), &port, &now);
+            let input = match typed? {
                 Some(s) if !s.is_empty() => s,
                 _ => return Ok(()),
             };
@@ -902,7 +940,7 @@ impl TelnetSession {
                     // screen waits for Q; K's restart applied it too, under a
                     // question that named only the erase key, and then moved
                     // the baseline so Q never asked about it either.
-                    let others = port_settings_changed(baseline.port(id), &port);
+                    let others = port_settings_changed(baseline.port(id), &now);
                     if running
                         && crate::serial::port_session_live(id)
                         && !self.confirm_port_restart(id, "the erase key", others).await?
@@ -1222,10 +1260,9 @@ impl TelnetSession {
         )
     }
 
-    /// Apply modem settings changes for a specific port.  For serial
-    /// users, ask for acknowledgement and revert if no response within
-    /// 60 seconds.  Diff is per-port — saving Port A's changes leaves
-    /// any in-flight Port B activity alone.
+    /// Apply modem settings changes for a specific port by restarting it,
+    /// asking first when someone is connected through it.  Diff is per-port
+    /// — saving Port A's changes leaves any in-flight Port B activity alone.
     pub(in crate::telnet) async fn modem_apply_settings(
         &mut self,
         id: crate::config::SerialPortId,
@@ -1238,140 +1275,48 @@ impl TelnetSession {
             return Ok(());
         }
 
-        // The warn-+-revert flow is only meaningful when the caller's
-        // own modem session is the one being reconfigured: changing
-        // baud / framing / port-device underneath them would tear
-        // down their connection mid-edit, so we ask for explicit
-        // Y+Enter confirmation against a 60-s deadline.  When a
-        // serial-side caller is editing the OTHER port (e.g. dialed
-        // in on Port A, editing Port B), the restart only affects the
-        // other manager and the caller's connection is unaffected —
-        // skip the warn-+-revert and just apply.
-        let editing_own_port = self.is_serial && self.serial_port_id == Some(id);
-        if !editing_own_port {
-            // Someone else may be on that port.  Restarting it drops them, so
-            // with a live session the restart is asked for first; a "no" puts
-            // the port's settings back, because a change left saved but not
-            // applied is the state `modem_settings` exists to prevent.
-            //
-            // An answer that never comes -- the connection asking it dropped --
-            // is a "no": the revert must still run, so no `?` until it has.
-            if crate::serial::port_session_live(id)
-                && !matches!(self.confirm_port_restart(id, "these settings", false).await, Ok(true))
-            {
-                Self::revert_serial_config(id, original_cfg).await;
-                let _ = self.send_line(&format!("  {}", self.yellow("Changes undone."))).await;
-                let _ = self.send("  Press any key to continue.").await;
-                let _ = self.flush().await;
-                let _ = self.wait_for_key().await;
-                return Ok(());
-            }
-            crate::serial::restart_serial(id);
+        // The caller's own port: the screen offers nothing there that needs a
+        // restart (`serial_menu_keys`), so this change came from elsewhere, and
+        // a restart would end the caller's call.
+        if self.is_serial && self.serial_port_id == Some(id) {
             return Ok(());
         }
 
-        // Serial user editing their own port: warn before applying new
-        // settings, then require Y+Enter acknowledgement.  Random
-        // bytes from a baud mismatch must not count as confirmation.
-        // I/O errors during the prompt are non-fatal — we still need
-        // to reach the revert logic.
-        let _ = self.send_line("").await;
-        let _ = self.send_line(&format!(
-            "  {}",
-            self.yellow("New settings will be applied.")
-        )).await;
-        let _ = self.send_line(&format!(
-            "  {}",
-            self.yellow("You have 60 seconds to adjust")
-        )).await;
-        let _ = self.send_line(&format!(
-            "  {}",
-            self.yellow("your terminal and type Y then")
-        )).await;
-        let _ = self.send_line(&format!(
-            "  {}",
-            self.yellow("Enter, or settings will revert.")
-        )).await;
-        let _ = self.send_line("").await;
-        let _ = self.flush().await;
-
-        // Apply the new serial settings now.
-        crate::serial::restart_serial(id);
-
-        let deadline = tokio::time::Instant::now()
-            + tokio::time::Duration::from_secs(60);
-        let mut next_remind = tokio::time::Instant::now()
-            + tokio::time::Duration::from_secs(5);
-        let mut got_y = false;
-
-        loop {
-            let wait_until = std::cmp::min(next_remind, deadline);
-            let remaining = wait_until.saturating_duration_since(tokio::time::Instant::now());
-
-            match tokio::time::timeout(remaining, self.read_byte_filtered()).await {
-                Ok(Ok(Some(byte))) => {
-                    if got_y {
-                        if byte == b'\r' || byte == b'\n' {
-                            // Y + Enter — confirmed
-                            let _ = self.send_line("").await;
-                            let _ = self.send_line(&format!(
-                                "  {}",
-                                self.green("Settings confirmed.")
-                            )).await;
-                            let _ = self.send_line("").await;
-                            let _ = self.send("  Press any key to continue.").await;
-                            let _ = self.flush().await;
-                            let _ = self.wait_for_key().await;
-                            return Ok(());
-                        }
-                        // Y followed by non-Enter — noise, reset
-                        got_y = false;
-                    } else if byte == b'Y' || byte == b'y' {
-                        got_y = true;
-                    }
-                    // Ignore other bytes (likely noise from baud mismatch)
-                }
-                Ok(Ok(None)) | Ok(Err(_)) => {
-                    // Connection lost — revert
-                    break;
-                }
-                Err(_) => {
-                    // Timeout interval
-                    if tokio::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    let secs_left = deadline
-                        .saturating_duration_since(tokio::time::Instant::now())
-                        .as_secs();
-                    let _ = self.send_line(&format!(
-                        "  Type Y+Enter to confirm. ({}s left)",
-                        secs_left
-                    )).await;
-                    let _ = self.flush().await;
-                    next_remind += tokio::time::Duration::from_secs(5);
-                }
-            }
+        // Someone else may be on that port.  Restarting it drops them, so
+        // with a live session the restart is asked for first; a "no" puts
+        // the port's settings back, because a change left saved but not
+        // applied is the state `modem_settings` exists to prevent.
+        //
+        // An answer that never comes -- the connection asking it dropped --
+        // is a "no": the revert must still run, so no `?` until it has.
+        if crate::serial::port_session_live(id)
+            && !matches!(self.confirm_port_restart(id, "these settings", false).await, Ok(true))
+        {
+            Self::revert_serial_config(id, original_cfg).await;
+            let _ = self.send_line(&format!("  {}", self.yellow("Changes undone."))).await;
+            let _ = self.send("  Press any key to continue.").await;
+            let _ = self.flush().await;
+            let _ = self.wait_for_key().await;
+            return Ok(());
         }
-
-        // No acknowledgement — revert
-        let _ = self.send_line("").await;
-        let _ = self.send_line(&format!(
-            "  {}",
-            self.red("No response. Reverting settings.")
-        )).await;
-        let _ = self.flush().await;
-
-        Self::revert_serial_config(id, original_cfg).await;
         crate::serial::restart_serial(id);
         Ok(())
     }
 
-    /// Toggle one port's mode between "modem" and "console".  Refuses
+    /// Why most keys are missing on the port the caller is dialled in on.
+    /// Associated fn so a unit test can hold each line to a C64's width.
+    pub(in crate::telnet) fn own_port_note_lines() -> &'static [&'static str] {
+        &[
+            "You are connected through this port.",
+            "Changes that restart it are made from",
+            "another connection or the web page.",
+        ]
+    }
+
+    /// Cycle one port's mode: modem, console, Kermit server.  Refuses
     /// the toggle when the caller is dialed in over THIS PORT'S modem
-    /// — switching that port to console mode would tear down their
-    /// own connection before they could acknowledge, and the 60 s
-    /// Y+Enter recovery in `modem_apply_settings` cannot be reached
-    /// once the modem session is gone.  A serial-side caller toggling
+    /// — the restart would end their own call before they could
+    /// confirm anything.  A serial-side caller toggling
     /// the OTHER port's mode is fine — that restart doesn't affect
     /// their connection.  Console-mode sessions are raw passthroughs
     /// that don't run TelnetSession, so they never reach this code.
@@ -1441,8 +1386,8 @@ impl TelnetSession {
             let stopbits_key = config::serial_key(id, "stopbits");
             let flow_key = config::serial_key(id, "flowcontrol");
             // These two are in `modem_apply_settings`' change test, so a
-            // change to either one asks for Y+Enter -- and must be undone
-            // here when it does not get it.
+            // change to either one may be asked about -- and must be undone
+            // here on a "no".
             let petscii_key = config::serial_key(id, "petscii_translate");
             let carrier_key = config::serial_key(id, "drive_carrier");
             let baud_str = port.baud.to_string();
@@ -2107,6 +2052,11 @@ impl TelnetSession {
                 "  and use AT commands.  The other",
                 "  port is configured separately.",
                 "",
+                "  Connected through this port, you",
+                "  can change only G, D and A here.",
+                "  The rest restart the port, which",
+                "  would end your call.",
+                "",
                 "  Port settings:",
                 "  E  Open or close the device",
                 "  T  Mode: Modem/Console/Kermit",
@@ -2194,6 +2144,11 @@ impl TelnetSession {
                 "  retro hardware (Commodore 64, CP/M,",
                 "  Altair, RC2014, etc.) and drive it",
                 "  with standard AT commands.",
+                "",
+                "  While you are connected through this port,",
+                "  you can change only G, D and A here.  The",
+                "  rest restart the port, which would end your",
+                "  call.",
                 "",
                 "  Port settings:",
                 "  E  Open or close the device file",
@@ -2439,6 +2394,24 @@ impl TelnetSession {
             ]
         }
     }
+}
+
+/// Copy into `base` every setting that changed between `drawn` and `now` --
+/// changes made from elsewhere while a port screen waited for a key.  The
+/// fields are those of [`port_settings_changed`].
+fn keep_outside_changes(
+    base: &mut config::SerialPortConfig,
+    drawn: &config::SerialPortConfig,
+    now: &config::SerialPortConfig,
+) {
+    macro_rules! keep {
+        ($($field:ident),+) => {
+            $(if now.$field != drawn.$field {
+                base.$field.clone_from(&now.$field);
+            })+
+        };
+    }
+    keep!(enabled, mode, port, baud, databits, parity, stopbits, flowcontrol, petscii_translate, drive_carrier);
 }
 
 /// Has anything changed between two snapshots of a port that only a restart

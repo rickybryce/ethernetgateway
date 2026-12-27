@@ -12,11 +12,10 @@
 //!   repeat-count compression (REPT).
 //! - Long packets (extended length, up to ~9024 bytes per packet).
 //! - Sliding windows (up to 31 outstanding packets).
-//! - Streaming Kermit (CAPAS streaming bit) — sender skips waiting for
-//!   per-packet ACKs on reliable links; receiver only sends NAK on error.
-//! - Attribute packets (file size, date, mode, system ID, encoding) per
-//!   spec §5.1, including the disposition='R' RESEND tag for resuming
-//!   partial uploads.
+//! - Streaming between two Ethernet Gateways (CAPAS streaming bit) — sender
+//!   skips waiting for per-packet ACKs; receiver only sends NAK on error.
+//! - Attribute packets (file size, date, mode, system ID, type) with
+//!   C-Kermit's tags, including the `+R` request to resume a partial file.
 //! - Full server-mode dispatch: accepts S (peer upload), R (peer download
 //!   request), G (DIR / SPACE / KERMIT / HELP / finish / cwd / ...), I
 //!   (re-init), B (clean EOT), E (peer abort).  Refuses C (host commands)
@@ -64,6 +63,9 @@ pub(crate) const SO: u8 = 0x0E;
 /// Locking-shift marker: switch decoder back to "normal" mode.  Sent
 /// ctl-quoted on the wire.
 pub(crate) const SI: u8 = 0x0F;
+/// Data Link Escape.  Under locking shifts, the quote in front of an SO, SI
+/// or DLE that is file data rather than a shift.
+const DLE: u8 = 0x10;
 const CR: u8 = 0x0D;
 #[allow(dead_code)]
 const LF: u8 = 0x0A;
@@ -215,9 +217,10 @@ pub(crate) const CAPAS_CONTINUE: u8 = 0x01;
 pub(crate) const CAPAS_RESEND: u8 = 0x10;
 pub(crate) const CAPAS_LOCKING_SHIFT: u8 = 0x20;
 
-/// Streaming Kermit lives in CAPAS byte 3 bit 2 (per C-Kermit).  In our
-/// internal `Capabilities` struct it's a bool; the wire encoding handles
-/// placement.
+/// Streaming, as this gateway signals it: CAPAS byte 3, bit 2.  **Only another
+/// Ethernet Gateway reads it there.**  C-Kermit puts its offer in the WHATAMI
+/// byte, eight places after CAPAS (`ckcker.h`, `WMI_STREAM`), so streaming is
+/// never agreed with it and those transfers use sliding windows.
 pub(crate) const CAPAS_STREAMING_BYTE3_BIT: u8 = 0x04;
 
 // Telnet IAC + CAN handling lives in `crate::tnio` (shared with
@@ -262,23 +265,6 @@ const D_PACKET_TRACE_LIMIT: u32 = 3;
 /// where did it stop" visibility without drowning the log on a large
 /// transfer.
 const D_PACKET_PROGRESS_INTERVAL: u32 = 100;
-
-/// Sender-side reservation for worst-case quoting blowup, expressed as
-/// a fraction `NUM / DEN` of the negotiated `MAXL` payload area.  We
-/// pick a chunk size of 1/2 × max_payload, leaving 100 % headroom for
-/// QCTL/QBIN expansion.  Typical binary and text quote at ~1.1 ×;
-/// medium-density control-byte input (e.g. all-byte-values 0..255)
-/// quotes at ~1.5 ×; worst-case all-control-byte input quotes at ~3 ×
-/// which exceeds even this headroom — for that case the per-chunk
-/// `check_encoded_fits` guard below turns silent packet malformation
-/// into a clean session abort instead of emitting an extended-length
-/// packet a peer that didn't negotiate `long_packets` can't parse.
-///
-/// History: 3/4 was too aggressive — at MAXL=94 with binary data it
-/// produced encoded chunks ~1.5 × MAXL which silently overflowed into
-/// extended-length form against peers with long_packets=off.
-const QUOTING_HEADROOM_NUM: usize = 1;
-const QUOTING_HEADROOM_DEN: usize = 2;
 
 // =============================================================================
 // CHARACTER ENCODING PRIMITIVES
@@ -530,9 +516,7 @@ pub(crate) struct Quoting {
     pub qctl: u8,
     /// 8th-bit prefix character.  `Some(c)` when 8th-bit quoting is
     /// active (peer asked for it or we're on a 7-bit link); `None` when
-    /// 8-bit-clean transparent transmission is in use.  Mutually
-    /// exclusive with `locking_shifts`: when locking shifts are
-    /// negotiated, QBIN goes off (locking-shift > QBIN per spec §3.4).
+    /// 8-bit-clean transparent transmission is in use.
     pub qbin: Option<u8>,
     /// Repeat prefix character, when REPT compression is active.  `None`
     /// disables compression entirely.
@@ -540,8 +524,9 @@ pub(crate) struct Quoting {
     /// Locking-shift mode (Frank da Cruz spec §3.4.5): instead of
     /// per-byte 8th-bit prefixing, the encoder emits SO/SI markers to
     /// switch into a "high-bit-on" region for runs of high-bit bytes.
-    /// Used on strict 7-bit links; `qbin` should be `None` when this
-    /// is true.
+    /// Used on strict 7-bit links, and only together with `qbin`: C-Kermit
+    /// mixes the two, a single prefix inverting the 8th bit of one character
+    /// inside a shifted region.
     pub locking_shifts: bool,
 }
 
@@ -556,74 +541,54 @@ impl Default for Quoting {
     }
 }
 
-/// Encoder/decoder state for the locking-shift layer.  Tracks which
-/// "set" we're currently writing — Normal = bytes pass through with
-/// their high bit clear, Shifted = bytes had their high bit set on
-/// the encoder side and the decoder OR's it back.  Reset to Normal at
-/// the start of every packet (encoder emits a closing SI to guarantee
-/// this; decoder re-initialises in `decode_data`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShiftMode {
-    Normal,
-    Shifted,
+/// Where the locking-shift decoder stands.  C-Kermit leaves a region open
+/// across packets, so the receiver carries this through a whole file; our own
+/// encoder closes the region at the end of every packet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ShiftState {
+    /// Between an SO and an SI: the 8th bit is on.
+    shifted: bool,
+    /// A DLE has just been read: the next character is data, not a shift.
+    quoted: bool,
 }
 
-/// Encode a single byte through the quoting layers into the output
-/// buffer.  Inner per-byte step; the public encoder walks the input
-/// slice and applies repeat compression when active.
+/// Encode `run` copies of one byte (1 = no repeat count) into the output.
 ///
-/// `mode` is only consulted when `q.locking_shifts` is true; in that
-/// case the function may emit a leading `qctl ctl(SO|SI)` to flip
-/// the wire-side mode before the body byte.
-fn encode_one_byte(out: &mut Vec<u8>, b: u8, q: Quoting, mode: &mut ShiftMode) {
+/// The order is C-Kermit's: shift, DLE quote, repeat count, 8th-bit prefix,
+/// control quote, character.  `shifted` is only used under locking shifts.
+fn encode_unit(out: &mut Vec<u8>, b: u8, run: usize, q: Quoting, shifted: &mut bool) {
+    let high = b & 0x80 != 0;
     if q.locking_shifts {
-        // Locking-shift path: high bit becomes a mode rather than a
-        // per-byte prefix.  QBIN is unused when this branch is taken.
-        let target = if b & 0x80 != 0 {
-            ShiftMode::Shifted
-        } else {
-            ShiftMode::Normal
-        };
-        if target != *mode {
+        if high != *shifted {
             out.push(q.qctl);
-            out.push(ctl(if target == ShiftMode::Shifted { SO } else { SI }));
-            *mode = target;
+            out.push(ctl(if high { SO } else { SI }));
+            *shifted = high;
         }
-        let body = b & 0x7F;
-        // Special case: literal SO / SI bytes in user data must use
-        // the literal-prefix escape (`qctl + body`) rather than the
-        // ctl-encoded form (`qctl + ctl(body)`).  The latter is the
-        // wire form of a shift marker — emitting it for data would
-        // make the decoder mode-flip on a regular byte.
-        if body == SO || body == SI {
+        // These three steer the shift layer, so as data they need its quote.
+        if matches!(b & 0x7F, SO | SI | DLE) {
             out.push(q.qctl);
-            out.push(body);
-            return;
+            out.push(ctl(DLE));
         }
-        if is_kermit_control(body) {
-            out.push(q.qctl);
-            out.push(ctl(body));
-        } else if body == q.qctl || q.rept == Some(body) {
-            out.push(q.qctl);
-            out.push(body);
-        } else {
-            out.push(body);
-        }
-        return;
     }
-
-    // 8-bit prefix goes BEFORE all other prefixes per spec.  Strip the
-    // high bit from the body if we're emitting the prefix; the receiver
-    // OR's it back on.
-    let body = if let Some(qbin) = q.qbin
-        && b & 0x80 != 0
+    if run > 1
+        && let Some(rept) = q.rept
+    {
+        out.push(rept);
+        out.push(tochar(run as u8));
+    }
+    // The 8th-bit prefix goes before the control quote.  Strip the high bit
+    // from the body when the prefix or the shift carries it; the receiver
+    // puts it back.
+    let body = if q.locking_shifts {
+        b & 0x7F
+    } else if let Some(qbin) = q.qbin
+        && high
     {
         out.push(qbin);
         b & 0x7F
     } else {
         b
     };
-
     if is_kermit_control(body) {
         out.push(q.qctl);
         out.push(ctl(body));
@@ -637,61 +602,52 @@ fn encode_one_byte(out: &mut Vec<u8>, b: u8, q: Quoting, mode: &mut ShiftMode) {
     }
 }
 
+/// Quote as much of `input` as fits in `room` bytes, returning the quoted
+/// bytes and how many input bytes they hold.
+///
+/// Filled by the *encoded* size because quoting can triple a byte: a packet
+/// planned from the raw size overflowed on ordinary compressed data, and the
+/// transfer failed at the same byte every time it was tried.
+fn encode_chunk(input: &[u8], q: Quoting, room: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::with_capacity(input.len().min(room) * 2 + 8);
+    let mut shifted = false;
+    let mut i = 0;
+    while i < input.len() {
+        // A repeat count costs two characters before the encoded byte, so it
+        // is only worth using for runs of 3 or more.
+        let mut run = 1;
+        if q.rept.is_some() {
+            while run < 94 && i + run < input.len() && input[i + run] == input[i] {
+                run += 1;
+            }
+            if run < 3 {
+                run = 1;
+            }
+        }
+        let (mark, was_shifted) = (out.len(), shifted);
+        encode_unit(&mut out, input[i], run, q, &mut shifted);
+        // An open region still needs its two-character SI.
+        let closing = if shifted { 2 } else { 0 };
+        if out.len() + closing > room {
+            out.truncate(mark);
+            shifted = was_shifted;
+            break;
+        }
+        i += run;
+    }
+    if shifted {
+        out.push(q.qctl);
+        out.push(ctl(SI));
+    }
+    (out, i)
+}
+
 /// Quote a byte slice into a packet's data payload, applying control,
 /// 8th-bit, and (when enabled) repeat-count compression.
 ///
 /// The output is what goes between TYPE and CHECK on the wire.
 pub(crate) fn encode_data(input: &[u8], q: Quoting) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() * 2 + 8);
-    let mut mode = ShiftMode::Normal;
-    let mut i = 0;
-    while i < input.len() {
-        // Repeat-count compression: only worth using for runs of >= 3
-        // identical bytes (each repeat costs 2 chars: prefix + tochar(N)
-        // before the encoded byte body, which is at least 1 char and at
-        // most 4 — so 3-rep break-even is conservative).
-        if let Some(rept_char) = q.rept {
-            let mut run = 1;
-            while run < 94 && i + run < input.len() && input[i + run] == input[i] {
-                run += 1;
-            }
-            if run >= 3 {
-                // Locking-shift mode must be flipped BEFORE the REPT
-                // marker so the marker + body sit in the right set.
-                // If we let `encode_one_byte` flip mode after `REPT
-                // count`, the decoder would see the shift between the
-                // count and the body and apply it only to the first
-                // replicated byte rather than the whole run.
-                if q.locking_shifts {
-                    let target = if input[i] & 0x80 != 0 {
-                        ShiftMode::Shifted
-                    } else {
-                        ShiftMode::Normal
-                    };
-                    if target != mode {
-                        out.push(q.qctl);
-                        out.push(ctl(if target == ShiftMode::Shifted { SO } else { SI }));
-                        mode = target;
-                    }
-                }
-                out.push(rept_char);
-                out.push(tochar(run as u8));
-                encode_one_byte(&mut out, input[i], q, &mut mode);
-                i += run;
-                continue;
-            }
-        }
-        encode_one_byte(&mut out, input[i], q, &mut mode);
-        i += 1;
-    }
-    // Reset to Normal at packet end so each packet starts with a clean
-    // slate (decoder re-initialises per packet but a strict spec peer
-    // expects the closing SI).
-    if q.locking_shifts && mode != ShiftMode::Normal {
-        out.push(q.qctl);
-        out.push(ctl(SI));
-    }
-    out
+    encode_chunk(input, q, usize::MAX).0
 }
 
 /// Decode a quoted byte slice back into raw payload bytes.  Returns an
@@ -700,58 +656,51 @@ pub(crate) fn encode_data(input: &[u8], q: Quoting) -> Vec<u8> {
 /// verified the block check, so any malformation here points at a
 /// protocol mismatch rather than corruption.
 pub(crate) fn decode_data(input: &[u8], q: Quoting) -> Result<Vec<u8>, String> {
+    decode_data_shifted(input, q, &mut ShiftState::default())
+}
+
+/// [`decode_data`] for a file's D packets, where a locking-shift region may
+/// run on from one packet into the next.
+fn decode_data_shifted(input: &[u8], q: Quoting, state: &mut ShiftState) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len());
-    let mut mode = ShiftMode::Normal;
     let mut i = 0;
     while i < input.len() {
-        // Locking-shift markers (`qctl ctl(SO)` / `qctl ctl(SI)`) are
-        // checked BEFORE the REPT prefix so a literal qctl-quoted SO/SI
-        // can't slip past as data.  Literal SO/SI in user data uses the
-        // literal-prefix form (`qctl + raw byte`) which falls through
-        // to `decode_one_byte_at` and decodes correctly.
-        if q.locking_shifts && input[i] == q.qctl && i + 1 < input.len() {
-            let candidate = unctl(input[i + 1]);
-            if candidate == SO {
-                mode = ShiftMode::Shifted;
-                i += 2;
-                continue;
-            }
-            if candidate == SI {
-                mode = ShiftMode::Normal;
-                i += 2;
-                continue;
-            }
-        }
+        let mut count = 1;
         if Some(input[i]) == q.rept {
             // Repeat-count prefix: consume prefix + count + one quoted body.
             if i + 1 >= input.len() {
                 return Err("Kermit: repeat prefix at end of data".into());
             }
-            let n = unchar(input[i + 1]) as usize;
-            if n == 0 || n > 94 {
-                return Err(format!("Kermit: bad repeat count {}", n));
+            count = unchar(input[i + 1]) as usize;
+            if count == 0 || count > 94 {
+                return Err(format!("Kermit: bad repeat count {}", count));
             }
-            let (decoded, consumed) = decode_one_byte_at(input, i + 2, q)?;
-            i += 2 + consumed;
-            let with_mode = if q.locking_shifts && mode == ShiftMode::Shifted {
-                decoded | 0x80
-            } else {
-                decoded
-            };
-            for _ in 0..n {
-                out.push(with_mode);
-            }
-            continue;
+            i += 2;
         }
-
-        let (decoded, consumed) = decode_one_byte_at(input, i, q)?;
+        let (mut byte, consumed) = decode_one_byte_at(input, i, q)?;
+        if q.locking_shifts {
+            // C-Kermit's rules (`ckcfns.c`, decode).  Inside a region a
+            // single 8th-bit prefix means the bit is *off* for one character.
+            let single = q.qbin == Some(input[i]);
+            if !state.quoted && !(state.shifted && single) {
+                let marker = if state.shifted { byte & 0x7F } else { byte };
+                if matches!(marker, SO | SI | DLE) {
+                    match marker {
+                        SO => state.shifted = true,
+                        SI => state.shifted = false,
+                        _ => state.quoted = true,
+                    }
+                    i += consumed;
+                    continue;
+                }
+            }
+            state.quoted = false;
+            if state.shifted {
+                byte = if single { byte & 0x7F } else { byte | 0x80 };
+            }
+        }
         i += consumed;
-        let with_mode = if q.locking_shifts && mode == ShiftMode::Shifted {
-            decoded | 0x80
-        } else {
-            decoded
-        };
-        out.push(with_mode);
+        out.resize(out.len() + count, byte);
     }
     Ok(out)
 }
@@ -901,9 +850,7 @@ pub(crate) fn build_packet(
 }
 
 /// Max DATA-area payload for D-packets to this peer.  Subtracts per-
-/// packet header + check overhead from the negotiated MAXL so a chunk
-/// produced via [`encode_data`] can be checked against this before it
-/// goes on the wire.  Header overhead is 2 + cklen for classic-length
+/// packet header + check overhead from the negotiated MAXL.  Header overhead is 2 + cklen for classic-length
 /// packets, 6 + cklen for extended-length form (LEN=0 marker + SEQ +
 /// TYPE + LENX1 + LENX2 + HCHECK).
 fn max_payload_for(session: &Capabilities) -> usize {
@@ -936,28 +883,23 @@ fn encoded_header_name(name: &str, q: Quoting, room: usize) -> Vec<u8> {
     }
 }
 
-/// Fail-fast backstop for D-packet body size after `encode_data`.  The
-/// chunk-size math uses `QUOTING_HEADROOM` to reserve worst-case
-/// expansion room, but adversarial all-control-byte input can still
-/// quote past the budget.  Without this check, that case silently
-/// pushes `body_len` over `CLASSIC_MAX_PACKET_LEN` and forces the
-/// extended-length form on a peer that didn't advertise it — which
-/// the peer can't parse.  Returning an error here surfaces the
-/// problem cleanly.
-fn check_encoded_fits(
-    encoded: &[u8],
+/// Take the next D packet's worth off the front of `rest`, filled to the
+/// packet size the receiver agreed to.  Returns how many file bytes it holds
+/// and the quoted payload, or `None` when the file is done.
+fn next_data_payload(
+    rest: &mut &[u8],
+    q: Quoting,
     session: &Capabilities,
-) -> Result<(), String> {
-    let max_payload = max_payload_for(session);
-    if encoded.len() > max_payload {
-        Err(format!(
-            "Kermit send: encoded D-packet body {} B exceeds MAXL payload area {} B (worst-case quoting blowup on adversarial input; reduce chunk_size or disable QBIN)",
-            encoded.len(),
-            max_payload
-        ))
-    } else {
-        Ok(())
+) -> Result<Option<(usize, Vec<u8>)>, String> {
+    if rest.is_empty() {
+        return Ok(None);
     }
+    let (encoded, used) = encode_chunk(rest, q, max_payload_for(session));
+    if used == 0 {
+        return Err("Kermit: the receiver's packet size is too small for this file".into());
+    }
+    *rest = &rest[used..];
+    Ok(Some((used, encoded)))
 }
 
 /// Read one packet from the wire, performing telnet IAC unescaping along
@@ -1277,11 +1219,15 @@ pub(crate) struct Capabilities {
     pub padc: u8,
     /// EOL char the peer wants at the end of each packet (typically CR).
     pub eol: u8,
-    /// Control-char prefix we'll use for packets to the peer.
+    /// Control-char prefix the side that sent this block puts in **its own**
+    /// packets, so a peer's tells us how to decode, not how to encode.
     pub qctl: u8,
     /// 8th-bit handling — `Some(c)` if 8-bit prefix `c` will be used,
     /// `None` for transparent 8-bit (no prefix).
     pub qbin: Option<u8>,
+    /// This side will not do 8th-bit prefixing at all (`N`, a space, or no
+    /// field), as opposed to "only if you ask" (`Y`, `qbin` = `None`).
+    pub qbin_refused: bool,
     /// Block-check type ('1'/'2'/'3').  Both peers MUST agree.
     pub chkt: u8,
     /// Repeat prefix character — `Some(c)` if active, `None` if disabled.
@@ -1295,15 +1241,11 @@ pub(crate) struct Capabilities {
     /// Whether streaming was negotiated (no per-packet ACKs).
     pub streaming: bool,
     /// Whether RESEND (resume partial transfers) was negotiated.
-    /// Spec gates the disposition='R' / length= mechanism on both
-    /// peers advertising the CAPAS_RESEND bit; we honor that strict
-    /// reading even though most modern Kermits would accept the
-    /// disposition tag without the CAPAS handshake.
+    /// The sender then asks for it file by file, with `+R` in the A packet;
+    /// RESEND alone says only that a peer could.
     pub resend: bool,
     /// Whether locking-shift quoting (SO/SI region markers) was
-    /// negotiated.  Per spec precedence locking-shift > QBIN: when
-    /// active, `qbin` is forced to None and 8-bit data rides through
-    /// the SO/SI mode-switching layer instead.
+    /// negotiated.  Only ever on together with `qbin`, as in C-Kermit.
     pub locking_shifts: bool,
     /// Optional peer identification text after the CAPAS extension
     /// fields (used for flavor detection only).
@@ -1320,6 +1262,7 @@ impl Default for Capabilities {
             eol: CR,
             qctl: DEFAULT_QCTL,
             qbin: None,
+            qbin_refused: false,
             chkt: b'1',
             rept: None,
             window: 1,
@@ -1355,8 +1298,9 @@ pub(crate) fn build_send_init_payload(c: &Capabilities) -> Vec<u8> {
     p.push(tochar(c.eol & 0x7F));
     // Slot 6: QCTL
     p.push(c.qctl);
-    // Slot 7: QBIN — `Y` = "I can quote 8th bit, but won't unless you ask".
-    p.push(c.qbin.unwrap_or(b'Y'));
+    // Slot 7: QBIN — `Y` = "I can quote 8th bit, but won't unless you ask",
+    // `N` = "I will not".
+    p.push(c.qbin.unwrap_or(if c.qbin_refused { b'N' } else { b'Y' }));
     // Slot 8: CHKT
     p.push(c.chkt);
     // Slot 9: REPT — space disables repeat compression.
@@ -1394,17 +1338,14 @@ pub(crate) fn build_send_init_payload(c: &Capabilities) -> Vec<u8> {
         p.push(tochar(CAPAS_STREAMING_BYTE3_BIT));
     }
 
-    // Slot 11+: optional extended fields, each gated on its own
-    // CAPAS bit per spec §4.4 ("Send-Init"):
-    //   WINDO is present iff the sliding-window bit is set
-    //         (i.e., advertised window > 1).
-    //   MAXLX1, MAXLX2 are present iff the long-packets bit is set.
-    // Emitting either field unconditionally misaligns a strict-spec
-    // peer's parser — e.g., advertising long-packets without sliding
-    // and emitting a stray WINDO=1 would be misread as MAXLX1=1,
-    // collapsing the negotiated MAXL to ~138 bytes.
-    if c.window > 1 {
-        p.push(tochar(c.window.min(MAX_WINDOW_SIZE)));
+    // Slot 11+: WINDO, then MAXLX1 and MAXLX2.  **The fields are positional**:
+    // C-Kermit always sends WINDO, 1 when windows are off, and always reads
+    // MAXLX from the two places after it (`ckcfns.c`, rpar and spar).  Without
+    // a WINDO in front, our MAXLX1 is taken for the window and the packet size
+    // comes out wrong.  With neither capability the block stays at the classic
+    // ten characters, which is all an old Kermit can read.
+    if c.window > 1 || c.long_packets {
+        p.push(tochar(c.window.clamp(1, MAX_WINDOW_SIZE)));
     }
     if c.long_packets {
         let maxl_long = c.maxl.min(EXTENDED_MAX_PACKET_LEN as u16) as u32;
@@ -1420,7 +1361,8 @@ pub(crate) fn build_send_init_payload(c: &Capabilities) -> Vec<u8> {
 /// reasonable defaults for any fields the peer omitted (per spec — early
 /// truncation is allowed and means "use the protocol defaults").
 pub(crate) fn parse_send_init_payload(data: &[u8]) -> Capabilities {
-    let mut c = Capabilities::default();
+    // A block that stops before the QBIN field offers no 8th-bit prefixing.
+    let mut c = Capabilities { qbin_refused: true, ..Capabilities::default() };
     if data.is_empty() {
         return c;
     }
@@ -1449,11 +1391,10 @@ pub(crate) fn parse_send_init_payload(data: &[u8]) -> Capabilities {
     let mut idx = 6;
     if data.len() > idx {
         let q = data[idx];
-        c.qbin = match q {
-            b'Y' => None,                      // both can do 8-bit, but transparent is fine
-            b' ' | b'N' => None,               // neither side will quote
-            b => Some(b),                      // peer will quote with this char
-        };
+        // `Y` = will if asked; a prefix character = asks for it; anything
+        // else (`N`, a space) = will not.
+        c.qbin = matches!(q, 33..=62 | 96..=126).then_some(q);
+        c.qbin_refused = c.qbin.is_none() && q != b'Y';
         idx += 1;
     }
     if data.len() > idx {
@@ -1503,12 +1444,16 @@ pub(crate) fn parse_send_init_payload(data: &[u8]) -> Capabilities {
     if let Some(&third) = capas_bytes.get(2) {
         c.streaming = third & CAPAS_STREAMING_BYTE3_BIT != 0;
     }
-    // WINDO is present iff sliding bit is set in CAPAS byte 1
-    // (spec §4.4).  Reading it unconditionally would consume a byte
-    // that's actually the next field (MAXLX1 if long was advertised,
-    // or trailing CAPAS-extension bytes) and misalign the parse.
-    if advertises_sliding && data.len() > idx {
-        c.window = unchar(data[idx]).clamp(1, MAX_WINDOW_SIZE);
+    // WINDO comes before MAXLX whether or not the sliding bit is set (see
+    // `build_send_init_payload`); the bit only says whether to use it.  A
+    // peer that offers long packets without windows and sends exactly two
+    // more characters has left WINDO out -- this gateway did, up to 1.1.3 --
+    // and those two are its MAXLX.
+    let windo_left_out = advertises_long && !advertises_sliding && data.len() == idx + 2;
+    if (advertises_sliding || advertises_long) && !windo_left_out && data.len() > idx {
+        if advertises_sliding {
+            c.window = unchar(data[idx]).clamp(1, MAX_WINDOW_SIZE);
+        }
         idx += 1;
     }
     // MAXLX1, MAXLX2 are present iff the long-packets bit is set.
@@ -1552,23 +1497,14 @@ pub(crate) fn parse_send_init_payload(data: &[u8]) -> Capabilities {
 /// the parameters the session will use in our send-direction.  Spec rule:
 /// each side's RECEIVE preferences govern what the OTHER side sends.
 pub(crate) fn intersect_capabilities(ours: &Capabilities, theirs: &Capabilities) -> Capabilities {
-    // Locking-shift / QBIN precedence (Frank da Cruz §3.4): when both
-    // peers advertise CAPAS_LOCKING_SHIFT *and* either side would
-    // otherwise need 8-bit prefixing, use locking shifts and force
-    // QBIN off.  When only one peer advertises locking shifts, fall
-    // back to the existing QBIN logic.  When neither side needs 8-bit
-    // (qbin already None on both sides), neither mechanism is active
-    // — there's nothing to convey.
-    let both_lshift = ours.locking_shifts && theirs.locking_shifts;
-    let need_eight_bit = ours.qbin.is_some() || theirs.qbin.is_some();
-    let use_lshift = both_lshift && need_eight_bit;
-    let qbin_negotiated = if use_lshift {
-        None
-    } else {
-        match (ours.qbin, theirs.qbin) {
-            (Some(c), _) | (_, Some(c)) => Some(c),
-            _ => None,
-        }
+    // 8th-bit prefixing needs both sides: one asks with a character, the other
+    // answers `Y` or the same character.  Prefixing at a peer that said no
+    // puts the prefixes into its file as data.
+    let qbin_negotiated = match (ours.qbin, theirs.qbin) {
+        (Some(a), Some(b)) => (a == b).then_some(a),
+        (Some(a), None) => (!theirs.qbin_refused).then_some(a),
+        (None, Some(b)) => (!ours.qbin_refused).then_some(b),
+        (None, None) => None,
     };
     Capabilities {
         // Sender (us) honors peer's MAXL -- and a peer that advertised long
@@ -1590,8 +1526,10 @@ pub(crate) fn intersect_capabilities(ours: &Capabilities, theirs: &Capabilities)
         padc: theirs.padc,
         eol: theirs.eol,
         qctl: theirs.qctl,
-        // 8th-bit prefix: see precedence comment above.
         qbin: qbin_negotiated,
+        // The receiver answers with this block, and a `Y` there would accept
+        // a prefix the peer asked for and we are not going to use.
+        qbin_refused: ours.qbin_refused || (theirs.qbin.is_some() && qbin_negotiated.is_none()),
         chkt: pick_chkt(ours.chkt, theirs.chkt),
         // Repeat compression: only when BOTH advertise it AND on the
         // same prefix character.
@@ -1604,7 +1542,7 @@ pub(crate) fn intersect_capabilities(ours: &Capabilities, theirs: &Capabilities)
         attribute_packets: ours.attribute_packets && theirs.attribute_packets,
         streaming: ours.streaming && theirs.streaming,
         resend: ours.resend && theirs.resend,
-        locking_shifts: use_lshift,
+        locking_shifts: ours.locking_shifts && theirs.locking_shifts && qbin_negotiated.is_some(),
         peer_id: theirs.peer_id.clone(),
     }
 }
@@ -1831,6 +1769,7 @@ pub(crate) fn config_capabilities() -> Capabilities {
         } else {
             None
         },
+        qbin_refused: cfg.kermit_8bit_quote == "off",
         chkt: match cfg.kermit_block_check_type {
             1 => b'1',
             2 => b'2',
@@ -1976,171 +1915,89 @@ async fn send_error(
     raw_write_bytes(writer, &pkt, is_tcp).await
 }
 
+/// [`send_error`] with the framing a session agreed on.
+async fn send_session_error(
+    writer: &mut (impl AsyncWrite + Unpin),
+    seq: u8,
+    msg: &str,
+    session: &Capabilities,
+    is_tcp: bool,
+) -> Result<(), String> {
+    send_error(writer, seq, msg, session.chkt, session.npad, session.padc, session.eol, is_tcp).await
+}
+
 // =============================================================================
 // ATTRIBUTE PACKET CODEC
 // =============================================================================
 
-/// Subset of A-packet sub-attributes we emit / parse, per Frank da
-/// Cruz spec §5.1 ("File Attributes").  Each sub-attr is a single-
-/// character tag, followed by `tochar(length)`, followed by `length`
-/// bytes of value.  Unknown tags are silently skipped on receive
-/// (length-byte respected); a malformed length terminates parsing
-/// without error so adversarial input can't panic the receiver.
+/// The A-packet attributes we send or act on.  Each is a one-character tag,
+/// `tochar(length)`, and that many bytes of value; any other tag is skipped by
+/// its length, and a length that overruns the packet ends the parse, so
+/// adversarial input can't panic the receiver.
+///
+/// The tags are C-Kermit's (`ckcfn3.c`, sattr and gattr).  **The data field is
+/// not quoted**, in either direction, and nor is the data in the ACK to it:
+/// `#` is both the date tag and the usual control prefix, so quoting it hides
+/// the tag from C-Kermit and unquoting C-Kermit's loses ours.
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Attributes {
-    /// File length in bytes ('!' tag, decimal-string value).
+    /// Exact file length in bytes (`1`, decimal).
     pub length: Option<u64>,
-    /// File creation/modification date ('#' tag, "yyyymmdd hh:mm:ss").
+    /// File length in K, rounded up (`!`, decimal).  Shown, never acted on:
+    /// too coarse to tell a short file from a whole one.
+    pub length_k: Option<u64>,
+    /// File modification date (`#`, "yyyymmdd hh:mm:ss", local time).
     pub date: Option<String>,
-    /// UNIX permission bits ('+' tag in some Kermits, vendor extension).
+    /// UNIX permission bits (`,`, octal): the "system-dependent protection".
     pub mode: Option<u32>,
-    /// Sender's system ID ('.' tag).  Surfaces in flavor classification
-    /// when the Send-Init didn't carry an obvious peer_id.
+    /// Sender's system ID (`.`); `U1` is UNIX.
     pub system_id: Option<String>,
-    /// File type ('"' tag) — single character, typically `A`=ASCII /
-    /// `B`=binary.
+    /// File type (`"`): `A` = text, `B` = binary.  First character only.
     pub file_type: Option<u8>,
-    /// Disposition ('@' tag): 'N' = new, 'S' = supersede, etc.
+    /// What to do with the file (`+`): `R` = resume, `M` = mail, `P` = print.
+    /// C-Kermit refuses a file carrying anything else here.
     pub disposition: Option<u8>,
-    /// Long-form file length in bytes ('&' tag, decimal-string value).
-    /// Provided by senders with files larger than the '!' field can
-    /// represent; we cap inbound at MAX_FILE_SIZE so this is mostly
-    /// informational, but we accept it as a fallback when '!' is
-    /// absent.  We don't emit '&' ourselves since '!' covers our cap.
-    pub long_length: Option<u64>,
-    /// Character set ('1' tag) — single character, typically 'A' for
-    /// ASCII, 'B' for some 8-bit table, etc.  Recorded but not
-    /// interpreted; downstream code can surface it if it cares.
-    pub charset: Option<u8>,
-    /// Encoding ('*' tag) — single character, typically 'A'/'B' =
-    /// binary / image, 'C' = compressed, etc.  Recorded only.
+    /// Text encoding (`*`): `A` = as it is, `C` = translated to a named
+    /// character set.  First character only.
     pub encoding: Option<u8>,
-    /// Record format (',' tag) — single character, typically 'S' =
-    /// stream (the only one we ever produce), 'F' = fixed-length,
-    /// 'V' = variable-length.  Recorded only.
+    /// Record format (`/`).  Logged only.
     pub record_format: Option<u8>,
-    /// Record length ('-' tag, decimal-string value).  Only meaningful
-    /// alongside `record_format` = 'F' or 'V'; otherwise informational.
-    pub record_length: Option<u32>,
-    /// Creator's user / login ID ('$' tag).  Surfaced by some VMS / MVS
-    /// Kermits; recorded only on UNIX (we don't act on it).
-    pub creator_id: Option<String>,
-    /// Account / billing ID ('%' tag).  Mainframe-flavoured metadata;
-    /// recorded only.
-    pub account_id: Option<String>,
-    /// Block size ('\'' tag, decimal-string value).  Meaningful only on
-    /// record-oriented filesystems we don't have; recorded only.
-    pub block_size: Option<u32>,
-    /// Access mode ('(' tag) — single character, typically 'N' = new,
-    /// 'R' = read, 'A' = append, 'S' = supersede.  Recorded only.
-    pub access_mode: Option<u8>,
-    /// Encoding alternative (')' tag) — single character; some
-    /// implementations use this in place of '*'.  Recorded only.
-    pub encoding_alt: Option<u8>,
 }
 
-/// Encode an Attributes struct into the A-packet's data field (already
-/// byte-encoded; quoting is applied by the caller before transmission).
-pub(crate) fn encode_attributes(a: &Attributes) -> Vec<u8> {
+/// Encode the attributes we send, leaving out any that do not fit in `room`.
+/// All are optional, so a receiver with very small packets gets fewer rather
+/// than a failed transfer.  The most useful come first.
+fn encode_attributes(a: &Attributes, room: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    if let Some(len) = a.length {
-        let s = len.to_string();
-        out.push(b'!');
-        out.push(tochar(s.len() as u8));
-        out.extend_from_slice(s.as_bytes());
-    }
-    if let Some(date) = &a.date {
-        let bytes = date.as_bytes();
-        if bytes.len() <= 94 {
-            out.push(b'#');
-            out.push(tochar(bytes.len() as u8));
-            out.extend_from_slice(bytes);
+    let mut add = |tag: u8, value: &[u8]| {
+        if value.len() <= 94 && out.len() + 2 + value.len() <= room {
+            out.push(tag);
+            out.push(tochar(value.len() as u8));
+            out.extend_from_slice(value);
         }
-    }
-    if let Some(mode) = a.mode {
-        let s = format!("{:o}", mode & 0o7777);
-        out.push(b'+');
-        out.push(tochar(s.len() as u8));
-        out.extend_from_slice(s.as_bytes());
-    }
-    if let Some(sys) = &a.system_id {
-        let bytes = sys.as_bytes();
-        if bytes.len() <= 94 {
-            out.push(b'.');
-            out.push(tochar(bytes.len() as u8));
-            out.extend_from_slice(bytes);
-        }
-    }
+    };
     if let Some(t) = a.file_type {
-        out.push(b'"');
-        out.push(tochar(1));
-        out.push(t);
+        // Binary is `B8`, eight-bit bytes, as C-Kermit writes it.
+        add(b'"', if t == b'B' { b"B8" } else { std::slice::from_ref(&t) });
+    }
+    if let Some(len) = a.length {
+        add(b'1', len.to_string().as_bytes());
     }
     if let Some(d) = a.disposition {
-        out.push(b'@');
-        out.push(tochar(1));
-        out.push(d);
+        add(b'+', &[d]);
     }
-    if let Some(c) = a.charset {
-        out.push(b'1');
-        out.push(tochar(1));
-        out.push(c);
+    if let Some(k) = a.length_k {
+        add(b'!', k.to_string().as_bytes());
     }
-    if let Some(e) = a.encoding {
-        out.push(b'*');
-        out.push(tochar(1));
-        out.push(e);
+    if let Some(sys) = &a.system_id {
+        add(b'.', sys.as_bytes());
     }
-    if let Some(f) = a.record_format {
-        out.push(b',');
-        out.push(tochar(1));
-        out.push(f);
+    if let Some(mode) = a.mode {
+        add(b',', format!("{:o}", mode & 0o7777).as_bytes());
     }
-    if let Some(rl) = a.record_length {
-        let s = rl.to_string();
-        if s.len() <= 94 {
-            out.push(b'-');
-            out.push(tochar(s.len() as u8));
-            out.extend_from_slice(s.as_bytes());
-        }
+    if let Some(date) = &a.date {
+        add(b'#', date.as_bytes());
     }
-    if let Some(creator) = &a.creator_id {
-        let bytes = creator.as_bytes();
-        if bytes.len() <= 94 {
-            out.push(b'$');
-            out.push(tochar(bytes.len() as u8));
-            out.extend_from_slice(bytes);
-        }
-    }
-    if let Some(account) = &a.account_id {
-        let bytes = account.as_bytes();
-        if bytes.len() <= 94 {
-            out.push(b'%');
-            out.push(tochar(bytes.len() as u8));
-            out.extend_from_slice(bytes);
-        }
-    }
-    if let Some(bs) = a.block_size {
-        let s = bs.to_string();
-        if s.len() <= 94 {
-            out.push(b'\'');
-            out.push(tochar(s.len() as u8));
-            out.extend_from_slice(s.as_bytes());
-        }
-    }
-    if let Some(am) = a.access_mode {
-        out.push(b'(');
-        out.push(tochar(1));
-        out.push(am);
-    }
-    if let Some(ea) = a.encoding_alt {
-        out.push(b')');
-        out.push(tochar(1));
-        out.push(ea);
-    }
-    // We don't emit '&' (long_length) ourselves: '!' fits MAX_FILE_SIZE
-    // (8 MB) trivially, and emitting both would just bloat the
-    // packet.  We do parse it on receive though.
     out
 }
 
@@ -2157,90 +2014,85 @@ pub(crate) fn parse_attributes(data: &[u8]) -> Attributes {
             break;
         }
         let val = &data[i + 2..i + 2 + n];
+        let text = std::str::from_utf8(val).ok();
+        let number = text.and_then(|s| s.trim().parse::<u64>().ok());
         match tag {
-            b'!' => {
-                if let Ok(s) = std::str::from_utf8(val)
-                    && let Ok(v) = s.trim().parse::<u64>()
-                {
-                    a.length = Some(v);
-                }
-            }
-            b'#' => {
-                if let Ok(s) = std::str::from_utf8(val) {
-                    a.date = Some(s.to_string());
-                }
-            }
-            b'+' => {
-                if let Ok(s) = std::str::from_utf8(val)
-                    && let Ok(v) = u32::from_str_radix(s.trim(), 8)
-                {
-                    a.mode = Some(v);
-                }
-            }
-            b'.' => {
-                if let Ok(s) = std::str::from_utf8(val) {
-                    a.system_id = Some(s.to_string());
-                }
-            }
-            b'"' if !val.is_empty() => {
-                a.file_type = Some(val[0]);
-            }
-            b'@' if !val.is_empty() => {
-                a.disposition = Some(val[0]);
-            }
-            b'&' => {
-                // Long-form length, decimal string.  Same parser as
-                // '!' but a wider receiver type.
-                if let Ok(s) = std::str::from_utf8(val)
-                    && let Ok(v) = s.trim().parse::<u64>()
-                {
-                    a.long_length = Some(v);
-                }
-            }
-            b'1' if !val.is_empty() => {
-                a.charset = Some(val[0]);
-            }
-            b'*' if !val.is_empty() => {
-                a.encoding = Some(val[0]);
-            }
-            b',' if !val.is_empty() => {
-                a.record_format = Some(val[0]);
-            }
-            b'-' => {
-                if let Ok(s) = std::str::from_utf8(val)
-                    && let Ok(v) = s.trim().parse::<u32>()
-                {
-                    a.record_length = Some(v);
-                }
-            }
-            b'$' => {
-                if let Ok(s) = std::str::from_utf8(val) {
-                    a.creator_id = Some(s.to_string());
-                }
-            }
-            b'%' => {
-                if let Ok(s) = std::str::from_utf8(val) {
-                    a.account_id = Some(s.to_string());
-                }
-            }
-            b'\'' => {
-                if let Ok(s) = std::str::from_utf8(val)
-                    && let Ok(v) = s.trim().parse::<u32>()
-                {
-                    a.block_size = Some(v);
-                }
-            }
-            b'(' if !val.is_empty() => {
-                a.access_mode = Some(val[0]);
-            }
-            b')' if !val.is_empty() => {
-                a.encoding_alt = Some(val[0]);
-            }
+            b'1' => a.length = number.or(a.length),
+            b'!' => a.length_k = number.or(a.length_k),
+            b'#' => a.date = text.map(str::to_string),
+            b',' => a.mode = text.and_then(|s| u32::from_str_radix(s.trim(), 8).ok()),
+            b'.' => a.system_id = text.map(str::to_string),
+            b'"' => a.file_type = val.first().copied(),
+            b'+' => a.disposition = val.first().copied(),
+            b'*' => a.encoding = val.first().copied(),
+            b'/' => a.record_format = val.first().copied(),
             _ => {}
         }
         i += 2 + n;
     }
     a
+}
+
+/// How every A packet from this gateway ended up to version 1.1.3, which
+/// quoted the field and had its own meanings for some tags.  `@` is "end of
+/// attributes" and never has a value, so no other Kermit sends this.
+const OLD_GATEWAY_ATTRIBUTES_END: &[u8] = b".$UNIX\"!B@!N";
+
+/// Read a received A packet, returning the attributes and the file's date as
+/// UNIX seconds.
+fn read_attribute_packet(payload: &[u8], q: Quoting) -> (Attributes, Option<u64>) {
+    if payload.ends_with(OLD_GATEWAY_ATTRIBUTES_END)
+        && let Ok(raw) = decode_data(payload, q)
+    {
+        let mut a = parse_attributes(&raw);
+        // There `!` was the length in bytes, `+` the mode, the date UTC.
+        a.length = a.length_k.take();
+        a.disposition = None;
+        let modtime = a.date.as_deref().and_then(parse_kermit_date);
+        return (a, modtime);
+    }
+    let a = parse_attributes(payload);
+    let modtime = a.date.as_deref().and_then(parse_kermit_date).map(local_to_unix_secs);
+    (a, modtime)
+}
+
+/// What the receiver answered to our A packet.
+#[derive(Debug, PartialEq, Eq)]
+enum AttributeReply {
+    /// Send the file, starting at this offset.
+    SendFrom(u64),
+    /// The receiver will not take the file, and why.
+    Refused(&'static str),
+}
+
+/// Read the data in the ACK to an A packet, which is not quoted.
+/// `asked_resume` says whether our A packet asked to resume: C-Kermit answers
+/// `1` and the length it holds only then.
+fn read_attribute_reply(reply: &[u8], asked_resume: bool, q: Quoting) -> AttributeReply {
+    let held = match reply.first() {
+        // `N`, then the tags it objects to (`ckcfn3.c`, getreason).
+        Some(b'N') => {
+            return AttributeReply::Refused(match reply.get(1) {
+                Some(b'!' | b'1') => "size",
+                Some(b'"') => "type",
+                Some(b'#') => "date",
+                Some(b'+') => "disposition",
+                Some(b',' | b'-') => "protection",
+                Some(b'?') => "name",
+                _ => "no reason given",
+            });
+        }
+        Some(b'1') if asked_resume => parse_attributes(reply).length,
+        // This gateway up to 1.1.3: quoted, the length in bytes under `!`,
+        // then `@!R`.  It has already loaded its partial, so sending the whole
+        // file would join the two.
+        Some(b'!') if asked_resume => decode_data(reply, q)
+            .ok()
+            .filter(|raw| raw.ends_with(b"@!R"))
+            .and_then(|raw| parse_attributes(&raw).length_k),
+        _ => None,
+    };
+    AttributeReply::SendFrom(held.unwrap_or(0))
 }
 
 // =============================================================================
@@ -2446,11 +2298,17 @@ async fn wait_for_initiating_nak(
     }
 }
 
+/// How a send's error starts when the session ran to its end but the receiver
+/// turned a file down.  The reason comes first because a C64's result line
+/// shows only the first 34 characters.
+pub(crate) const REFUSED_BY_RECEIVER: &str = "Refused by receiver";
+
 /// Send one or more files via Kermit to a peer over the given duplex
 /// stream.  Handles Send-Init negotiation, optional A-packet metadata,
 /// data-packet streaming/sliding/stop-and-wait based on the negotiated
 /// capabilities, EOF + EOT, and graceful abort on E-packet receipt or
-/// CAN×2.
+/// CAN×2.  A file the receiver refuses is skipped, the rest are sent, and the
+/// result is an `Err` that starts with [`REFUSED_BY_RECEIVER`].
 ///
 /// Convenience wrapper (seq 0, not a text response, no receiver-NAK wait)
 /// used by the test suite; production download drives
@@ -2647,8 +2505,12 @@ async fn kermit_send_impl(
     .await
     {
         Ok(p) => p,
-        Err(e) if e.starts_with("Kermit: too many timeouts") => {
-            // Peer never replied to our extended Send-Init.  Older
+        // An old Kermit that reads the extended form wrongly is silent, or
+        // NAKs every copy of it.
+        Err(e)
+            if e.starts_with("Kermit: too many timeouts") || e.starts_with("Kermit: too many NAKs") =>
+        {
+            // Peer never accepted our extended Send-Init.  Older
             // Kermits (AnzioWin, original CP/M Kermit, MS-DOS Kermit
             // before CAPAS support, embedded targets like a stock
             // PIC/AVR Kermit, etc.) can fail to parse a Send-Init
@@ -2677,6 +2539,7 @@ async fn kermit_send_impl(
                 // already proposes CHKT=3 — they never reach this
                 // legacy path.
                 peer_id: Some("Ethernet Gateway Kermit".into()),
+                qbin_refused: our_caps.qbin_refused,
                 ..Capabilities::default()
             };
             let legacy_payload = build_send_init_payload(&our_caps);
@@ -2745,13 +2608,17 @@ async fn kermit_send_impl(
     }
 
     let send_q = Quoting {
-        qctl: session.qctl,
+        // Ours, which the Send-Init announced; `session.qctl` is the peer's.
+        qctl: our_caps.qctl,
         qbin: session.qbin,
         rept: session.rept,
         locking_shifts: session.locking_shifts,
     };
 
     seq = (seq + 1) & 0x3F;
+
+    // Files the receiver refused, as "name (reason)".
+    let mut refused: Vec<String> = Vec::new();
 
     // 2. For each file: optional A-packet, F-packet, D-packets, Z-packet.
     for (file_idx, f) in files.iter().enumerate() {
@@ -2794,34 +2661,28 @@ async fn kermit_send_impl(
         .map_err(|e| wrap_send_err("F-packet", e))?;
         seq = (seq + 1) & 0x3F;
 
-        // A-packet (when negotiated).  Carries length, mtime, mode.
-        // Receiver may reply with disposition='R' + length=N to ask us
-        // to resume — we honor that by slicing `f.data[N..]` for the
-        // D-packets below.
+        // A-packet (when negotiated).  Carries length, mtime, mode.  With
+        // resume agreed it also asks (`+R`) where to start; the receiver
+        // answers with the length it already has, and we send from there.
         //
         // Text responses skip A entirely: there's no on-disk file to
         // resume against, no mtime/mode to carry, and the spec marks A
         // as optional.  Keeps the wire short and avoids confusing peers
         // that don't expect attributes on an X-headed display response.
         let mut data_offset: usize = 0;
-        if session.attribute_packets && !text_response {
-            let attrs = Attributes {
-                length: Some(f.data.len() as u64),
-                date: f.modtime.map(unix_secs_to_kermit_date),
-                mode: f.mode,
-                system_id: Some("UNIX".into()),
-                file_type: Some(b'B'), // binary
-                disposition: Some(b'N'),
-                ..Attributes::default()
-            };
-            let a_payload = encode_data(&encode_attributes(&attrs), send_q);
-            // A-packets are bounded ~50–100 B in practice but a peer
-            // with a tiny MAXL combined with long ISO-date / system_id
-            // strings could in theory tip over the classic-MAXL
-            // ceiling.  Same fail-safe as the D-packet emit sites so
-            // we never silently shift to extended-length form against
-            // a peer that didn't advertise long_packets.
-            check_encoded_fits(&a_payload, &session)?;
+        let len = f.data.len() as u64;
+        let attrs = Attributes {
+            length: Some(len),
+            length_k: Some(len.div_ceil(1024)),
+            date: f.modtime.map(|t| unix_secs_to_kermit_date(unix_to_local_secs(t))),
+            mode: f.mode,
+            system_id: Some("U1".into()),
+            file_type: Some(b'B'), // binary
+            disposition: session.resend.then_some(b'R'),
+            ..Attributes::default()
+        };
+        let a_payload = encode_attributes(&attrs, max_payload_for(&session));
+        if session.attribute_packets && !text_response && !a_payload.is_empty() {
             let ack_payload = send_and_await_ack(
                 reader,
                 writer,
@@ -2844,62 +2705,51 @@ async fn kermit_send_impl(
             .map_err(|e| wrap_send_err("A-packet", e))?;
             seq = (seq + 1) & 0x3F;
 
-            // Receiver-side resume request (Frank da Cruz §5.1): the
-            // ACK payload carries an Attributes block with
-            // disposition='R' and length=N when the receiver already
-            // has N bytes of this file and wants us to skip ahead.
-            // Empty payload = receiver had nothing to say, normal
-            // send-from-zero.
-            if !ack_payload.is_empty()
-                && let Ok(raw) = decode_data(&ack_payload, send_q)
-            {
-                let resp = parse_attributes(&raw);
-                if resp.disposition == Some(b'R')
-                    && let Some(n) = resp.length
-                {
-                    let n = n.min(f.data.len() as u64) as usize;
-                    if n > 0 {
-                        data_offset = n;
-                        if verbose {
-                            glog!(
-                                "Kermit send: receiver requested resume from {} of {}",
-                                n,
-                                f.data.len()
-                            );
-                        }
+            let refusal = match read_attribute_reply(&ack_payload, session.resend, send_q) {
+                AttributeReply::Refused(why) => Some(why),
+                // What it holds cannot be the start of our file.
+                AttributeReply::SendFrom(n) if n > len => Some("its copy is longer"),
+                AttributeReply::SendFrom(n) => {
+                    data_offset = n as usize;
+                    if n > 0 && verbose {
+                        glog!("Kermit send: receiver requested resume from {} of {}", n, len);
                     }
+                    None
                 }
+            };
+            if let Some(why) = refusal {
+                // It throws away any data that follows, ACKing all of it, so
+                // end the file here: Z with `D`, "discard what you have".
+                glog!("Kermit send: receiver refused '{}' ({})", f.name, why);
+                let _ = send_and_await_ack(
+                    reader,
+                    writer,
+                    TYPE_EOF,
+                    seq,
+                    b"D",
+                    session.chkt,
+                    session.npad,
+                    session.padc,
+                    session.eol,
+                    is_tcp,
+                    is_petscii,
+                    verbose,
+                    &mut state,
+                    Some(tokio::time::Instant::now() + pkt_timeout),
+                    max_retries,
+                    false,
+                )
+                .await
+                .map_err(|e| wrap_send_err("Z-packet", e))?;
+                seq = (seq + 1) & 0x3F;
+                refused.push(format!("{} ({})", f.name, why));
+                continue;
             }
         }
         let data_to_send = &f.data[data_offset..];
 
-        // D-packets.  Pick chunk size so that after typical quoting
-        // expansion the encoded payload still fits in MAXL.  Worst-
-        // case quoting (high-bit control bytes hitting qbin + qctl +
-        // ctl(body)) is ~3x; typical binary/text quotes at ~1.1x;
-        // medium-density binary (all-byte-values) lands around 1.5x.
-        // 1/2 × MAXL leaves 100 % headroom — covers up to 2x quoting
-        // comfortably.  Adversarial all-control-byte input *can* still
-        // exceed even this headroom, so each call site below also
-        // runs `check_encoded_fits` as a fail-fast backstop.
-        let cklen = check_size(session.chkt);
-        let header_overhead = if session.long_packets && session.maxl > CLASSIC_MAX_PACKET_LEN as u16
-        {
-            6 + cklen
-        } else {
-            2 + cklen
-        };
-        let max_payload = (session.maxl as usize).saturating_sub(header_overhead);
-        let chunk_size = (max_payload * QUOTING_HEADROOM_NUM / QUOTING_HEADROOM_DEN).max(16);
-        if verbose {
-            glog!(
-                "Kermit send: chunk_size={} (max_payload={}, header_overhead={})",
-                chunk_size,
-                max_payload,
-                header_overhead
-            );
-        }
-
+        // D-packets, each filled to what the receiver takes (see
+        // `next_data_payload`).
         // Rate-limit the per-D-packet success trace so a multi-megabyte
         // transfer doesn't drown the 2000-line log buffer.  Mirrors
         // zmodem.rs's `subpackets_sent <= 3` pattern: log the first 3
@@ -2916,7 +2766,6 @@ async fn kermit_send_impl(
                 reader,
                 writer,
                 data_to_send,
-                chunk_size,
                 send_q,
                 seq,
                 &session,
@@ -2938,7 +2787,6 @@ async fn kermit_send_impl(
                 reader,
                 writer,
                 data_to_send,
-                chunk_size,
                 send_q,
                 seq,
                 &session,
@@ -2956,22 +2804,16 @@ async fn kermit_send_impl(
             // Stop-and-wait path (window=1): unchanged from pre-window
             // implementation — the safe baseline for serial peers and
             // ancient Kermits that don't advertise sliding.
-            for chunk in data_to_send.chunks(chunk_size) {
-                let encoded = encode_data(chunk, send_q);
-                check_encoded_fits(&encoded, &session)?;
+            let mut rest = data_to_send;
+            while let Some((raw_len, encoded)) = next_data_payload(&mut rest, send_q, &session)? {
                 d_packets_sent += 1;
                 if verbose && d_packets_sent <= D_PACKET_TRACE_LIMIT {
-                    let pct = if !chunk.is_empty() {
-                        (encoded.len() * 100) / chunk.len()
-                    } else {
-                        100
-                    };
                     glog!(
                         "Kermit send: D-packet seq={} raw={}B encoded={}B ({}%)",
                         seq,
-                        chunk.len(),
+                        raw_len,
                         encoded.len(),
-                        pct
+                        (encoded.len() * 100) / raw_len
                     );
                 }
                 let _ = send_and_await_ack(
@@ -3051,7 +2893,45 @@ async fn kermit_send_impl(
     if verbose {
         glog!("Kermit send: completed");
     }
+    if !refused.is_empty() {
+        // The session itself ended cleanly, so the peer gets no Error packet.
+        *abort_framing = None;
+        return Err(format!("{REFUSED_BY_RECEIVER}: {}", refused.join(", ")));
+    }
     Ok(())
+}
+
+/// The host's offset from UTC, in seconds, at a UNIX time.  Kermit dates are
+/// local time.  0 where the platform gives us no local time (not Unix), as
+/// `cpm::host_clock_parts` also has it.
+fn local_offset_secs(unix: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let t = unix as libc::time_t;
+        // SAFETY: `localtime_r` writes into a `tm` we own.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            #[allow(clippy::unnecessary_cast)] // 32 bits on some targets
+            return tm.tm_gmtoff as i64;
+        }
+    }
+    let _ = unix;
+    0
+}
+
+/// UNIX seconds as local wall-clock seconds, for the date we send.
+fn unix_to_local_secs(unix: u64) -> u64 {
+    let unix = unix.min(i64::MAX as u64 / 2) as i64;
+    (unix + local_offset_secs(unix)).max(0) as u64
+}
+
+/// The reverse, for a date received.
+fn local_to_unix_secs(local: u64) -> u64 {
+    let local = local.min(i64::MAX as u64 / 2) as i64;
+    // The offset belongs to the true time, which the first guess is within
+    // hours of: right except inside a clock change.
+    let guess = local - local_offset_secs(local);
+    (local - local_offset_secs(guess)).max(0) as u64
 }
 
 /// Convert a UNIX seconds timestamp into Kermit's "yyyymmdd hh:mm:ss"
@@ -3363,7 +3243,12 @@ async fn send_and_await_ack_opts(
                             e
                         );
                     }
-                    if retries_exhausted(attempts, max_retries) {
+                    // A Send-Init is also out of time once the negotiation
+                    // window has closed: every later wait would end at once,
+                    // and the remaining copies would go out back to back.
+                    let out_of_time =
+                        is_send_init && deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+                    if out_of_time || retries_exhausted(attempts, max_retries) {
                         return Err(format!("Kermit: too many timeouts: {}", e));
                     }
                     if !resend_on_timeout {
@@ -3429,7 +3314,6 @@ async fn send_d_packets_windowed(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     file_data: &[u8],
-    chunk_size: usize,
     send_q: Quoting,
     starting_seq: u8,
     session: &Capabilities,
@@ -3445,29 +3329,22 @@ async fn send_d_packets_windowed(
     let window_size = session.window.max(1) as usize;
     let mut next_seq = starting_seq;
     let mut outstanding: VecDeque<OutstandingPacket> = VecDeque::new();
-    let mut chunks = file_data.chunks(chunk_size);
+    let mut rest = file_data;
 
     loop {
         // 1. Push new packets while window has room and chunks remain.
         while window_has_room(outstanding.len(), outstanding.front().map(|p| p.seq), next_seq, window_size) {
-            let Some(chunk) = chunks.next() else {
+            let Some((raw_len, encoded)) = next_data_payload(&mut rest, send_q, session)? else {
                 break;
             };
-            let encoded = encode_data(chunk, send_q);
-            check_encoded_fits(&encoded, session)?;
             *d_packets_sent += 1;
             if verbose && *d_packets_sent <= D_PACKET_TRACE_LIMIT {
-                let pct = if !chunk.is_empty() {
-                    (encoded.len() * 100) / chunk.len()
-                } else {
-                    100
-                };
                 glog!(
                     "Kermit send: D-packet seq={} raw={}B encoded={}B ({}%) [window]",
                     next_seq,
-                    chunk.len(),
+                    raw_len,
                     encoded.len(),
-                    pct
+                    (encoded.len() * 100) / raw_len
                 );
             }
             let pkt_bytes = build_packet(
@@ -3659,7 +3536,6 @@ async fn send_d_and_z_streaming(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
     file_data: &[u8],
-    chunk_size: usize,
     send_q: Quoting,
     starting_seq: u8,
     session: &Capabilities,
@@ -3678,23 +3554,17 @@ async fn send_d_and_z_streaming(
     // 1. Push all D-packets back-to-back without per-packet ACK wait.
     //    Outstanding holds every packet until the Z-ACK confirms the
     //    whole stream (or we get an interim NAK during the drain).
-    //    Memory is bounded by MAX_FILE_SIZE × ~1.05 (quoting headroom).
-    for chunk in file_data.chunks(chunk_size) {
-        let encoded = encode_data(chunk, send_q);
-        check_encoded_fits(&encoded, session)?;
+    //    Memory is bounded by MAX_FILE_SIZE and its quoting.
+    let mut rest = file_data;
+    while let Some((raw_len, encoded)) = next_data_payload(&mut rest, send_q, session)? {
         *d_packets_sent += 1;
         if verbose && *d_packets_sent <= D_PACKET_TRACE_LIMIT {
-            let pct = if !chunk.is_empty() {
-                (encoded.len() * 100) / chunk.len()
-            } else {
-                100
-            };
             glog!(
                 "Kermit send: D-packet seq={} raw={}B encoded={}B ({}%) [stream]",
                 next_seq,
-                chunk.len(),
+                raw_len,
                 encoded.len(),
-                pct
+                (encoded.len() * 100) / raw_len
             );
         }
         let pkt_bytes = build_packet(
@@ -3777,6 +3647,13 @@ async fn send_d_and_z_streaming(
                     return Ok(next_seq);
                 }
                 if resp.kind == TYPE_NAK && resp.seq == z_seq {
+                    // The same doubt as in `handle_streaming_response`: if a
+                    // data packet has this number too, it may be the one that
+                    // was lost, and a Z accepted in its place ends the file
+                    // early.
+                    if outstanding_seq_count(&outstanding, z_seq) > 0 {
+                        return Err(ambiguous_nak_error(z_seq));
+                    }
                     z_attempts += 1;
                     if retries_exhausted(z_attempts, max_retries) {
                         return Err(format!(
@@ -3840,7 +3717,9 @@ async fn send_d_and_z_streaming(
                         // retransmit above still drives the stream to
                         // completion, and a genuinely-missing packet
                         // provokes a receiver NAK that aborts cleanly.
-                        if outstanding_seq_count(&outstanding, p.seq) > 1 {
+                        // So could one with the Z's number, if the Z is what
+                        // the receiver is waiting for.
+                        if p.seq == z_seq || outstanding_seq_count(&outstanding, p.seq) > 1 {
                             continue;
                         }
                         to_retx.push(i);
@@ -3892,6 +3771,16 @@ fn outstanding_seq_count(
     outstanding.iter().filter(|p| p.seq == seq).count()
 }
 
+/// The error for a NAK that more than one packet of a stream could answer.
+fn ambiguous_nak_error(seq: u8) -> String {
+    format!(
+        "Kermit: streaming NAK on ambiguous seq {} — the link dropped a packet \
+         mid-stream and streaming cannot recover it without corruption; \
+         disable kermit_streaming for this peer",
+        seq
+    )
+}
+
 /// Handle a single response packet during streaming send.  Updates
 /// `outstanding` for ACK/NAK matches; aborts on E-packet; ignores
 /// strays.  Used by both the chunk-push loop and the Z-drain loop.
@@ -3938,12 +3827,7 @@ async fn handle_streaming_response(
         // link dropped a packet mid-stream and streaming can't recover it
         // safely — abort loudly rather than risk corruption.
         if outstanding_seq_count(outstanding, resp.seq) > 1 {
-            return Err(format!(
-                "Kermit: streaming NAK on ambiguous seq {} — the link dropped a packet \
-                 mid-stream and streaming cannot recover it without corruption; \
-                 disable kermit_streaming for this peer",
-                resp.seq
-            ));
+            return Err(ambiguous_nak_error(resp.seq));
         }
         if let Some(idx) = outstanding.iter().position(|p| p.seq == resp.seq) {
             let bytes = {
@@ -4048,8 +3932,10 @@ pub(crate) async fn kermit_receive_in(
             let data = std::mem::take(&mut done.data);
             let held = data.len();
             files.push(KermitReceive { data, ..done.clone() });
-            held
+            Ok(held)
         },
+        // The Upload menu checked the disk before it began.
+        || false,
     )
     .await
     .err();
@@ -4070,7 +3956,7 @@ pub(crate) async fn kermit_receive_with_init_in(
     init_pkt: Option<Packet>,
     save_dir: &std::path::Path,
 ) -> Result<Vec<KermitReceive>, String> {
-    kermit_receive_committing(reader, writer, is_tcp, is_petscii, verbose, init_pkt, save_dir, |f| f.data.len())
+    kermit_receive_committing(reader, writer, is_tcp, is_petscii, verbose, init_pkt, save_dir, |f| Ok(f.data.len()), || false)
         .await
 }
 
@@ -4085,7 +3971,12 @@ pub(crate) async fn kermit_receive_with_init_in(
 /// safe -- and held every file of the batch in memory until then.  The hook
 /// may take the record's `data` (the server frees it once written), and the
 /// record stays in the returned list either way for the summary.  It answers
-/// how many of the file's bytes are still held in memory, for the batch limit.
+/// how many of the file's bytes are still held in memory, for the batch limit
+/// -- or `Err` with a reason when the file could not be saved, which goes to
+/// the sender in an E packet **instead of** the ACK.
+///
+/// `disk_low` is asked at each file header; `true` refuses the file there,
+/// before the sender spends minutes on data that has nowhere to go.
 #[allow(clippy::too_many_arguments)]
 async fn kermit_receive_committing(
     reader: &mut (impl AsyncRead + Unpin),
@@ -4095,7 +3986,8 @@ async fn kermit_receive_committing(
     verbose: bool,
     init_pkt: Option<Packet>,
     save_dir: &std::path::Path,
-    mut on_complete: impl FnMut(&mut KermitReceive) -> usize,
+    mut on_complete: impl FnMut(&mut KermitReceive) -> Result<usize, &'static str>,
+    disk_low: fn() -> bool,
 ) -> Result<Vec<KermitReceive>, String> {
     let cfg = config::get_config();
     let save_dir_str = save_dir.to_string_lossy().into_owned();
@@ -4193,6 +4085,12 @@ async fn kermit_receive_committing(
     };
 
     let mut received: Vec<KermitReceive> = Vec::new();
+    // Set by an F, cleared by its Z.  Only a Z checks and commits a file and
+    // only then does it count toward the batch limit, so a header, a B or
+    // data out of place here would lose a file or grow memory unseen.
+    let mut file_open = false;
+    // Where a locking-shift region stands between this file's D packets.
+    let mut shift = ShiftState::default();
     // What the finished files still take in memory, here or at the caller, as
     // `on_complete` answers: the data may have been moved out of `received`.
     let mut held = 0usize;
@@ -4214,11 +4112,15 @@ async fn kermit_receive_committing(
     // few traced — same pattern as zmodem.rs's subpacket-trace cap.
     let mut d_packets_received = 0u32;
     // Resume-partial state, set in the F-packet handler when a partial
-    // file is found on disk; consumed in the A-packet handler to
-    // advertise disposition='R' + length=offset back to the sender.
-    // Cleared after the A-packet is acknowledged so subsequent files
-    // in a batch each get their own lookup.
+    // file is found on disk; consumed in the A-packet handler, which
+    // answers a sender that asks to resume with the length we have.
+    // Set afresh at each F, so every file in a batch gets its own lookup.
     let mut pending_resume_offset: Option<u64> = None;
+    // The sender's A packet carried `+R`: it will start where we say.
+    let mut resume_asked = false;
+    // This file is text in a named character set (`*C...`).  Its length was
+    // taken before the translation, which can shrink it, so it is not used.
+    let mut translated = false;
     // Bound the read-error retry chain so a wedged peer can't keep
     // us NAKing forever.  Resets on any successful packet.
     let mut consecutive_failures: u32 = 0;
@@ -4515,6 +4417,11 @@ async fn kermit_receive_committing(
             // makes us interoperate with Kermit servers' G-text
             // replies (`remote dir`, `remote space`, etc.).
             TYPE_FILE | TYPE_TEXT => {
+                if file_open {
+                    send_session_error(writer, pkt.seq, "New file before the last one ended", &session, is_tcp)
+                        .await?;
+                    return Err("Kermit recv: a new file header arrived before the last file ended".into());
+                }
                 // Spec allows F-packet filenames to be data-quoted, but
                 // most implementations send them raw since filenames
                 // rarely contain QCTL or control bytes.  Try the
@@ -4604,22 +4511,30 @@ async fn kermit_receive_committing(
                         MAX_BATCH_FILES
                     ));
                 }
+                if disk_low() {
+                    send_error(
+                        writer,
+                        pkt.seq,
+                        "Disk space is low",
+                        session.chkt,
+                        session.npad,
+                        session.padc,
+                        session.eol,
+                        is_tcp,
+                    )
+                    .await?;
+                    return Err("Kermit recv: refused, disk space is low".into());
+                }
                 d_packets_received = 0;
-                // Resume lookup: only meaningful when the negotiated
-                // session lets the sender send an A-packet (that's
-                // where we'll advertise disposition='R').  Sender
-                // also has to honor it, but we discover that only
-                // when our ACK payload comes back via D-packets at
-                // the right offset; so the user opt-in
-                // (`kermit_resume_partial`) carries the trust.
+                // Resume lookup: worth doing only when the setting is on and
+                // both sides agreed to attributes and RESEND.  That much does
+                // not mean this sender is resuming -- C-Kermit offers RESEND
+                // on every ordinary send -- so the partial is used only if
+                // its A packet asks.
                 pending_resume_offset = None;
-                // Strict spec gate: require BOTH peers to advertise
-                // CAPAS_RESEND (`session.resend`) AND attribute-packet
-                // support (where the disposition='R' coordination
-                // happens) AND the user opt-in.  Falling back to a
-                // looser gate (skip session.resend) would mean older
-                // peers that don't expect disposition='R' in our ACK
-                // payload could mishandle it.
+                resume_asked = false;
+                translated = false;
+                shift = ShiftState::default();
                 if cfg.kermit_resume_partial && session.attribute_packets && session.resend {
                     let off = compute_resume_offset(
                         &fname,
@@ -4631,7 +4546,7 @@ async fn kermit_receive_committing(
                     {
                         if verbose {
                             glog!(
-                                "Kermit recv: partial '{}' on disk, will request resume from {} bytes",
+                                "Kermit recv: partial '{}' on disk, {} bytes; will resume if the sender asks",
                                 fname, n
                             );
                         }
@@ -4652,6 +4567,7 @@ async fn kermit_receive_committing(
                     // in below before invoking the on_file callback.
                     subdir: String::new(),
                 });
+                file_open = true;
                 if fname != sent_name {
                     glog!("Kermit recv: '{}' stored as '{}'", sent_name, fname);
                     // The name has no prefix characters left to quote,
@@ -4681,17 +4597,18 @@ async fn kermit_receive_committing(
                 }
             }
             TYPE_ATTRIBUTE => {
-                let raw = decode_data(&pkt.payload, recv_q)?;
-                let a = parse_attributes(&raw);
-                // Fall back to '&' (long_length) when '!' isn't sent —
-                // rare but spec-allowed for senders with files larger
-                // than the '!' field can encode in a single tochar
-                // length byte (max 94 chars of decimal).
-                let declared = a.length.or(a.long_length);
+                if !file_open {
+                    // An A describes the file whose F just came.
+                    send_session_error(writer, pkt.seq, "Attribute packet without file header", &session, is_tcp)
+                        .await?;
+                    return Err("Kermit recv: A-packet arrived before any F-packet".into());
+                }
+                let (a, modtime) = read_attribute_packet(&pkt.payload, recv_q);
                 if verbose {
                     glog!(
-                        "Kermit recv: A-packet len={:?} date={:?} mode={:?} encoding={:?} record_format={:?}",
-                        declared,
+                        "Kermit recv: A-packet len={:?} ({:?}K) date={:?} mode={:?} encoding={:?} record_format={:?}",
+                        a.length,
+                        a.length_k,
                         a.date,
                         a.mode,
                         a.encoding.map(|c| c as char),
@@ -4722,27 +4639,16 @@ async fn kermit_receive_committing(
                     );
                 }
                 let Some(last) = received.last_mut() else {
-                    // Spec §5.6 says A-packets are per-file metadata
-                    // attached to the just-arrived F-packet.  Receiving
-                    // an A without a prior F is a protocol violation
-                    // — match the D/Z handlers' E-packet response
-                    // rather than silently dropping the metadata.
-                    send_error(
-                        writer,
-                        pkt.seq,
-                        "Attribute packet without file header",
-                        session.chkt,
-                        session.npad,
-                        session.padc,
-                        session.eol,
-                        is_tcp,
-                    )
-                    .await?;
                     return Err("Kermit recv: A-packet arrived before any F-packet".into());
                 };
-                last.declared_size = declared;
-                last.mode = a.mode;
-                last.modtime = a.date.as_deref().and_then(parse_kermit_date);
+                // Attributes that do not fit one packet come in several, so
+                // each one adds to what is known and takes nothing away.
+                translated |= a.encoding == Some(b'C');
+                last.declared_size = a.length.filter(|_| !translated).or(last.declared_size);
+                last.mode = a.mode.or(last.mode);
+                last.modtime = modtime.or(last.modtime);
+                resume_asked |= a.disposition == Some(b'R');
+                let declared = last.declared_size;
                 if let Some(sz) = declared
                     && sz > MAX_FILE_SIZE
                 {
@@ -4762,25 +4668,19 @@ async fn kermit_receive_committing(
                         sz, MAX_FILE_SIZE
                     ));
                 }
-                // Resume path: advertise disposition='R' + length=offset
-                // in the A-packet ACK payload, then pre-load the partial
-                // file's bytes into `data` so arriving D-packets append
-                // cleanly.  Guards before doing anything:
+                // Resume path: the sender asked (`+R`), so answer with the
+                // length of our partial and pre-load its bytes into `data`;
+                // arriving D-packets append cleanly.  Guards:
                 //
-                // - `declared` (full file size from the just-parsed
-                //   A-packet) must be known.  Without it we can't tell
-                //   whether the on-disk partial is consistent with what
-                //   the sender is offering.
-                // - `offset <= declared` — partial larger than full
-                //   file means the on-disk bytes can't be a valid prefix
-                //   of the new file (renamed-and-replaced, truncated
-                //   upstream, …).  Falling back to a full receive
-                //   overwrites the stale partial cleanly.
+                // - the sender asked.  One that did not sends the whole file
+                //   whatever we answer, and it would land after the partial.
+                // - `declared` (the exact file size) is known, and the partial
+                //   is no longer than it.  A longer one can't be the start of
+                //   this file (renamed-and-replaced, truncated upstream, …).
                 //
-                // If either guard fails, or the read fails (file
-                // vanished, perms, …), abandon resume and fall through
-                // to a plain ACK — better to re-receive the whole file
-                // than to merge mismatched data.
+                // Otherwise, or if the read fails (file vanished, perms, …),
+                // a plain ACK: better to re-receive the whole file than to
+                // merge mismatched data.
                 //
                 // CAVEAT: there's no spec checksum exchange to detect a
                 // corrupt-but-same-length partial.  If the user's
@@ -4790,24 +4690,16 @@ async fn kermit_receive_committing(
                 // the user owns the risk by enabling
                 // `kermit_resume_partial`.
                 let mut resume_payload: Option<Vec<u8>> = None;
-                let safe_to_resume = matches!(
-                    (pending_resume_offset, declared),
-                    (Some(off), Some(decl)) if off <= decl
-                );
-                if !safe_to_resume {
-                    if verbose
-                        && let Some(off) = pending_resume_offset
-                    {
-                        glog!(
-                            "Kermit recv: abandoning resume — partial={} declared={:?} (must be partial<=declared)",
-                            off, declared
-                        );
-                    }
-                    pending_resume_offset = None;
-                }
+                let safe_to_resume = resume_asked
+                    && d_packets_received == 0
+                    && matches!(
+                        (pending_resume_offset, declared),
+                        (Some(off), Some(decl)) if off <= decl
+                    );
                 // A partial the batch has no room for is not loaded; the file
                 // comes whole and meets the limit like any other.
-                if let Some(offset) = pending_resume_offset.take()
+                if safe_to_resume
+                    && let Some(offset) = pending_resume_offset.take()
                     && !crate::tnio::batch_is_full(std::iter::once(held), offset as usize)
                     && let Some(last) = received.last_mut()
                 {
@@ -4824,18 +4716,15 @@ async fn kermit_receive_committing(
                             bytes.truncate(effective as usize);
                             last.data = bytes;
                             last.resumed = true;
-                            let resume_attrs = Attributes {
-                                disposition: Some(b'R'),
-                                length: Some(effective),
-                                ..Attributes::default()
-                            };
-                            resume_payload = Some(encode_data(
-                                &encode_attributes(&resume_attrs),
-                                recv_q,
-                            ));
+                            // `1`, then the length: C-Kermit's own answer.
+                            // Not quoted, like the A packet itself.
+                            let digits = effective.to_string();
+                            let mut answer = vec![b'1', tochar(digits.len() as u8)];
+                            answer.extend_from_slice(digits.as_bytes());
+                            resume_payload = Some(answer);
                             if verbose {
                                 glog!(
-                                    "Kermit recv: advertising resume disposition='R' length={}",
+                                    "Kermit recv: asking the sender to resume from {}",
                                     effective
                                 );
                             }
@@ -4877,11 +4766,19 @@ async fn kermit_receive_committing(
                 }
             }
             TYPE_DATA => {
-                let raw = decode_data(&pkt.payload, recv_q)?;
-                let Some(last) = received.last_mut() else {
-                    // D-packet before any F-packet violates the spec
+                let raw = match decode_data_shifted(&pkt.payload, recv_q, &mut shift) {
+                    Ok(raw) => raw,
+                    Err(e) => {
+                        send_session_error(writer, pkt.seq, "Bad quoting in data packet", &session, is_tcp)
+                            .await?;
+                        return Err(e);
+                    }
+                };
+                let Some(last) = received.last_mut().filter(|_| file_open) else {
+                    // A D-packet with no file open violates the spec
                     // sequence (S → F → [A] → D... → Z → B).  Fail loud
-                    // rather than silently dropping the payload.
+                    // rather than silently dropping the payload, or adding
+                    // it to a file already committed.
                     send_error(
                         writer,
                         pkt.seq,
@@ -4956,9 +4853,10 @@ async fn kermit_receive_committing(
                 }
             }
             TYPE_EOF => {
-                if received.last().is_none() {
-                    // Z (EOF) without an F-packet first violates the
-                    // spec sequence S → F → [A] → D... → Z → B.
+                if !file_open {
+                    // Z (EOF) with no file open violates the spec
+                    // sequence S → F → [A] → D... → Z → B, and a second Z
+                    // would commit the last file again.
                     send_error(
                         writer,
                         pkt.seq,
@@ -4989,6 +4887,7 @@ async fn kermit_receive_committing(
                 // in `received`), then ACK through the shared path below and
                 // stay in the session — the sender is free to go on to the
                 // next file in the batch.
+                file_open = false;
                 let discarded = decode_data(&pkt.payload, recv_q)
                     .ok()
                     .and_then(|raw| raw.first().copied())
@@ -5020,6 +4919,29 @@ async fn kermit_receive_committing(
                 // PREVIOUS file in the batch, already verified at its own Z.
                 if let Some(last) = received.last().filter(|_| !discarded) {
                     let got = last.data.len() as u64;
+                    // A resumed file is our partial plus what came, so any
+                    // other length means the two did not join: the sender
+                    // started somewhere else.  Its saver replaces the file on
+                    // disk, so refuse and leave that alone.
+                    if last.resumed
+                        && let Some(declared) = last.declared_size
+                        && got != declared
+                    {
+                        send_session_error(
+                            writer,
+                            pkt.seq,
+                            &format!("Resume failed: got {} of {} bytes", got, declared),
+                            &session,
+                            is_tcp,
+                        )
+                        .await?;
+                        return Err(format!(
+                            "Kermit recv: '{}' resumed to {} bytes, not the declared {} — not saved",
+                            sanitize_for_terminal(&last.filename),
+                            got,
+                            declared
+                        ));
+                    }
                     if let Some(declared) = last.declared_size {
                         if got < declared {
                             let name = sanitize_for_terminal(&last.filename);
@@ -5099,7 +5021,26 @@ async fn kermit_receive_committing(
                 // the ACK that tells it the file is delivered.  Not after a
                 // discard -- `last` is then the previous file, already done.
                 if !discarded && let Some(last) = received.last_mut() {
-                    held += commit_off_worker(|| on_complete(last));
+                    match commit_off_worker(|| on_complete(last)) {
+                        Ok(n) => held += n,
+                        // Not saved: an ACK here would tell the sender it was,
+                        // and a sender that deletes what it sent would lose it.
+                        Err(why) => {
+                            let name = sanitize_for_terminal(&last.filename);
+                            send_error(
+                                writer,
+                                pkt.seq,
+                                why,
+                                session.chkt,
+                                session.npad,
+                                session.padc,
+                                session.eol,
+                                is_tcp,
+                            )
+                            .await?;
+                            return Err(format!("Kermit recv: '{}' not saved: {}", name, why));
+                        }
+                    }
                 }
                 send_ack(
                     writer,
@@ -5113,6 +5054,10 @@ async fn kermit_receive_committing(
                 .await?;
             }
             TYPE_EOT => {
+                if file_open {
+                    send_session_error(writer, pkt.seq, "End of batch inside a file", &session, is_tcp).await?;
+                    return Err("Kermit recv: the batch ended before its last file did".into());
+                }
                 if verbose {
                     glog!("Kermit recv: B-packet — session end");
                 }
@@ -5133,6 +5078,10 @@ async fn kermit_receive_committing(
                 // Honor F and L by ACKing then ending the session.
                 let raw = decode_data(&pkt.payload, recv_q).unwrap_or_default();
                 let action = raw.first().copied().unwrap_or(0);
+                if file_open && matches!(action, b'F' | b'L') {
+                    send_session_error(writer, pkt.seq, "End of session inside a file", &session, is_tcp).await?;
+                    return Err("Kermit recv: the session ended before its last file did".into());
+                }
                 send_ack(
                     writer,
                     pkt.seq,
@@ -5622,14 +5571,16 @@ fn kermit_g_help_text() -> &'static str {
 /// timeout -- between S-batches or mid-way through a multi-file
 /// `put a b c` -- strands nothing the peer was told had arrived, and the
 /// user sees files right away instead of waiting for `finish` / idle
-/// timeout.  Pass `|_| {}` if disk-commit timing doesn't matter
-/// (in-process tests do this).
+/// timeout.  Its `Err` is a reason the file was not saved: the sender gets it
+/// in an E packet instead of the ACK.  (This test wrapper's hook cannot fail.)
 ///
 /// Returns the list of files received from the peer over the lifetime
 /// of the session (one S command per file batch — multiple batches
-/// possible across a single server-mode session).  Returns `Err` only
-/// on protocol-level I/O failures; clean exits (E-packet, B, G F/L/B,
-/// completed S/R/G commands) return `Ok` with whatever was accumulated.
+/// possible across a single server-mode session).  Returns `Err` when a
+/// transfer fails (cancelled, out of retries, a file refused or not saved),
+/// on a write error, or after too many damaged command packets in a row.
+/// Clean exits (E-packet while idle, B, G F/L/B, idle timeout, hang-up)
+/// return `Ok` with whatever was accumulated.
 ///
 /// Backward-compat shim around [`kermit_server_with_outcome`] that
 /// drops the timeout-detection flag — used by tests that don't care
@@ -5643,12 +5594,17 @@ pub(crate) async fn kermit_server(
     is_tcp: bool,
     is_petscii: bool,
     verbose: bool,
-    on_file: impl FnMut(&KermitReceive),
+    mut on_file: impl FnMut(&KermitReceive),
 ) -> Result<Vec<KermitReceive>, String> {
     // Tests read the file bytes back off the returned Vec, so retain them
     // (`retain_data = true`); the production `_with_outcome` path frees them.
     let root = std::path::PathBuf::from(config::get_config().transfer_dir);
-    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, true, &root)
+    let hook = |rx: &KermitReceive| {
+        on_file(rx);
+        Ok(())
+    };
+    let mut subdir = String::new();
+    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, hook, true, &root, &mut subdir, || false)
         .await
         .map(|outcome| outcome.files)
 }
@@ -5676,6 +5632,10 @@ pub(crate) struct KermitServerOutcome {
     /// transport so the peer receives both the E-packet and EOF
     /// without any non-protocol bytes mixed in between.
     pub idle_timeout: bool,
+    /// True when the peer itself ended the session (FINISH, BYE, LOGOUT, a B
+    /// packet).  The always-on serial port forgets the `remote cd` folder
+    /// then, and not when the exchange merely broke off.
+    pub finished: bool,
 }
 
 /// Same as `kermit_server` but returns a [`KermitServerOutcome`]
@@ -5692,10 +5652,29 @@ pub(crate) async fn kermit_server_with_outcome(
     is_tcp: bool,
     is_petscii: bool,
     verbose: bool,
-    on_file: impl FnMut(&KermitReceive),
+    on_file: impl FnMut(&KermitReceive) -> Result<(), &'static str>,
+) -> Result<KermitServerOutcome, String> {
+    let mut subdir = String::new();
+    kermit_server_with_outcome_from(reader, writer, is_tcp, is_petscii, verbose, on_file, &mut subdir).await
+}
+
+/// [`kermit_server_with_outcome`] starting in `subdir` of the transfer root,
+/// and leaving there the folder the peer had moved to when it returned.  For
+/// the always-on serial port, which runs one exchange after another: a failed
+/// transfer started the next one back at the root, so the peer's next
+/// `remote delete` or `send` acted on a folder it had left.
+pub(crate) async fn kermit_server_with_outcome_from(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    is_tcp: bool,
+    is_petscii: bool,
+    verbose: bool,
+    on_file: impl FnMut(&KermitReceive) -> Result<(), &'static str>,
+    subdir: &mut String,
 ) -> Result<KermitServerOutcome, String> {
     let root = std::path::PathBuf::from(config::get_config().transfer_dir);
-    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, false, &root).await
+    let disk_low = crate::telnet::TelnetSession::is_disk_full;
+    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, false, &root, subdir, disk_low).await
 }
 
 /// [`kermit_server_with_outcome`] with `base` as the server's whole world
@@ -5714,10 +5693,12 @@ pub(crate) async fn kermit_server_with_outcome_in(
     is_tcp: bool,
     is_petscii: bool,
     verbose: bool,
-    on_file: impl FnMut(&KermitReceive),
+    on_file: impl FnMut(&KermitReceive) -> Result<(), &'static str>,
     base: &std::path::Path,
 ) -> Result<KermitServerOutcome, String> {
-    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, false, base).await
+    let mut subdir = String::new();
+    let disk_low = crate::telnet::TelnetSession::is_disk_full;
+    kermit_server_dispatch(reader, writer, is_tcp, is_petscii, verbose, on_file, false, base, &mut subdir, disk_low).await
 }
 
 /// Shared server-mode dispatch loop behind `kermit_server` and
@@ -5739,9 +5720,11 @@ async fn kermit_server_dispatch(
     is_tcp: bool,
     is_petscii: bool,
     verbose: bool,
-    mut on_file: impl FnMut(&KermitReceive),
+    mut on_file: impl FnMut(&KermitReceive) -> Result<(), &'static str>,
     retain_data: bool,
     base: &std::path::Path,
+    subdir: &mut String,
+    disk_low: fn() -> bool,
 ) -> Result<KermitServerOutcome, String> {
     let cfg = config::get_config();
     if verbose {
@@ -5758,7 +5741,8 @@ async fn kermit_server_dispatch(
         is_petscii,
         verbose,
         base,
-        subdir: String::new(),
+        subdir,
+        disk_low,
         state: ReadState::default(),
     };
     let mut all_received: Vec<KermitReceive> = Vec::new();
@@ -5769,15 +5753,25 @@ async fn kermit_server_dispatch(
     // gateway from a long-running C-Kermit session that idles for
     // hours between commands set this when the default 5-minute
     // disconnect is too aggressive.
+    //
+    // Damaged packets in a row, so line noise cannot be NAKed for ever.
+    let mut damaged: u32 = 0;
+    // The last command was an upload, so a B now is its own B again.
+    let mut after_upload = false;
     loop {
-        let deadline = if cfg.kermit_idle_timeout == 0 {
+        let now = tokio::time::Instant::now();
+        let idle_deadline = if cfg.kermit_idle_timeout == 0 {
             None
         } else {
-            Some(
-                tokio::time::Instant::now()
-                    + tokio::time::Duration::from_secs(cfg.kermit_idle_timeout),
-            )
+            Some(now + tokio::time::Duration::from_secs(cfg.kermit_idle_timeout))
         };
+        // What follows a damaged packet is read as its leftover, where a
+        // user's ESC is ignored, until the line has been silent.  Bound that
+        // silence as a transfer does, not by the idle time (which can be
+        // "never").
+        let quiet = now + tokio::time::Duration::from_secs(cfg.kermit_packet_timeout.max(1));
+        let settling = server.state.resync && idle_deadline.is_none_or(|d| quiet < d);
+        let deadline = if settling { Some(quiet) } else { idle_deadline };
         let pkt = match read_packet(
             server.reader,
             is_tcp,
@@ -5790,7 +5784,29 @@ async fn kermit_server_dispatch(
         )
         .await
         {
-            Ok(p) => p,
+            Ok(p) => {
+                damaged = 0;
+                p
+            }
+            Err(e) if settling && e == "Kermit: read timeout" => {
+                damaged = 0;
+                continue;
+            }
+            // A command that arrived damaged is asked for again.  Ending the
+            // session on it dropped an ATDT KERMIT caller's carrier for one
+            // bad byte.
+            Err(e) if is_damaged_packet(&e) => {
+                damaged += 1;
+                if retries_exhausted(damaged, cfg.kermit_max_retries) {
+                    server.refuse(0, "Too many damaged packets").await?;
+                    return Err(format!("Kermit server: {} damaged packets in a row: {}", damaged, e));
+                }
+                if verbose {
+                    glog!("Kermit server: damaged command ({}/{}) → NAK: {}", damaged, cfg.kermit_max_retries, e);
+                }
+                server.nak().await?;
+                continue;
+            }
             Err(e) => {
                 // Idle-timeout: notify the peer with an E-packet so
                 // their client logs a real reason rather than a dead
@@ -5816,6 +5832,7 @@ async fn kermit_server_dispatch(
                 return Ok(KermitServerOutcome {
                     files: all_received,
                     idle_timeout: was_timeout,
+                    finished: false,
                 });
             }
         };
@@ -5826,10 +5843,17 @@ async fn kermit_server_dispatch(
                 pkt.seq
             );
         }
-        let next = match pkt.kind {
+        let kind = pkt.kind;
+        let next = match kind {
             TYPE_HOST => server.refuse_host_command(pkt.seq).await?,
             TYPE_INIT => server.reinit(pkt.seq).await?,
             TYPE_ERROR => server.peer_error(&pkt),
+            // Our ACK of the upload's B was lost and the sender is repeating
+            // it: answer, and go on serving.
+            TYPE_EOT if after_upload => {
+                server.ack(pkt.seq).await?;
+                Next::Idle
+            }
             TYPE_EOT => server.end_of_session(pkt.seq).await?,
             TYPE_GENERIC => server.generic(&pkt).await?,
             TYPE_SEND_INIT => {
@@ -5842,9 +5866,22 @@ async fn kermit_server_dispatch(
             _ => server.unexpected(&pkt).await?,
         };
         if next == Next::End {
-            return Ok(KermitServerOutcome { files: all_received, idle_timeout: false });
+            return Ok(KermitServerOutcome {
+                files: all_received,
+                idle_timeout: false,
+                finished: kind != TYPE_ERROR,
+            });
         }
+        after_upload = kind == TYPE_SEND_INIT || (after_upload && kind == TYPE_EOT);
     }
+}
+
+/// Is this `read_packet` error a packet that arrived damaged, and so worth
+/// asking for again?  Not silence, not a cancel, and not a dead connection,
+/// whose error does not come from the packet reader.
+fn is_damaged_packet(e: &str) -> bool {
+    e == crate::tnio::IAC_TIMEOUT_ERR
+        || (e.starts_with("Kermit: ") && e != "Kermit: read timeout" && !is_cancel(e))
 }
 
 /// What the server does after answering a command.
@@ -5895,19 +5932,43 @@ struct KermitServer<'a, R, W> {
     base: &'a std::path::Path,
     /// Per-session working subdir under `base`, settled by G C (CWD).  All
     /// R-pulls, S-receives, and G D / G $ replies resolve paths relative to
-    /// `base / subdir`.
-    subdir: String,
+    /// `base / subdir`.  The caller's, so it can outlive the session
+    /// (`kermit_server_with_outcome_from`).
+    subdir: &'a mut String,
+    /// Is the disk too full to take an upload?
+    disk_low: fn() -> bool,
     state: ReadState,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
     /// The folder every file command resolves against.
     fn dir(&self) -> std::path::PathBuf {
-        session_dir(self.base, &self.subdir)
+        session_dir(self.base, self.subdir)
+    }
+
+    /// Why `path` may not be deleted, renamed or replaced just now: the CP/M
+    /// emulator or an FTP upload has it.
+    fn change_refusal(path: &std::path::Path) -> Option<&'static str> {
+        crate::cpm::outside_change_refusal(path)
+            .or_else(|| crate::ftp::store::is_being_written(path).then_some("Being written by an FTP upload"))
+    }
+
+    /// Is `path` one of the CP/M emulator's own folders, by the FTP server's
+    /// rule?  Renaming one moves its disks out from under their mounts, which
+    /// the per-file check above cannot see.  Always asked of the transfer
+    /// root, where `CPM` is: a menu server's base can be a folder inside it.
+    fn is_emulator_folder(path: &std::path::Path) -> bool {
+        std::fs::canonicalize(config::get_config().transfer_dir)
+            .is_ok_and(|root| crate::ftp::store::LocalStore::is_structural_dir(&root, path))
     }
 
     async fn ack(&mut self, seq: u8) -> Result<(), String> {
         send_ack(self.writer, seq, b'1', 0, 0, CR, self.is_tcp).await
+    }
+
+    /// Ask for a command again.  Commands are packet 0.
+    async fn nak(&mut self) -> Result<(), String> {
+        send_nak(self.writer, 0, b'1', 0, 0, CR, self.is_tcp).await
     }
 
     /// Refuse a command with an E-packet.  Per spec §6.7 the server stays
@@ -6069,7 +6130,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         let new_subdir = if raw_arg.is_empty() {
             String::new()
         } else {
-            resolve_cwd_target(&self.subdir, &raw_arg)
+            resolve_cwd_target(self.subdir, &raw_arg)
         };
         if !is_safe_relative_subdir(&new_subdir) || subdir_names_a_device(&new_subdir) {
             self.refuse(seq, "Invalid directory").await?;
@@ -6116,7 +6177,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             }
             return Ok(());
         }
-        self.subdir = new_subdir;
+        *self.subdir = new_subdir;
         self.ack(seq).await?;
         if self.verbose {
             glog!("Kermit server: G C → subdir='{}'", self.subdir);
@@ -6222,8 +6283,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             }
         };
         // `remote cd` can reach the CP/M emulator's folders: a disk it is
-        // using, or a file a CP/M program is writing, is not deleted.
-        if let Some(why) = crate::cpm::outside_change_refusal(&path) {
+        // using, or a file a CP/M program or an FTP upload is writing, is not
+        // deleted.
+        if let Some(why) = Self::change_refusal(&path) {
             self.refuse(seq, why).await?;
             if self.verbose {
                 glog!("Kermit server: G E '{}' refused ({})", fname, why);
@@ -6287,7 +6349,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             }
             return Ok(());
         }
+        // Canonical, as the FTP server's claims are: the new name need not
+        // exist yet, and then only its spelling can be compared.
         let dir = self.dir();
+        let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
         // The source is found as GET finds it (exact, then ignoring case),
         // never a guess between two (`resolve_unique_path`).
         let old_path = match resolve_unique_path(&dir, &old_name).await {
@@ -6302,8 +6367,18 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         // clobber an unrelated file.  Make the operator
         // delete the target first if that's their intent.
         // Renaming a disk the CP/M emulator is using moves it out from under
-        // the mount or the booted machine.
-        if let Some(why) = crate::cpm::outside_change_refusal(&old_path) {
+        // the mount or the booted machine, and so does renaming its folder.
+        // An FTP upload to the new name would land on top of this file.
+        let refusal = if Self::is_emulator_folder(&old_path) {
+            Some("Used by the CP/M emulator")
+        } else if crate::ftp::store::holds_a_disk_in_use(&old_path) {
+            Some("A CP/M disk in it is in use")
+        } else if crate::ftp::store::is_folder_being_written(&old_path) {
+            Some("An FTP upload is writing in it")
+        } else {
+            Self::change_refusal(&old_path).or_else(|| Self::change_refusal(&new_path))
+        };
+        if let Some(why) = refusal {
             self.refuse(seq, why).await?;
             if self.verbose {
                 glog!("Kermit server: G R '{}' refused ({})", old_name, why);
@@ -6475,7 +6550,15 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             }
             return Ok(());
         }
-        let path = self.dir().join(&dname);
+        let dir = self.dir();
+        let path = std::fs::canonicalize(&dir).unwrap_or(dir).join(&dname);
+        if Self::is_emulator_folder(&path) {
+            self.refuse(seq, "Used by the CP/M emulator").await?;
+            if self.verbose {
+                glog!("Kermit server: G d '{}' refused (the CP/M emulator's folder)", dname);
+            }
+            return Ok(());
+        }
         match tokio::fs::remove_dir(&path).await {
             Ok(()) => {
                 self.ack(seq).await?;
@@ -6528,7 +6611,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
     async fn receive(
         &mut self,
         pkt: Packet,
-        on_file: &mut impl FnMut(&KermitReceive),
+        on_file: &mut impl FnMut(&KermitReceive) -> Result<(), &'static str>,
         retain_data: bool,
     ) -> Result<Vec<KermitReceive>, String> {
         // Hand
@@ -6539,7 +6622,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         // Into the session's `remote cd` directory, which is where
         // the caller saves -- and so where a resume's partial is.
         let into = self.dir();
-        let subdir = self.subdir.clone();
+        let subdir = String::clone(self.subdir);
         // Each file is committed through the caller's hook at its
         // own Z, before that Z is ACKed (see
         // `kermit_receive_committing`): an error later in the batch
@@ -6568,12 +6651,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             &into,
             |rx| {
                 rx.subdir = subdir.clone();
-                on_file(rx);
+                on_file(rx)?;
                 if !retain_data {
                     rx.data = Vec::new();
                 }
-                rx.data.len()
+                Ok(rx.data.len())
             },
+            self.disk_low,
         )
         .await?;
         if self.verbose {
@@ -6719,7 +6803,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             )
             .await;
         }
-        kermit_send_with_starting_seq(
+        let sent = kermit_send_with_starting_seq(
             self.reader,
             self.writer,
             &[file],
@@ -6730,7 +6814,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             false,
             false, // poke already consumed above; send S once, now
         )
-        .await?;
+        .await;
+        match sent {
+            // The client turned the file down and the session ended in step
+            // (it may hold a newer copy): not a reason to stop serving.
+            Err(e) if e.starts_with(REFUSED_BY_RECEIVER) => glog!("Kermit server: {}", e),
+            other => other?,
+        }
         Ok(Next::Idle)
     }
 
@@ -6772,9 +6862,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
     async fn unexpected(&mut self, pkt: &Packet) -> Result<Next, String> {
         // Anything else — protocol error.  Per spec §6.7 we
         // stay idle after sending E so a confused peer can
-        // recover by sending a valid command.  The per-command
-        // negotiation-timeout bounds inactivity if the peer
-        // just goes silent.
+        // recover by sending a valid command.
+        // `kermit_idle_timeout` bounds inactivity if the peer
+        // just goes silent (0 = no bound).
         if self.verbose {
             glog!(
                 "Kermit server: unexpected type='{}' seq={}",
@@ -7042,11 +7132,8 @@ async fn kermit_client_send_g_text(
     raw.extend_from_slice(arg);
     // Control-quote the payload so any QCTL bytes in the
     // field-encoded argument (e.g. CWD's tochar(N) length byte)
-    // survive `decode_data` on the peer.  The current commands
-    // (D / $ / K / H / ?) all pass empty `arg`, so the encoded form
-    // is currently identical to the raw form — but new callers
-    // (e.g. a future `remote help <topic>`) get correct behavior
-    // without having to re-discover this requirement.
+    // survive `decode_data` on the peer.  TYPE passes a filename;
+    // the others (D / $ / K / H / ?) pass an empty `arg`.
     let payload = encode_data(&raw, command_quoting());
     // 1. Send G — no Y-ACK from the server for long replies.  Per
     //    C-Kermit's ckcpro.w protocol comment ("packet number stays at
@@ -7255,9 +7342,8 @@ pub(crate) async fn kermit_client_rename(
 
 /// Display a file on the remote Kermit server (`G T <filename>`).
 /// Server replies with an inverse file transfer carrying the file's
-/// bytes; we return them as a UTF-8 string (lossy on non-UTF-8 since
-/// `remote type` is intended for text files — for binaries the user
-/// should use GET instead).
+/// bytes; we return them as a UTF-8 string.  A file that is not UTF-8 is an
+/// `Err`: `remote type` is for text, and GET is for the rest.
 #[allow(dead_code)]
 pub(crate) async fn kermit_client_type(
     reader: &mut (impl AsyncRead + Unpin),
@@ -7382,8 +7468,8 @@ pub(crate) async fn kermit_client_version(
     kermit_client_send_g_text(reader, writer, b'K', &[], is_tcp, is_petscii, verbose).await
 }
 
-/// Convert a Kermit "yyyymmdd hh:mm:ss" date string to UNIX seconds.
-/// Returns None on parse failure.
+/// Convert a Kermit "yyyymmdd[ hh:mm[:ss]]" date string to seconds since
+/// 1970 on the clock it was written by.  Returns None on parse failure.
 fn parse_kermit_date(s: &str) -> Option<u64> {
     let s = s.trim();
     if s.len() < 8 {
@@ -7392,10 +7478,11 @@ fn parse_kermit_date(s: &str) -> Option<u64> {
     let year: i64 = s.get(0..4)?.parse().ok()?;
     let month: u32 = s.get(4..6)?.parse().ok()?;
     let day: u32 = s.get(6..8)?.parse().ok()?;
-    let (hr, mn, sec) = if s.len() >= 17 {
+    let (hr, mn, sec) = if s.len() >= 14 {
         let h: u32 = s.get(9..11)?.parse().ok()?;
         let m: u32 = s.get(12..14)?.parse().ok()?;
-        let se: u32 = s.get(15..17)?.parse().ok()?;
+        // The seconds are optional.
+        let se: u32 = if s.len() >= 17 { s.get(15..17)?.parse().ok()? } else { 0 };
         (h, m, se)
     } else {
         (0, 0, 0)
@@ -7868,8 +7955,7 @@ mod tests {
     // ---------- Locking shifts (Frank da Cruz §3.4.5) ----------
 
     /// Helper: build a Quoting with locking shifts on, qbin off, REPT
-    /// optional.  Mirrors the precedence the spec mandates
-    /// (locking-shift > QBIN).
+    /// optional.  A session always has qbin too; the shift layer is the same.
     fn lshift_q(rept: Option<u8>) -> Quoting {
         Quoting {
             qctl: b'#',
@@ -7943,8 +8029,8 @@ mod tests {
     #[test]
     fn test_lshift_literal_so_in_data_preserved() {
         // 0x0E (SO) and 0x0F (SI) appearing as DATA must round-trip
-        // unchanged — they go out via the literal-prefix escape
-        // (`qctl + raw byte`) so the decoder doesn't mode-flip.  This
+        // unchanged — a quoted DLE goes in front of them so the decoder
+        // doesn't mode-flip.  This
         // is the most-likely-to-regress edge case for locking shifts.
         let q = lshift_q(None);
         let input: Vec<u8> = vec![SO, SI, 0x80 | SO, 0x80 | SI, b'x'];
@@ -7969,23 +8055,54 @@ mod tests {
         assert_eq!(dec, input);
     }
 
+    /// The wire form C-Kermit uses (`ckcfns.c`, getpkt and decode), byte for
+    /// byte: SO, SI and DLE as data have a DLE (`#P`) in front.
     #[test]
-    fn test_lshift_decoder_recognises_ctl_quoted_so_si_only() {
-        // Hand-craft a wire payload: `# N` (qctl ctl(SO)) is a SHIFT,
-        // but `# 0x0E` (qctl + raw byte) is a literal-prefix escape
-        // for byte 0x0E.  Decoder must treat them differently even
-        // though they share the same qctl prefix.
-        let q = lshift_q(None);
-        let shift_to_high = vec![b'#', ctl(SO), b'A', b'#', ctl(SI)];
-        // After shift to high: 'A' becomes 0xC1 (0x41 | 0x80).  After
-        // SI we're back to Normal but no further bytes.
-        let dec = decode_data(&shift_to_high, q).unwrap();
-        assert_eq!(dec, vec![0xC1]);
+    fn test_lshift_quotes_so_si_and_dle_as_c_kermit_does() {
+        let q = Quoting { qctl: b'#', qbin: Some(b'&'), rept: Some(b'~'), locking_shifts: true };
+        let data = [SO, DLE, 0x80 | SI, b'&', DLE, DLE, DLE];
+        let enc = encode_data(&data, q);
+        assert_eq!(enc, b"#P#N#P#P#N#P#O#O#&#P~##P", "{}", String::from_utf8_lossy(&enc));
+        assert_eq!(decode_data(&enc, q).unwrap(), data);
+        // A single 8th-bit prefix inside a region turns the bit off.
+        assert_eq!(decode_data(b"#NA&BC#OD", q).unwrap(), [0xC1, b'B', 0xC3, b'D']);
+    }
 
-        // Literal 0x0E in data: encoded as `# 0x0E`.
-        let literal_so = vec![b'#', SO];
-        let dec = decode_data(&literal_so, q).unwrap();
-        assert_eq!(dec, vec![SO]);
+    /// C-Kermit leaves a region open from one D packet to the next.
+    #[test]
+    fn test_lshift_region_runs_on_into_the_next_packet() {
+        let q = lshift_q(None);
+        let mut state = ShiftState::default();
+        assert_eq!(decode_data_shifted(b"a#NA", q, &mut state).unwrap(), [b'a', 0xC1]);
+        assert_eq!(decode_data_shifted(b"B#Ob", q, &mut state).unwrap(), [0xC2, b'b']);
+    }
+
+    /// The same through the receiver, which starts each file unshifted.
+    #[tokio::test]
+    async fn test_receive_carries_a_shift_region_across_data_packets() {
+        let _guard = ConfigTestGuard::acquire().await;
+        config::update_config_value("kermit_locking_shifts", "true");
+        config::update_config_value("kermit_8bit_quote", "on");
+        let caps = Capabilities { locking_shifts: true, qbin: Some(b'&'), ..Capabilities::default() };
+        let (result, _) = receive_script_from(
+            caps,
+            &[
+                (TYPE_FILE, b"one.bin"),
+                (TYPE_DATA, b"a#NA"),
+                (TYPE_DATA, b"B"),
+                (TYPE_EOF, b""),
+                (TYPE_FILE, b"two.bin"),
+                (TYPE_DATA, b"c"),
+                (TYPE_EOF, b""),
+                (TYPE_EOT, b""),
+            ],
+        )
+        .await;
+        config::update_config_value("kermit_locking_shifts", "false");
+        config::update_config_value("kermit_8bit_quote", "auto");
+        let got = result.unwrap();
+        assert_eq!(got[0].data, [b'a', 0xC1, 0xC2]);
+        assert_eq!(got[1].data, b"c", "a region ran on into the next file");
     }
 
     #[test]
@@ -8324,7 +8441,7 @@ mod tests {
         let out = tokio::time::timeout(
             std::time::Duration::from_secs(5),
             send_d_packets_windowed(
-                &mut rd, &mut wr, &[0x41; 400], 40, q, 1, &session,
+                &mut rd, &mut wr, &[0x41; 400], q, 1, &session,
                 tokio::time::Duration::from_secs(3), true, false, false, &mut state, 5, &mut sent,
             ),
         )
@@ -8354,13 +8471,13 @@ mod tests {
             let timeout = tokio::time::Duration::from_secs(3);
             let out = if streaming {
                 send_d_and_z_streaming(
-                    &mut rd, &mut wr, &[0x41; 400], 40, q, 1, &session,
+                    &mut rd, &mut wr, &[0x41; 400], q, 1, &session,
                     timeout, true, false, false, &mut state, 5, &mut sent,
                 )
                 .await
             } else {
                 send_d_packets_windowed(
-                    &mut rd, &mut wr, &[0x41; 400], 40, q, 1, &session,
+                    &mut rd, &mut wr, &[0x41; 400], q, 1, &session,
                     timeout, true, false, false, &mut state, 5, &mut sent,
                 )
                 .await
@@ -8701,6 +8818,7 @@ mod tests {
             eol: CR,
             qctl: b'#',
             qbin: Some(b'&'),
+            qbin_refused: false,
             chkt: b'3',
             rept: Some(b'~'),
             window: 4,
@@ -8895,221 +9013,92 @@ mod tests {
 
     // ---------- Attributes ----------
 
+    /// The tags as C-Kermit reads them (`ckcfn3.c`, gattr), byte for byte.  A
+    /// round trip through our own codec proves nothing here: it passed for as
+    /// long as both halves had the tags wrong.
     #[test]
-    fn test_attributes_roundtrip_full() {
+    fn test_our_attribute_packet_is_c_kermits_layout() {
         let a = Attributes {
             length: Some(12345),
+            length_k: Some(13),
             date: Some("20260426 12:34:56".into()),
-            mode: Some(0o644),
-            system_id: Some("UNIX".into()),
+            mode: Some(0o100644),
+            system_id: Some("U1".into()),
             file_type: Some(b'B'),
-            disposition: Some(b'N'),
-            charset: Some(b'A'),
-            encoding: Some(b'B'),
-            record_format: Some(b'S'),
-            record_length: Some(80),
-            creator_id: Some("rbryce".into()),
-            account_id: Some("ACCT-001".into()),
-            block_size: Some(512),
-            access_mode: Some(b'R'),
-            encoding_alt: Some(b'A'),
+            disposition: Some(b'R'),
             ..Attributes::default()
         };
-        let bytes = encode_attributes(&a);
-        let parsed = parse_attributes(&bytes);
-        assert_eq!(parsed.length, Some(12345));
-        assert_eq!(parsed.date.as_deref(), Some("20260426 12:34:56"));
-        assert_eq!(parsed.mode, Some(0o644));
-        assert_eq!(parsed.system_id.as_deref(), Some("UNIX"));
-        assert_eq!(parsed.file_type, Some(b'B'));
-        assert_eq!(parsed.disposition, Some(b'N'));
-        assert_eq!(parsed.charset, Some(b'A'));
-        assert_eq!(parsed.encoding, Some(b'B'));
-        assert_eq!(parsed.record_format, Some(b'S'));
-        assert_eq!(parsed.record_length, Some(80));
-        assert_eq!(parsed.creator_id.as_deref(), Some("rbryce"));
-        assert_eq!(parsed.account_id.as_deref(), Some("ACCT-001"));
-        assert_eq!(parsed.block_size, Some(512));
-        assert_eq!(parsed.access_mode, Some(b'R'));
-        assert_eq!(parsed.encoding_alt, Some(b'A'));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_creator_id() {
-        let a = Attributes {
-            creator_id: Some("operator".into()),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(bytes.contains(&b'$'));
+        let whole = encode_attributes(&a, usize::MAX);
         assert_eq!(
-            parse_attributes(&bytes).creator_id.as_deref(),
-            Some("operator")
+            whole,
+            b"\"\"B81%12345+!R!\"13.\"U1,#644#120260426 12:34:56",
+            "{}",
+            String::from_utf8_lossy(&whole)
         );
+        // Too little room: whole attributes are left out, never cut.
+        assert_eq!(encode_attributes(&a, 14), b"\"\"B81%12345+!R");
+        assert_eq!(encode_attributes(&a, 5), b"\"\"B8");
+        assert!(encode_attributes(&a, 0).is_empty());
     }
 
     #[test]
-    fn test_attributes_per_tag_roundtrip_account_id() {
-        let a = Attributes {
-            account_id: Some("BILL-42".into()),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(bytes.contains(&b'%'));
-        assert_eq!(
-            parse_attributes(&bytes).account_id.as_deref(),
-            Some("BILL-42")
+    fn test_parse_attributes_reads_c_kermits_tags() {
+        // `.` system, `"` type, `*` encoding, `#` date, `!` K, `1` bytes, `,`
+        // protection, `-` generic protection, `(` block size, `@` the end.
+        let a = parse_attributes(
+            b".\"U1\"#AMJ*%CI100#120261227 14:35:06!#4891&500000,#644-!E($1024@ ",
         );
+        assert_eq!(a.system_id.as_deref(), Some("U1"));
+        assert_eq!(a.file_type, Some(b'A'));
+        assert_eq!(a.encoding, Some(b'C'));
+        assert_eq!(a.date.as_deref(), Some("20261227 14:35:06"));
+        assert_eq!(a.length_k, Some(489));
+        assert_eq!(a.length, Some(500_000));
+        assert_eq!(a.mode, Some(0o644));
+        assert_eq!(a.disposition, None);
     }
 
     #[test]
-    fn test_attributes_per_tag_roundtrip_block_size() {
-        let a = Attributes {
-            block_size: Some(1024),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(bytes.contains(&b'\''));
-        assert_eq!(parse_attributes(&bytes).block_size, Some(1024));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_access_mode() {
-        let a = Attributes {
-            access_mode: Some(b'A'),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(bytes.contains(&b'('));
-        assert_eq!(parse_attributes(&bytes).access_mode, Some(b'A'));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_encoding_alt() {
-        let a = Attributes {
-            encoding_alt: Some(b'C'),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(bytes.contains(&b')'));
-        assert_eq!(parse_attributes(&bytes).encoding_alt, Some(b'C'));
-    }
-
-    #[test]
-    fn test_attributes_creator_id_oversize_dropped() {
-        // Per spec, sub-attribute values can't exceed 94 bytes (the
-        // tochar-encoded length field caps at 94).  Encoder must drop
-        // values that would overflow rather than emit a garbled length.
-        let a = Attributes {
-            creator_id: Some("x".repeat(95)),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(!bytes.contains(&b'$'), "oversized '$' must not be emitted");
-    }
-
-    #[test]
-    fn test_attributes_long_length_parsed_when_only_amp() {
-        // Hand-craft an A-packet payload with only '&' (long length),
-        // no '!' — simulates a peer with files larger than '!' can
-        // express.  Verify long_length is captured and the receiver
-        // logic uses it as a fallback for declared_size.
-        let mut data = Vec::new();
-        data.push(b'&');
-        let s = "5000000000"; // 5 GB
-        data.push(tochar(s.len() as u8));
-        data.extend_from_slice(s.as_bytes());
-        let parsed = parse_attributes(&data);
-        assert_eq!(parsed.length, None, "no '!' was sent");
-        assert_eq!(parsed.long_length, Some(5_000_000_000));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_charset() {
-        let a = Attributes {
-            charset: Some(b'A'),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(!bytes.is_empty());
-        assert_eq!(parse_attributes(&bytes).charset, Some(b'A'));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_encoding() {
-        let a = Attributes {
-            encoding: Some(b'C'),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(!bytes.is_empty());
-        assert_eq!(parse_attributes(&bytes).encoding, Some(b'C'));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_record_format() {
-        let a = Attributes {
-            record_format: Some(b'F'),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(!bytes.is_empty());
-        assert_eq!(parse_attributes(&bytes).record_format, Some(b'F'));
-    }
-
-    #[test]
-    fn test_attributes_per_tag_roundtrip_record_length() {
-        let a = Attributes {
-            record_length: Some(132),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(!bytes.is_empty());
-        assert_eq!(parse_attributes(&bytes).record_length, Some(132));
-    }
-
-    #[test]
-    fn test_attributes_long_length_not_emitted_when_short() {
-        // We never emit '&' from our encoder — '!' covers MAX_FILE_SIZE
-        // and adding '&' would just bloat the packet.  Encoded form
-        // must contain the '!' tag but not the '&' tag.
-        let a = Attributes {
-            length: Some(100),
-            long_length: Some(100), // even if the caller sets it
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        assert!(bytes.contains(&b'!'), "should emit '!' for length");
-        assert!(!bytes.contains(&b'&'), "should NOT emit '&' (we don't produce it)");
-    }
-
-    #[test]
-    fn test_attributes_partial() {
-        // Just length — common minimal case.
-        let a = Attributes {
-            length: Some(99),
-            ..Attributes::default()
-        };
-        let bytes = encode_attributes(&a);
-        let parsed = parse_attributes(&bytes);
-        assert_eq!(parsed.length, Some(99));
-        assert_eq!(parsed.date, None);
-        assert_eq!(parsed.mode, None);
+    fn test_an_attribute_over_94_bytes_is_left_out() {
+        // The length is one character, so 94 is the most it can say.
+        let a = Attributes { system_id: Some("x".repeat(95)), ..Attributes::default() };
+        assert!(encode_attributes(&a, usize::MAX).is_empty());
     }
 
     #[test]
     fn test_parse_attributes_skips_unknown_tags() {
-        let mut data = Vec::new();
-        // Unknown tag 'Q' with 3-byte body
-        data.push(b'Q');
-        data.push(tochar(3));
-        data.extend_from_slice(b"abc");
-        // Known tag '!' with length value
-        data.push(b'!');
-        data.push(tochar(2));
-        data.extend_from_slice(b"42");
-        let a = parse_attributes(&data);
+        // Unknown tag 'Q' with a 3-byte body, then a length.
+        let a = parse_attributes(b"Q#abc1\"42");
         assert_eq!(a.length, Some(42));
+    }
+
+    /// An A packet from this gateway as released up to 1.1.3: quoted, `!` in
+    /// bytes, `+` the mode.  Read the new way its length and date are lost.
+    #[test]
+    fn test_an_old_gateways_attribute_packet_is_still_read() {
+        let q = Quoting::default();
+        let raw = b"!#500#120261227 14:35:06+#644.$UNIX\"!B@!N";
+        let (a, modtime) = read_attribute_packet(&encode_data(raw, q), q);
+        assert_eq!(a.length, Some(500));
+        assert_eq!(a.disposition, None, "its `+` is a mode, not a request");
+        assert_eq!(modtime, parse_kermit_date("20261227 14:35:06"));
+    }
+
+    #[test]
+    fn test_the_reply_to_our_attribute_packet() {
+        use AttributeReply::{Refused, SendFrom};
+        let q = Quoting::default();
+        let read = |reply: &[u8], asked| read_attribute_reply(reply, asked, q);
+        assert_eq!(read(b"", true), SendFrom(0));
+        assert_eq!(read(b"N+", false), Refused("disposition"));
+        assert_eq!(read(b"N#", false), Refused("date"));
+        assert_eq!(read(b"N?", true), Refused("name"));
+        assert_eq!(read(b"N", false), Refused("no reason given"));
+        assert_eq!(read(b"1$3072", true), SendFrom(3072));
+        assert_eq!(read(b"1$3072", false), SendFrom(0), "we did not ask");
+        assert_eq!(read(b"1\"-1", true), SendFrom(0), "C-Kermit has no such file");
+        // This gateway up to 1.1.3.
+        assert_eq!(read(b"!$3072@!R", true), SendFrom(3072));
     }
 
     // ---------- Resume-partial helper ----------
@@ -9149,7 +9138,7 @@ mod tests {
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").expect("test module")];
         let dir_fn = &prod[prod.find("    fn dir(&self)").expect("dir()")..];
         let dir_fn = &dir_fn[..dir_fn.find("\n    }\n").expect("end of dir()")];
-        assert!(dir_fn.contains("session_dir(self.base, &self.subdir)"), "dir() lost the subdir");
+        assert!(dir_fn.contains("session_dir(self.base, self.subdir)"), "dir() lost the subdir");
     }
 
     #[test]
@@ -9352,6 +9341,22 @@ mod tests {
         // Days from 1970-01-01 to 2026-01-01: simple sanity, just check
         // it's a positive multiple of 86400.
         assert_eq!(parsed % 86400, 0);
+    }
+
+    #[test]
+    fn test_parse_kermit_date_without_seconds_keeps_its_time() {
+        let day = parse_kermit_date("20261227").unwrap();
+        assert_eq!(parse_kermit_date("20261227 14:35"), Some(day + 14 * 3600 + 35 * 60));
+        assert_eq!(parse_kermit_date("20261227 14:35:06"), Some(day + 14 * 3600 + 35 * 60 + 6));
+    }
+
+    /// A date sent and received on one machine comes back the same, whatever
+    /// its time zone.  Noon UTC, so no zone's clock change is near.
+    #[test]
+    fn test_a_date_survives_the_trip_through_local_time() {
+        for noon in [1_768_478_400u64, 1_784_116_800] {
+            assert_eq!(local_to_unix_secs(unix_to_local_secs(noon)), noon);
+        }
     }
 
     #[test]
@@ -9608,7 +9613,11 @@ mod tests {
         let (mut s_read, mut s_write) = split(server_side);
         let (mut c_read, mut c_write) = split(client_side);
         let server = tokio::spawn(async move {
-            kermit_server_dispatch(&mut s_read, &mut s_write, false, false, false, |_| {}, true, &base).await
+            let mut subdir = String::new();
+            kermit_server_dispatch(
+                &mut s_read, &mut s_write, false, false, false, |_| Ok(()), true, &base, &mut subdir, || false,
+            )
+            .await
         });
         let out = client(&mut c_write, &mut c_read).await;
         let _ = c_write.flush().await;
@@ -11370,7 +11379,7 @@ mod tests {
                 false,
                 false,
                 false,
-                |_| {},
+                |_| Ok(()),
             )
             .await
         });
@@ -11424,7 +11433,7 @@ mod tests {
                 false,
                 false,
                 false,
-                |_| {},
+                |_| Ok(()),
             )
             .await
         });
@@ -12817,8 +12826,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_round_trip_resume_partial_in_memory() {
-        // End-to-end resume test: receiver finds a partial on disk,
-        // advertises disposition='R' + length in the A-packet ACK,
+        // End-to-end resume test: the sender's A packet asks to resume,
+        // the receiver finds a partial on disk and answers its length,
         // sender slices its file from that offset, receiver merges
         // its pre-loaded partial bytes with the resumed D-packet
         // stream → the final in-memory data must equal the full
@@ -13024,8 +13033,7 @@ mod tests {
     #[tokio::test]
     async fn test_round_trip_locking_shifts_negotiated() {
         // End-to-end: both peers configured with kermit_locking_shifts
-        // = true and 8-bit-quote = on.  Negotiation must pick locking
-        // shifts (qbin off, locking_shifts on); the resulting transfer
+        // = true and 8-bit-quote = on, which negotiates both; the transfer
         // must round-trip 8-bit data correctly through the SO/SI mode
         // switching layer.
         let _guard = ConfigTestGuard::acquire().await;
@@ -13482,7 +13490,7 @@ mod tests {
         wire.extend_from_slice(&build_packet(
             TYPE_ATTRIBUTE,
             2,
-            &encode_data(&encode_attributes(&attrs), q),
+            &encode_attributes(&attrs, usize::MAX),
             b'1',
             0,
             0,
@@ -13533,7 +13541,7 @@ mod tests {
             (TYPE_DATA, 2, encode_data(b"complete file", q)),
             (TYPE_EOF, 3, Vec::new()),
             (TYPE_FILE, 4, b"short.bin".to_vec()),
-            (TYPE_ATTRIBUTE, 5, encode_data(&encode_attributes(&short), q)),
+            (TYPE_ATTRIBUTE, 5, encode_attributes(&short, usize::MAX)),
             (TYPE_DATA, 6, encode_data(b"a few bytes", q)),
             (TYPE_EOF, 7, Vec::new()),
         ] {
@@ -13574,6 +13582,152 @@ mod tests {
         );
     }
 
+    /// Feed the receiver a Send-Init from a peer with attributes and RESEND,
+    /// then these packets, numbered from 1.
+    async fn receive_script(packets: &[(u8, &[u8])]) -> (Result<Vec<KermitReceive>, String>, Vec<u8>) {
+        receive_script_from(
+            Capabilities { attribute_packets: true, resend: true, ..Capabilities::default() },
+            packets,
+        )
+        .await
+    }
+
+    /// [`receive_script`] from a peer that offers `caps`.
+    async fn receive_script_from(
+        caps: Capabilities,
+        packets: &[(u8, &[u8])],
+    ) -> (Result<Vec<KermitReceive>, String>, Vec<u8>) {
+        let mut wire = build_packet(TYPE_SEND_INIT, 0, &build_send_init_payload(&caps), b'1', 0, 0, CR);
+        for (n, (kind, data)) in packets.iter().enumerate() {
+            wire.extend(build_packet(*kind, n as u8 + 1, data, b'1', 0, 0, CR));
+        }
+        receive_hand_built_wire(wire).await
+    }
+
+    fn sent_an_error(output: &[u8]) -> bool {
+        output.windows(4).any(|w| w[0] == SOH && w[3] == TYPE_ERROR)
+    }
+
+    /// **A C-Kermit A packet, byte for byte, is read as it is sent.**  Its
+    /// data is not quoted; unquoting it turned the date tag into something
+    /// else and lost every attribute after it.
+    #[tokio::test]
+    async fn test_receive_reads_a_c_kermit_attribute_packet() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let a = b".\"U1\"\"B8#120261227 14:35:06!!11\"12,#640-!E@ ";
+        let (result, _) = receive_script(&[
+            (TYPE_FILE, b"ck.bin"),
+            (TYPE_ATTRIBUTE, a),
+            // More attributes may follow in a second packet, and must not
+            // undo the first.
+            (TYPE_ATTRIBUTE, b"$!x@ "),
+            (TYPE_DATA, b"twelve bytes"),
+            (TYPE_EOF, b""),
+            (TYPE_EOT, b""),
+        ])
+        .await;
+        let got = result.unwrap();
+        assert_eq!(got[0].data, b"twelve bytes");
+        assert_eq!(got[0].declared_size, Some(12));
+        assert_eq!(got[0].mode, Some(0o640));
+        let when = parse_kermit_date("20261227 14:35:06").map(local_to_unix_secs);
+        assert_eq!(got[0].modtime, when);
+    }
+
+    /// The exact length catches a short file that the one in K cannot.
+    #[tokio::test]
+    async fn test_receive_checks_the_length_in_bytes_not_in_k() {
+        let _guard = ConfigTestGuard::acquire().await;
+        for (a, kept) in [
+            (&b"\"\"B8!!11#900@ "[..], false),
+            (b"\"\"B8!!1@ ", true), // K alone: 11 bytes may well be 1K
+            // Text translated to a character set: the length is from before.
+            (b"\"#AMJ*%CI100!!11#900@ ", true),
+        ] {
+            let (result, output) = receive_script(&[
+                (TYPE_FILE, b"len.txt"),
+                (TYPE_ATTRIBUTE, a),
+                (TYPE_DATA, b"eleven byte"),
+                (TYPE_EOF, b""),
+                (TYPE_EOT, b""),
+            ])
+            .await;
+            assert_eq!(result.is_ok(), kept, "{}: {result:?}", String::from_utf8_lossy(a));
+            assert_eq!(sent_an_error(&output), !kept);
+        }
+    }
+
+    /// **Packets out of place end the session, and the peer is told.**  Only
+    /// a Z checks a file and counts it toward the batch limit, so a header or
+    /// a B in the middle of one lost it in silence, and data after a Z was
+    /// added to a file already saved.
+    #[tokio::test]
+    async fn test_receive_refuses_packets_outside_a_file() {
+        let _guard = ConfigTestGuard::acquire().await;
+        const F: (u8, &[u8]) = (TYPE_FILE, b"a.bin");
+        const D: (u8, &[u8]) = (TYPE_DATA, b"data");
+        const Z: (u8, &[u8]) = (TYPE_EOF, b"");
+        const B: (u8, &[u8]) = (TYPE_EOT, b"");
+        // The reason is checked too: a script that is let through ends in an
+        // error as well, when the wire runs out.
+        for (what, why, script) in [
+            ("F in a file", "a new file header", &[F, D, F][..]),
+            ("B in a file", "the batch ended", &[F, D, B]),
+            ("FINISH in a file", "the session ended", &[F, D, (TYPE_GENERIC, b"F")]),
+            ("D after Z", "D-packet before F-packet", &[F, D, Z, D]),
+            ("A after Z", "A-packet arrived", &[F, D, Z, (TYPE_ATTRIBUTE, b"1!4")]),
+            ("Z after Z", "Kermit: Z-packet before F-packet", &[F, D, Z, Z]),
+            ("bad quoting", "at end of data", &[F, (TYPE_DATA, b"abc#")]),
+        ] {
+            let (result, output) = receive_script(script).await;
+            assert!(result.as_ref().is_err_and(|e| e.contains(why)), "{what}: {result:?}");
+            assert!(sent_an_error(&output), "{what}: the peer was not told");
+        }
+        let (result, _) = receive_script(&[F, D, Z, F, Z, B]).await;
+        assert_eq!(result.unwrap().len(), 2, "an empty file is a file");
+    }
+
+    /// A partial is used only for a sender that asks to resume.  C-Kermit
+    /// agrees to RESEND on every send and then sends the whole file, which
+    /// was added to the partial.
+    #[tokio::test]
+    async fn test_receive_resumes_only_when_the_sender_asks() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let dir = std::env::temp_dir().join(format!("xmodem_resume_asked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("p.bin"), b"abc").unwrap();
+        config::update_config_value("transfer_dir", dir.to_str().unwrap());
+        config::update_config_value("kermit_resume_partial", "true");
+        let run = async |a: &'static [u8], data: &'static [u8]| {
+            receive_script(&[
+                (TYPE_FILE, b"p.bin"),
+                (TYPE_ATTRIBUTE, a),
+                (TYPE_DATA, data),
+                (TYPE_EOF, b""),
+                (TYPE_EOT, b""),
+            ])
+            .await
+        };
+        let plain = run(b"\"\"B81!8@ ", b"abcdefgh").await;
+        let asked = run(b"\"\"B81!8+!R@ ", b"defgh").await;
+        // Asked, was told 3, and sent the whole file all the same.
+        let ignored = run(b"\"\"B81!8+!R@ ", b"abcdefgh").await;
+        config::update_config_value("kermit_resume_partial", "false");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let got = &plain.0.unwrap()[0];
+        assert_eq!((&got.data[..], got.resumed), (&b"abcdefgh"[..], false));
+        let answer = build_packet(TYPE_ACK, 2, b"1!3", b'1', 0, 0, CR);
+        assert!(!plain.1.windows(answer.len()).any(|w| w == answer));
+        assert!(asked.1.windows(answer.len()).any(|w| w == answer), "`1` and the length, not quoted");
+        let got = &asked.0.unwrap()[0];
+        assert_eq!((&got.data[..], got.resumed), (&b"abcdefgh"[..], true));
+        let err = ignored.0.expect_err("the saver would replace the file with this");
+        assert!(err.contains("not the declared 8"), "{err}");
+        assert!(sent_an_error(&ignored.1));
+    }
+
     #[tokio::test]
     async fn test_receive_refuses_binary_content_declared_as_text() {
         // Closes the gap the length check cannot: a CP/M peer (kercpm3) that
@@ -13591,7 +13745,7 @@ mod tests {
         wire.extend_from_slice(&build_packet(
             TYPE_ATTRIBUTE,
             2,
-            &encode_data(&encode_attributes(&attrs), q),
+            &encode_attributes(&attrs, usize::MAX),
             b'1',
             0,
             0,
@@ -13639,7 +13793,7 @@ mod tests {
         wire.extend_from_slice(&build_packet(
             TYPE_ATTRIBUTE,
             2,
-            &encode_data(&encode_attributes(&attrs), q),
+            &encode_attributes(&attrs, usize::MAX),
             b'1',
             0,
             0,
@@ -13682,7 +13836,7 @@ mod tests {
         wire.extend_from_slice(&build_packet(
             TYPE_ATTRIBUTE,
             2,
-            &encode_data(&encode_attributes(&attrs), q),
+            &encode_attributes(&attrs, usize::MAX),
             b'1',
             0,
             0,
@@ -13737,7 +13891,7 @@ mod tests {
         wire.extend_from_slice(&build_packet(
             TYPE_ATTRIBUTE,
             2,
-            &encode_data(&encode_attributes(&attrs), q),
+            &encode_attributes(&attrs, usize::MAX),
             b'1',
             0,
             0,
@@ -13777,7 +13931,7 @@ mod tests {
         wire.extend_from_slice(&build_packet(
             TYPE_ATTRIBUTE,
             2,
-            &encode_data(&encode_attributes(&attrs), q),
+            &encode_attributes(&attrs, usize::MAX),
             b'1',
             0,
             0,
@@ -14165,6 +14319,280 @@ mod tests {
 
         send_result?;
         recv_result
+    }
+
+    /// Bytes no repeat count or lucky run can shorten, the same every time.
+    fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8
+            })
+            .collect()
+    }
+
+    /// **A packet is filled by what the quoting makes of it.**  It was planned
+    /// at half the packet's size in file bytes, and compressed data under
+    /// 8th-bit prefixing often more than doubles: most such downloads failed.
+    #[test]
+    fn test_a_data_packet_never_outgrows_the_receivers_size() {
+        let data = random_bytes(7, 20_000);
+        for (qbin, rept, locking_shifts) in [
+            (None, None, false),
+            (Some(b'&'), Some(b'~'), false),
+            (Some(b'&'), Some(b'~'), true),
+        ] {
+            let q = Quoting { qctl: b'#', qbin, rept, locking_shifts };
+            for maxl in [20u16, 80, 94, 1000] {
+                let session =
+                    Capabilities { maxl, chkt: b'3', long_packets: maxl > 94, ..Capabilities::default() };
+                let room = max_payload_for(&session);
+                let mut rest = &data[..];
+                let mut back = Vec::new();
+                while let Some((used, payload)) = next_data_payload(&mut rest, q, &session).unwrap() {
+                    assert!(payload.len() <= room, "{} bytes in {room}, maxl {maxl}, {q:?}", payload.len());
+                    let raw = decode_data(&payload, q).unwrap();
+                    assert_eq!(raw.len(), used);
+                    back.extend(raw);
+                }
+                assert!(back == data, "maxl {maxl}, {q:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_round_trip_random_data_with_8th_bit_prefixing_in_short_packets() {
+        let files: Vec<_> = (1..=20).map(|n| (format!("r{n}.bin"), random_bytes(n, 10_000))).collect();
+        for (sliding, streaming) in [("false", "false"), ("true", "false"), ("false", "true")] {
+            let got = round_trip_with_overrides(
+                &[
+                    ("kermit_8bit_quote", "on"),
+                    ("kermit_long_packets", "false"),
+                    ("kermit_sliding_windows", sliding),
+                    ("kermit_window_size", "4"),
+                    ("kermit_streaming", streaming),
+                ],
+                files.clone(),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("sliding={sliding} streaming={streaming}: {e}"));
+            assert!(got.iter().zip(&files).all(|(g, f)| g.data == f.1), "sliding={sliding} streaming={streaming}");
+        }
+    }
+
+    /// The smallest packet the setting allows, 10: five bytes of payload.
+    #[tokio::test]
+    async fn test_round_trip_in_the_smallest_packets() {
+        let data = b"Ten-byte packets #1, with a tab\tand a line end\r\n".repeat(4);
+        let got = round_trip_with_overrides(
+            &[("kermit_max_packet_length", "10"), ("kermit_long_packets", "false")],
+            vec![("s.bin".into(), data.clone())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(got[0].data, data);
+    }
+
+    /// Run a send against a receiver that ACKs every packet with the data
+    /// `answer` gives it, or NAKs it when `answer` gives `None`.  Returns the
+    /// send's result and every packet it sent.
+    async fn send_to_scripted_receiver(
+        files: &[(&str, &[u8], Option<u32>)],
+        mut answer: impl FnMut(&Packet) -> Option<Vec<u8>>,
+    ) -> (Result<(), String>, Vec<Packet>) {
+        let (ours, theirs) = tokio::io::duplex(1 << 20);
+        let (mut rd, mut wr) = tokio::io::split(ours);
+        let (mut peer_rd, mut peer_wr) = tokio::io::split(theirs);
+        let files: Vec<KermitSendFile> = files
+            .iter()
+            .map(|(name, data, mode)| KermitSendFile { name, data, modtime: None, mode: *mode })
+            .collect();
+        let peer = async {
+            let mut state = ReadState::default();
+            let mut heard: Vec<Packet> = Vec::new();
+            let mut ending = false;
+            loop {
+                // CHKT 1 throughout: every receiver scripted here offers no more.
+                // After the B, a moment more: an Error packet behind it is heard.
+                let wait = if ending { 300 } else { 20_000 };
+                let soon = tokio::time::Instant::now() + tokio::time::Duration::from_millis(wait);
+                let Ok(p) =
+                    read_packet(&mut peer_rd, false, false, b'1', CR, false, &mut state, Some(soon)).await
+                else {
+                    break;
+                };
+                let reply = match answer(&p) {
+                    Some(data) => build_packet(TYPE_ACK, p.seq, &data, b'1', 0, 0, CR),
+                    None => build_packet(TYPE_NAK, p.seq, &[], b'1', 0, 0, CR),
+                };
+                raw_write_bytes(&mut peer_wr, &reply, false).await.unwrap();
+                let last = p.kind == TYPE_ERROR;
+                ending |= p.kind == TYPE_EOT;
+                heard.push(p);
+                if last {
+                    break;
+                }
+            }
+            heard
+        };
+        tokio::join!(kermit_send(&mut rd, &mut wr, &files, false, false, false), peer)
+    }
+
+    /// The Send-Init answer of a scripted receiver that takes attributes and,
+    /// if `resend`, resumes.
+    fn scripted_caps(resend: bool) -> Vec<u8> {
+        build_send_init_payload(&Capabilities { attribute_packets: true, resend, ..Capabilities::default() })
+    }
+
+    fn kinds(heard: &[Packet]) -> String {
+        heard.iter().map(|p| p.kind as char).collect()
+    }
+
+    /// **A refused file is not a sent file.**  C-Kermit answers the A packet
+    /// with `N` and why, then ACKs and throws away every D packet; we sent
+    /// them all and reported a complete download.
+    #[tokio::test]
+    async fn test_a_file_the_receiver_refuses_is_reported_and_the_next_one_sent() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let mut attributes = 0;
+        let (result, heard) = send_to_scripted_receiver(
+            &[("no.bin", b"unwanted", Some(0o100644)), ("yes.bin", b"wanted", None)],
+            |p| {
+                Some(match p.kind {
+                    TYPE_SEND_INIT => scripted_caps(false),
+                    TYPE_ATTRIBUTE => {
+                        attributes += 1;
+                        if attributes == 1 { b"N?".to_vec() } else { Vec::new() }
+                    }
+                    _ => Vec::new(),
+                })
+            },
+        )
+        .await;
+        assert_eq!(kinds(&heard), "SFAZFADZB", "no data after a refusal, and no E at the end");
+        assert_eq!(heard[3].payload, b"D", "the refused file is ended with `discard`");
+        assert_eq!(heard[2].payload, b"\"\"B81!8!!1.\"U1,#644", "the mode is a protection, not a disposition");
+        let err = result.expect_err("a refused file must not be reported as sent");
+        assert_eq!(err, "Refused by receiver: no.bin (name)");
+        assert!(err.starts_with(REFUSED_BY_RECEIVER));
+    }
+
+    /// The resume handshake as C-Kermit does it: the sender asks with `+R`,
+    /// and only then does an answer of `1` and a length count.
+    #[tokio::test]
+    async fn test_the_sender_asks_to_resume_and_starts_where_it_is_told() {
+        let _guard = ConfigTestGuard::acquire().await;
+        for (resume, answer, sent) in [
+            ("true", &b"1!4"[..], &b"efgh"[..]),
+            ("true", b"", b"abcdefgh"),
+            ("false", b"1!4", b"abcdefgh"),
+        ] {
+            config::update_config_value("kermit_resume_partial", resume);
+            let (result, heard) = send_to_scripted_receiver(&[("r.bin", b"abcdefgh", None)], |p| {
+                Some(match p.kind {
+                    TYPE_SEND_INIT => scripted_caps(true),
+                    TYPE_ATTRIBUTE => answer.to_vec(),
+                    _ => Vec::new(),
+                })
+            })
+            .await;
+            config::update_config_value("kermit_resume_partial", "false");
+            result.unwrap();
+            let asked = parse_attributes(&heard[2].payload).disposition == Some(b'R');
+            assert_eq!(asked, resume == "true");
+            let data: Vec<u8> =
+                heard.iter().filter(|p| p.kind == TYPE_DATA).flat_map(|p| p.payload.clone()).collect();
+            assert_eq!(data, sent, "resume={resume} answer={answer:?}");
+        }
+    }
+
+    /// We quote with the prefix our Send-Init announced, not the peer's.
+    #[tokio::test]
+    async fn test_the_sender_quotes_with_its_own_control_prefix() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let (result, heard) = send_to_scripted_receiver(&[("q.bin", b"a#b$c\r", None)], |p| {
+            Some(if p.kind == TYPE_SEND_INIT {
+                build_send_init_payload(&Capabilities { qctl: b'$', ..Capabilities::default() })
+            } else {
+                Vec::new()
+            })
+        })
+        .await;
+        result.unwrap();
+        let data = heard.iter().find(|p| p.kind == TYPE_DATA).unwrap();
+        assert_eq!(data.payload, b"a##b$c#M");
+    }
+
+    /// An old Kermit that NAKs the extended Send-Init, rather than ignoring
+    /// it, is offered the classic one too.
+    #[tokio::test]
+    async fn test_the_classic_send_init_follows_naks_as_well_as_silence() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let (result, heard) = send_to_scripted_receiver(&[("old.bin", b"data", None)], |p| {
+            if p.kind != TYPE_SEND_INIT {
+                Some(Vec::new())
+            } else if p.payload.len() > 10 {
+                None
+            } else {
+                Some(build_send_init_payload(&Capabilities::default()))
+            }
+        })
+        .await;
+        result.expect("the classic form was never offered");
+        assert!(kinds(&heard).ends_with("SFDZB"), "{}", kinds(&heard));
+    }
+
+    /// Once the negotiation time is up a Send-Init is not sent again.  The
+    /// tries left over used to go out back to back, each wait already past.
+    #[tokio::test(start_paused = true)]
+    async fn test_a_send_init_is_not_repeated_after_its_time_is_up() {
+        use tokio::io::AsyncReadExt;
+        let (ours, theirs) = tokio::io::duplex(4096);
+        let (mut rd, mut wr) = tokio::io::split(ours);
+        let (mut peer_rd, _peer_wr) = tokio::io::split(theirs);
+        let mut state = ReadState::default();
+        let deadline = Some(tokio::time::Instant::now() + tokio::time::Duration::from_secs(1));
+        let err = send_and_await_ack(
+            &mut rd, &mut wr, TYPE_SEND_INIT, 0, b"x", b'1', 0, 0, CR,
+            false, false, false, &mut state, deadline, 5, true,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Kermit: too many timeouts"), "{err}");
+        drop((rd, wr));
+        let mut sent = Vec::new();
+        peer_rd.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent.iter().filter(|&&b| b == CR).count(), 1, "copies sent");
+    }
+
+    /// A NAK for the Z's number, when a data packet has that number too, is
+    /// not taken to mean the Z: a receiver missing the data packet would
+    /// accept the Z in its place and end the file early.
+    #[tokio::test]
+    async fn test_a_streaming_nak_that_may_mean_data_is_not_answered_with_the_z() {
+        use tokio::io::AsyncWriteExt;
+        // MAXL 10 with CHKT 1 is 7 bytes a packet: 64 data packets from seq 1,
+        // so the Z is seq 1 again.
+        let session = Capabilities { maxl: 10, chkt: b'1', ..Capabilities::default() };
+        let q = Quoting { rept: None, ..Quoting::default() };
+        let (inbound, mut peer) = tokio::io::duplex(1 << 16);
+        peer.write_all(&build_packet(TYPE_NAK, 1, &[], b'1', 0, 0, CR)).await.unwrap();
+        peer.write_all(&build_packet(TYPE_ACK, 1, &[], b'1', 0, 0, CR)).await.unwrap();
+        let (mut rd, _) = tokio::io::split(inbound);
+        let mut wr: Vec<u8> = Vec::new();
+        let mut state = ReadState::default();
+        let mut sent = 0;
+        let out = send_d_and_z_streaming(
+            &mut rd, &mut wr, &[b'A'; 7 * 64], q, 1, &session,
+            tokio::time::Duration::from_secs(5), false, false, false, &mut state, 5, &mut sent,
+        )
+        .await;
+        assert_eq!(sent, 64);
+        let err = out.expect_err("the file may be short");
+        assert!(err.contains("ambiguous seq 1"), "{err}");
     }
 
     #[tokio::test]
@@ -14573,10 +15001,9 @@ mod tests {
 
     // ---------- WINDO/MAXLX conditional emission (spec §4.4) ----------
     //
-    // WINDO is present in Send-Init iff the sliding-window bit is
-    // set in CAPAS byte 1; MAXLX1/MAXLX2 are present iff the
-    // long-packets bit is set.  Each combination is verified
-    // separately against build/parse round-trip.
+    // MAXLX1/MAXLX2 are present iff the long-packets bit is set, and WINDO
+    // always comes before them.  Each combination is verified separately
+    // against build/parse round-trip.
 
     #[test]
     fn test_capas_bits_match_ckermit() {
@@ -14595,9 +15022,11 @@ mod tests {
         assert_eq!(CAPAS_LOCKING_SHIFT, 0x20, "locking shift = bit 5 (lscapb)");
     }
 
+    /// Long packets without windows still carry a WINDO of 1: C-Kermit reads
+    /// MAXLX from fixed places after CAPAS (`ckcfns.c`, spar), and without it
+    /// takes the packet size from the wrong two characters.
     #[test]
-    fn test_send_init_no_windo_when_sliding_off() {
-        // long_packets on, sliding off → MAXLX present, WINDO absent.
+    fn test_send_init_has_windo_before_maxlx_when_sliding_off() {
         let caps = Capabilities {
             maxl: 4096,
             window: 1, // sliding off
@@ -14606,18 +15035,57 @@ mod tests {
             ..Capabilities::default()
         };
         let payload = build_send_init_payload(&caps);
-        // No streaming → CAPAS chain is one byte at slot 9 (idx 9).
-        // After QCTL/QBIN/CHKT/REPT slots the layout is:
-        //   slots 0..=8 (9 bytes), CAPAS at idx 9, then optional
-        //   fields.  Long-only means slots 10-11 are MAXLX1/MAXLX2.
+        // CAPAS is at index 9, one byte without streaming.
         let capas = unchar(payload[9]);
         assert_eq!(capas & CAPAS_SLIDING, 0, "sliding bit should NOT be set");
         assert_ne!(capas & CAPAS_LONGPKT, 0, "long bit should be set");
-        // Parse round-trip recovers maxl=4096, window=1.
+        // 4096 = 43 * 95 + 11.
+        assert_eq!(payload[10..], [tochar(1), tochar(43), tochar(11)]);
         let parsed = parse_send_init_payload(&payload);
         assert_eq!(parsed.maxl, 4096);
         assert_eq!(parsed.window, 1);
         assert!(parsed.long_packets);
+    }
+
+    /// C-Kermit's block after `set window 1`: the captured one above with the
+    /// sliding bit off and a WINDO of 1.
+    #[test]
+    fn test_parse_send_init_from_c_kermit_without_windows() {
+        let raw = b"~/ @-#Y3~Z!J)0___^\"U1A";
+        let parsed = parse_send_init_payload(raw);
+        assert!(parsed.long_packets);
+        assert_eq!(parsed.window, 1);
+        assert_eq!(parsed.maxl, 3999, "MAXLX read from the wrong place");
+    }
+
+    /// The 8th-bit prefix field: "will not" is not "will if asked".
+    #[test]
+    fn test_8th_bit_prefixing_needs_both_sides() {
+        let field = |qbin: &[u8]| {
+            let mut p = b"~/ @-#".to_vec();
+            p.extend_from_slice(qbin);
+            parse_send_init_payload(&p)
+        };
+        let on = Capabilities { qbin: Some(b'&'), ..Capabilities::default() };
+        let auto = Capabilities::default();
+        let off = Capabilities { qbin_refused: true, ..Capabilities::default() };
+        let agreed = |ours: &Capabilities, theirs: &[u8]| intersect_capabilities(ours, &field(theirs)).qbin;
+        // `on` against a peer that cannot unquote would store the prefixes.
+        for no in [&b"N"[..], b" ", b""] {
+            assert_eq!(agreed(&on, no), None, "{no:?}");
+            assert_eq!(agreed(&auto, no), None, "{no:?}");
+        }
+        assert_eq!(agreed(&on, b"Y"), Some(b'&'));
+        assert_eq!(agreed(&on, b"&"), Some(b'&'));
+        assert_eq!(agreed(&on, b"%"), None, "two different prefixes");
+        assert_eq!(agreed(&auto, b"Y"), None);
+        assert_eq!(agreed(&auto, b"&"), Some(b'&'));
+        assert_eq!(agreed(&off, b"&"), None);
+        // What goes out, in our own Send-Init and in the answer to a peer's.
+        assert_eq!(build_send_init_payload(&auto)[6], b'Y');
+        assert_eq!(build_send_init_payload(&off)[6], b'N');
+        assert_eq!(build_send_init_payload(&intersect_capabilities(&off, &field(b"&")))[6], b'N');
+        assert_eq!(build_send_init_payload(&intersect_capabilities(&auto, &field(b" ")))[6], b'Y');
     }
 
     #[test]
@@ -14681,10 +15149,9 @@ mod tests {
 
     #[test]
     fn test_parse_send_init_long_only_no_windo_byte() {
-        // Hand-craft a Send-Init payload that simulates a strict-spec
-        // peer advertising long-packets only (no sliding): CAPAS=long,
-        // followed directly by MAXLX1/MAXLX2.  Verify our parser
-        // doesn't treat MAXLX1 as WINDO.
+        // Long packets only (no sliding): CAPAS=long, followed directly by
+        // MAXLX1/MAXLX2 and nothing more, as this gateway sent it up to
+        // 1.1.3.  Verify our parser doesn't treat MAXLX1 as WINDO.
         let mut payload: Vec<u8> = vec![
             tochar(94),               // MAXL = 94 (classic)
             tochar(15),               // TIME = 15
@@ -14702,7 +15169,7 @@ mod tests {
         // Add a trailing letter run so the peer_id heuristic doesn't trigger.
         payload.extend_from_slice(b"");
         let parsed = parse_send_init_payload(&payload);
-        // Without the conditional fix, our parser would have read
+        // Without that exception, our parser would have read
         // tochar(43)='K' as WINDO=43, then tried to read MAXLX1/2
         // from beyond the buffer, leaving maxl at the slot-1 value
         // of 94 (or 138 from misaligned MAXLX bytes).  The spec-
@@ -14834,10 +15301,9 @@ mod tests {
     }
 
     #[test]
-    fn test_intersect_locking_shifts_wins_over_qbin_when_both_advertise() {
-        // Spec precedence (Frank da Cruz §3.4): when both peers
-        // advertise CAPAS_LOCKING_SHIFT *and* either side wants 8-bit
-        // transmission, locking shifts replace QBIN entirely.
+    fn test_intersect_locking_shifts_need_8th_bit_prefixing_too() {
+        // C-Kermit turns locking shifts on only with 8th-bit prefixing
+        // negotiated as well (`ckcfns.c`, spar), and then decodes both.
         let ours = Capabilities {
             qbin: Some(b'&'),
             locking_shifts: true,
@@ -14850,10 +15316,7 @@ mod tests {
         };
         let session = intersect_capabilities(&ours, &theirs);
         assert!(session.locking_shifts, "both advertise + 8-bit needed → locking_shifts on");
-        assert_eq!(
-            session.qbin, None,
-            "QBIN must be off when locking_shifts is on (spec precedence)"
-        );
+        assert_eq!(session.qbin, Some(b'&'), "and prefixing stays on beside them");
     }
 
     #[test]
@@ -15034,6 +15497,82 @@ mod tests {
         result
     }
 
+    /// **A menu-style download arrives at C-Kermit**, permissions and date
+    /// with it.  The menu is the one sender that passes a mode, and that went
+    /// out under the disposition tag: C-Kermit refused the file while we
+    /// reported it sent.
+    ///
+    /// Run with: `cargo test test_ckermit_receives -- --ignored --nocapture`
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn test_ckermit_receives_a_file_with_a_mode_and_a_date() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Stdio;
+        let _guard = ConfigTestGuard::acquire().await;
+        config::update_config_value("kermit_sliding_windows", "true");
+        config::update_config_value("kermit_window_size", "4");
+        let payload = random_bytes(3, 50_001);
+        let dir = std::env::temp_dir().join(format!("kermit_mode_interop_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = match tokio::process::Command::new("kermit")
+            .args(["-B", "-j", &format!("127.0.0.1:{port}"), "-i", "-q", "-r"])
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(_) => {
+                crate::interop::skipping("ckermit on PATH");
+                return;
+            }
+        };
+        let limit = std::time::Duration::from_secs(60);
+        let (sock, _) = tokio::time::timeout(limit, listener.accept()).await.expect("no connection").unwrap();
+        let (mut r, mut w) = tokio::io::split(sock);
+        let when = 1_700_000_000;
+        let file = [KermitSendFile {
+            name: "mode.bin",
+            data: &payload,
+            modtime: Some(when),
+            mode: Some(0o100640),
+        }];
+        let result = tokio::time::timeout(limit, kermit_send(&mut r, &mut w, &file, true, false, true)).await;
+        drop((r, w));
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(10), child.wait()).await;
+        let _ = child.kill().await;
+        let saved = dir.join("mode.bin");
+        let data = std::fs::read(&saved);
+        let meta = std::fs::metadata(&saved);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        result.expect("the send hung").expect("the send failed");
+        assert!(data.expect("C-Kermit saved nothing") == payload, "content differs");
+        let meta = meta.unwrap();
+        let modified = meta.modified().unwrap().duration_since(std::time::UNIX_EPOCH).unwrap();
+        assert_eq!(modified.as_secs(), when, "the date is sent as local time");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+    }
+
+    /// C-Kermit's declared length, in bytes, is the length of the file.  It
+    /// sends the length in K as well, which is all that used to be read.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore]
+    async fn test_ckermit_send_interop_declares_the_exact_size() {
+        let payload = random_bytes(5, 50_001);
+        let received = run_ckermit_interop(&[], &payload).await.expect("ckermit upload failed");
+        assert_eq!(received[0].data.len(), payload.len());
+        assert_eq!(received[0].declared_size, Some(payload.len() as u64));
+        assert!(received[0].modtime.is_some(), "the date was not read");
+    }
+
     /// Diagnostic: capture C-Kermit's raw wire bytes for hand-inspection.
     /// Used to debug interop issues against a real ckermit peer.
     /// Run with: `cargo test test_ckermit_capture_wire_bytes -- --ignored --nocapture`
@@ -15190,6 +15729,9 @@ mod tests {
         eprintln!("kermit interop flavor: {}", f);
     }
 
+    /// With `kermit_streaming` on, as it is by default.  C-Kermit does not see
+    /// our offer (see `CAPAS_STREAMING_BYTE3_BIT`), so this is a windowed
+    /// transfer; what it proves is that the offer does no harm.
     #[cfg(unix)]
     #[tokio::test]
     #[ignore]
@@ -15811,6 +16353,220 @@ mod tests {
         // spawn terminates cleanly — otherwise the join below deadlocks.
         drop(gw_w);
         let _ = peer_task.await;
+    }
+
+    /// Run the server on `base` with the given hook and disk check, and
+    /// `client` on the other end.
+    async fn server_with_hook<T>(
+        base: std::path::PathBuf,
+        hook: impl FnMut(&KermitReceive) -> Result<(), &'static str> + Send + 'static,
+        disk_low: fn() -> bool,
+        client: impl AsyncFnOnce(
+            &mut tokio::io::ReadHalf<tokio::io::DuplexStream>,
+            &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        ) -> T,
+    ) -> (T, Result<KermitServerOutcome, String>) {
+        let (server_side, client_side) = duplex(65536);
+        let (mut s_read, mut s_write) = split(server_side);
+        let (mut c_read, mut c_write) = split(client_side);
+        let server = tokio::spawn(async move {
+            let mut subdir = String::new();
+            kermit_server_dispatch(
+                &mut s_read, &mut s_write, false, false, false, hook, false, &base, &mut subdir, disk_low,
+            )
+            .await
+        });
+        let limit = tokio::time::Duration::from_secs(60);
+        let got = tokio::time::timeout(limit, client(&mut c_read, &mut c_write)).await.expect("the client hung");
+        drop((c_read, c_write));
+        let ended = tokio::time::timeout(limit, server).await.expect("the server hung").unwrap();
+        (got, ended)
+    }
+
+    /// A file the server could not save is refused, not acknowledged: the ACK
+    /// of its Z is the sender's proof of delivery.
+    #[tokio::test]
+    async fn test_a_failed_save_is_reported_to_the_sender() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let file = [KermitSendFile { name: "lost.bin", data: b"payload", modtime: None, mode: None }];
+        let (sent, ended) = server_with_hook(
+            std::env::temp_dir(),
+            |_| Err("File could not be saved"),
+            || false,
+            async |r, w| kermit_send(r, w, &file, false, false, false).await,
+        )
+        .await;
+        let e = sent.expect_err("the sender was told the file arrived");
+        assert!(e.contains("could not be saved"), "the reason did not reach the sender: {e}");
+        assert!(ended.is_err_and(|e| e.contains("lost.bin")));
+    }
+
+    /// With the disk nearly full an upload is refused at its header.
+    #[tokio::test]
+    async fn test_a_low_disk_refuses_an_upload_at_its_header() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let file = [KermitSendFile { name: "big.bin", data: b"payload", modtime: None, mode: None }];
+        let (sent, _) = server_with_hook(
+            std::env::temp_dir(),
+            |_| panic!("a file was received with no room for it"),
+            || true,
+            async |r, w| kermit_send(r, w, &file, false, false, false).await,
+        )
+        .await;
+        let e = sent.expect_err("the upload was accepted");
+        assert!(e.contains("Disk space is low"), "{e}");
+    }
+
+    /// The TCP listener's own hook reports a failed save too.  The transfer
+    /// folder is replaced by a file once the session is up, so the save fails
+    /// on every host without needing permissions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_the_tcp_listener_reports_a_failed_save() {
+        let guard = server_drill::DrillGuard::acquire("tcp-nosave").await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            crate::telnet::serve_kermit_connection(stream, addr).await;
+        });
+        let (mut r, mut w) = tokio::net::TcpStream::connect(at).await.unwrap().into_split();
+        kermit_client_version(&mut r, &mut w, false, false, false).await.expect("the session is up");
+        std::fs::remove_dir_all(&guard.dir).unwrap();
+        std::fs::write(&guard.dir, b"in the way").unwrap();
+        let file = [KermitSendFile { name: "lost.bin", data: b"payload", modtime: None, mode: None }];
+        let sent = kermit_send(&mut r, &mut w, &file, false, false, false).await;
+        drop((r, w));
+        let _ = std::fs::remove_file(&guard.dir);
+        assert!(sent.is_err(), "the sender was told the file arrived");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server).await.expect("the session hung").unwrap();
+    }
+
+    /// The CP/M emulator's folders can be neither renamed nor removed, as over
+    /// FTP; an ordinary folder can.
+    #[tokio::test]
+    async fn test_the_emulators_folders_cannot_be_renamed_or_removed() {
+        let guard = server_drill::DrillGuard::acquire("cpmdir").await;
+        std::fs::create_dir_all(guard.dir.join("CPM").join("B")).unwrap();
+        std::fs::create_dir_all(guard.dir.join("plain")).unwrap();
+        let ((), ended) = server_with_hook(guard.dir.clone(), |_| Ok(()), || false, async |r, w| {
+            let e = kermit_client_rename(r, w, "CPM", "OLD", false, false, false).await.expect_err("CPM was renamed");
+            assert!(e.contains("CP/M emulator"), "{e}");
+            kermit_client_rename(r, w, "plain", "plain2", false, false, false).await.expect("an ordinary folder");
+            kermit_client_rmdir(r, w, "plain2", false, false, false).await.expect("an ordinary empty folder");
+            kermit_client_cwd(r, w, "CPM", false, false, false).await.unwrap();
+            let e = kermit_client_rmdir(r, w, "B", false, false, false).await.expect_err("a drive folder was removed");
+            assert!(e.contains("CP/M emulator"), "{e}");
+            kermit_client_finish(r, w, false, false, false).await.unwrap();
+        })
+        .await;
+        ended.unwrap();
+        assert!(guard.dir.join("CPM").join("B").is_dir());
+    }
+
+    /// A file an FTP client is uploading is neither deleted nor renamed, and
+    /// nothing is renamed onto a name an FTP upload has claimed.
+    #[tokio::test]
+    async fn test_a_file_being_uploaded_by_ftp_is_left_alone() {
+        use crate::ftp::store::{LocalStore, WriteMode};
+        let guard = server_drill::DrillGuard::acquire("ftpbusy").await;
+        std::fs::write(guard.dir.join("busy.bin"), b"old").unwrap();
+        std::fs::write(guard.dir.join("free.bin"), b"free").unwrap();
+        std::fs::create_dir_all(guard.dir.join("into")).unwrap();
+        let inside = LocalStore.begin_write("/into/new.bin", WriteMode::Replace).await.expect("an FTP upload");
+        let upload = LocalStore.begin_write("/busy.bin", WriteMode::Replace).await.expect("an FTP upload");
+        let coming = LocalStore.begin_write("/coming.bin", WriteMode::Replace).await.expect("an FTP upload");
+        let ((), ended) = server_with_hook(guard.dir.clone(), |_| Ok(()), || false, async |r, w| {
+            let e = kermit_client_delete(r, w, "busy.bin", false, false, false).await.expect_err("deleted");
+            assert!(e.contains("FTP"), "{e}");
+            let e = kermit_client_rename(r, w, "busy.bin", "b.bin", false, false, false).await.expect_err("renamed");
+            assert!(e.contains("FTP"), "{e}");
+            let e = kermit_client_rename(r, w, "free.bin", "coming.bin", false, false, false)
+                .await
+                .expect_err("renamed onto an upload");
+            assert!(e.contains("FTP"), "{e}");
+            let e = kermit_client_rename(r, w, "into", "moved", false, false, false)
+                .await
+                .expect_err("renamed a folder an upload is going into");
+            assert!(e.contains("FTP"), "{e}");
+            kermit_client_finish(r, w, false, false, false).await.unwrap();
+        })
+        .await;
+        ended.unwrap();
+        drop((upload, coming, inside));
+        assert!(guard.dir.join("busy.bin").exists() && guard.dir.join("free.bin").exists());
+    }
+
+    /// A command that arrives damaged is asked for again, and the server goes
+    /// on serving in the same folder; only a long run of them ends it.
+    #[tokio::test]
+    async fn test_a_damaged_command_is_naked_and_the_session_goes_on() {
+        let guard = server_drill::DrillGuard::acquire("damaged").await;
+        std::fs::create_dir_all(guard.dir.join("work")).unwrap();
+        let mut bad = wire_packet(TYPE_GENERIC, 0, &g_single_arg_body(b'm', b"here"));
+        let check = bad.len() - 2; // the check byte, before the CR
+        bad[check] = if bad[check] == b'!' { b'"' } else { b'!' };
+        let retries = config::get_config().kermit_max_retries;
+        let ((), ended) = server_with_hook(guard.dir.clone(), |_| Ok(()), || false, async |r, w| {
+            kermit_client_cwd(r, w, "work", false, false, false).await.unwrap();
+            w.write_all(&bad).await.unwrap();
+            assert_eq!(read_server_packet(r).await.kind, TYPE_NAK, "a damaged command is asked for again");
+            kermit_client_mkdir(r, w, "here", false, false, false).await.expect("the resend is served");
+            // The good command cleared the count, so the whole budget is there.
+            for _ in 0..retries {
+                w.write_all(&bad).await.unwrap();
+                assert_eq!(read_server_packet(r).await.kind, TYPE_NAK);
+            }
+            w.write_all(&bad).await.unwrap();
+            assert_eq!(read_server_packet(r).await.kind, TYPE_ERROR, "and then it gives up");
+        })
+        .await;
+        assert!(ended.is_err());
+        assert!(guard.dir.join("work").join("here").is_dir(), "the resend ran in another folder");
+    }
+
+    /// A GET whose file the client then refuses (C-Kermit has a newer copy, say)
+    /// ends in step, so the server goes on serving.
+    #[tokio::test]
+    async fn test_a_get_the_client_refuses_does_not_end_the_server() {
+        let guard = server_drill::DrillGuard::acquire("refusedget").await;
+        std::fs::write(guard.dir.join("old.bin"), b"payload").unwrap();
+        let ((), ended) = server_with_hook(guard.dir.clone(), |_| Ok(()), || false, async |r, w| {
+            w.write_all(&wire_packet(TYPE_R, 0, b"old.bin")).await.unwrap();
+            loop {
+                let p = read_server_packet(r).await;
+                let reply = match p.kind {
+                    TYPE_SEND_INIT => scripted_caps(false),
+                    TYPE_ATTRIBUTE => b"N#".to_vec(),
+                    TYPE_DATA | TYPE_ERROR => panic!("after a refusal came a '{}'", p.kind as char),
+                    _ => Vec::new(),
+                };
+                w.write_all(&wire_packet(TYPE_ACK, p.seq, &reply)).await.unwrap();
+                if p.kind == TYPE_EOT {
+                    break;
+                }
+            }
+            kermit_client_version(r, w, false, false, false).await.expect("still serving");
+            kermit_client_finish(r, w, false, false, false).await.unwrap();
+        })
+        .await;
+        assert!(ended.unwrap().finished);
+    }
+
+    /// The B that ends an upload, sent again because our ACK was lost, is
+    /// answered and does not end the session.
+    #[tokio::test]
+    async fn test_a_repeated_b_after_an_upload_does_not_end_the_session() {
+        let _guard = ConfigTestGuard::acquire().await;
+        let file = [KermitSendFile { name: "one.bin", data: b"payload", modtime: None, mode: None }];
+        let ((), ended) = server_with_hook(std::env::temp_dir(), |_| Ok(()), || false, async |r, w| {
+            kermit_send(r, w, &file, false, false, false).await.unwrap();
+            w.write_all(&wire_packet(TYPE_EOT, 5, &[])).await.unwrap();
+            assert_eq!(read_server_packet(r).await.kind, TYPE_ACK);
+            kermit_client_version(r, w, false, false, false).await.expect("still serving");
+            kermit_client_finish(r, w, false, false, false).await.unwrap();
+        })
+        .await;
+        assert!(ended.unwrap().finished);
     }
 
     /// **Every server command, through the TCP listener's own connection

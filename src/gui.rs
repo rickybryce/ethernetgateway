@@ -1074,6 +1074,9 @@ struct App {
     /// "use the drive folder".  Edited in the window and applied on Save, so a
     /// half-made choice never reaches a live drive.
     cpm_mount_draft: Vec<String>,
+    /// The draft as it was last read from the live table, to tell a row
+    /// changed here from one another screen has changed since.
+    cpm_mount_seed: Vec<String>,
     /// The board-slot label for each drive row, and the draft it was built
     /// from — so it is built when the draft changes and not on every frame.
     ///
@@ -1471,6 +1474,7 @@ impl App {
             cpm_fetch: None,
             cpm_fetch_note: String::new(),
             cpm_mount_draft: vec![String::new(); crate::cpm::NUM_DRIVES as usize],
+            cpm_mount_seed: vec![String::new(); crate::cpm::NUM_DRIVES as usize],
             cpm_slot_labels: Vec::new(),
             cpm_boot_slot_note: None,
             cpm_boot_slot_name: String::new(),
@@ -2190,6 +2194,7 @@ impl App {
     /// or a telnet session while the desktop window sat closed.
     fn cpm_mount_reload_draft(&mut self) {
         self.cpm_mount_draft = cpm_mounted_names();
+        self.cpm_mount_seed = self.cpm_mount_draft.clone();
         self.cpm_mount_notice.clear();
     }
 
@@ -2783,13 +2788,8 @@ impl App {
     /// old image in the config too, so a restart cannot quietly apply a change
     /// the operator was told had failed.  Same rule as the web screen.
     fn cpm_mount_apply(&mut self) {
-        let desired: Vec<(u8, String)> = self
-            .cpm_mount_draft
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| !n.is_empty())
-            .map(|(i, n)| (i as u8, n.clone()))
-            .collect();
+        let desired =
+            mounts_wanted(&self.cpm_mount_draft, &self.cpm_mount_seed, &cpm_mounted_names());
         let base = crate::cpm::layout::cpm_dir(&self.cfg.transfer_dir);
         let (notes, errors) = crate::cpm::image::apply_mount_selection(&base, &desired);
         let mut msg = notes.join("\n");
@@ -2803,17 +2803,15 @@ impl App {
         // Written by itself, as the live table: merged as an edit, it was
         // dropped when it matched what this window last read and another
         // surface had mounted something since.
-        let mounts = crate::cpm::image::current_mounts_value();
-        config::update_config_value("cpm_mounts", &mounts);
+        crate::cpm::image::persist_mounts();
+        let mounts = config::get_config().cpm_mounts;
         self.cfg.cpm_mounts = mounts.clone();
         self.last_synced_cfg.cpm_mounts = mounts;
         self.save_config_now();
         // Re-seed from what actually happened, so a refused row snaps back to
         // the truth instead of showing a choice that did not take.
-        let names = crate::cpm::image::drive_image_names();
-        for (i, slot) in self.cpm_mount_draft.iter_mut().enumerate() {
-            *slot = names.get(i).and_then(|n| n.clone()).unwrap_or_default();
-        }
+        self.cpm_mount_draft = cpm_mounted_names();
+        self.cpm_mount_seed = self.cpm_mount_draft.clone();
     }
 
     fn draw_ai_browser_more(&mut self, ui: &mut egui::Ui) {
@@ -4398,8 +4396,8 @@ impl App {
         ui.label(
             egui::RichText::new(
                 "Full-spec Kermit — auto-negotiates with the peer's CAPAS bits. \
-                 Streaming is a big speed win on TCP/SSH; turn it off only when \
-                 bridging into an unreliable serial line.",
+                 Streaming (between two gateways) is a big speed win on TCP/SSH; \
+                 turn it off only when bridging into an unreliable serial line.",
             )
             .italics()
             .small(),
@@ -4475,7 +4473,7 @@ impl App {
         });
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.cfg.kermit_locking_shifts, "Locking shifts");
-            ui.checkbox(&mut self.cfg.kermit_resume_partial, "Resume partial uploads");
+            ui.checkbox(&mut self.cfg.kermit_resume_partial, "Resume partial files");
         });
         ui.horizontal(|ui| {
             ui.checkbox(
@@ -6080,6 +6078,24 @@ fn restore_selection_after_right_click(
 /// newline became part of a password nobody could then type.
 fn one_line(text: &str) -> String {
     text.trim_end_matches(['\r', '\n']).replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
+/// The drives an Apply should end up with: this window's choice for each row
+/// changed here, and what is mounted now for the rest.
+///
+/// The window can sit open while a telnet or web user mounts a disk.  Sent
+/// whole, the draft took that disk off again though nobody here touched its row.
+fn mounts_wanted(draft: &[String], seed: &[String], live: &[String]) -> Vec<(u8, String)> {
+    draft
+        .iter()
+        .enumerate()
+        .map(|(i, want)| {
+            let untouched = seed.get(i) == Some(want);
+            let name = if untouched { live.get(i).unwrap_or(want) } else { want };
+            (i as u8, name.clone())
+        })
+        .filter(|(_, name)| !name.is_empty())
+        .collect()
 }
 
 /// The image on each CP/M drive, empty for none, as the Mount window lists them.
@@ -9565,6 +9581,20 @@ mod tests {
             app.cpm_mount_draft.iter().all(|s| s.is_empty()),
             "nothing is mounted until an image is chosen"
         );
+    }
+
+    /// Apply changes only the rows changed in this window.
+    #[test]
+    fn test_apply_keeps_a_mount_another_screen_made() {
+        let v = |names: [&str; 4]| names.map(str::to_string).to_vec();
+        // Drawn with a.dsk on A: and d.dsk on D:.  B: is chosen and D: emptied
+        // here, while another screen mounts c.dsk on C: and changes A:.
+        let seed = v(["a.dsk", "", "", "d.dsk"]);
+        let draft = v(["a.dsk", "b.dsk", "", ""]);
+        let live = v(["new.dsk", "", "c.dsk", "d.dsk"]);
+        let want: Vec<(u8, String)> =
+            vec![(0, "new.dsk".into()), (1, "b.dsk".into()), (2, "c.dsk".into())];
+        assert_eq!(mounts_wanted(&draft, &seed, &live), want);
     }
 
     /// Re-seeding runs from a button, so it can be called at any moment —

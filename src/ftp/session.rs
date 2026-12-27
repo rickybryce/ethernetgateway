@@ -69,13 +69,13 @@ const HELP_VERBS: &[&str] = &[
 ];
 
 /// Where the next data connection comes from.
-enum DataPlan {
+pub(super) enum DataPlan {
     Passive(TcpListener),
     Active(SocketAddr),
 }
 
 /// What a transfer does once its data connection is open.
-enum Job {
+pub(super) enum Job {
     /// A listing, already built.
     Send(Vec<u8>),
     Retr(Source),
@@ -95,8 +95,8 @@ struct Transfer {
 }
 
 /// A finished transfer's reply and log line.
-struct Done {
-    code: u16,
+pub(super) struct Done {
+    pub(super) code: u16,
     text: String,
     log: Option<String>,
 }
@@ -485,7 +485,7 @@ impl Session {
             "REST" => match arg.trim().parse::<u64>() {
                 Ok(n) => {
                     self.rest = n;
-                    self.reply(350, &format!("Restarting at {n}. Send RETR, STOR or APPE.")).await
+                    self.reply(350, &format!("Restarting at {n}. Send RETR or STOR.")).await
                 }
                 Err(_) => self.reply(501, "REST needs a byte offset.").await,
             },
@@ -762,6 +762,9 @@ impl Session {
         let Some(ip) = self.passive_ip() else {
             return self.reply(425, "PASV needs IPv4; use EPSV.").await;
         };
+        // The old listener goes first: a refused transfer leaves it waiting,
+        // and with a single passive port it held the only one.
+        self.data = None;
         match Self::bind_passive(ip).await {
             Ok(l) => {
                 let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -784,6 +787,7 @@ impl Session {
         let Some(ip) = self.passive_ip() else {
             return self.reply(425, "No passive address.").await;
         };
+        self.data = None; // First, as in PASV.
         match Self::bind_passive(ip).await {
             Ok(l) => {
                 let port = l.local_addr().map(|a| a.port()).unwrap_or(0);
@@ -1209,19 +1213,32 @@ async fn send_source(mut src: Source, w: &mut TcpStream, counter: &AtomicU64) ->
     Ok(total)
 }
 
+/// Why an upload stopped before its end: the client's data connection, or the
+/// store -- a full disk must not be reported as a network fault.
+enum UploadError {
+    Data(std::io::Error),
+    Store(StoreError),
+}
+
 /// An upload: the data connection's bytes to the store.
-async fn receive_sink(r: &mut TcpStream, sink: &mut Sink, counter: &AtomicU64) -> std::io::Result<u64> {
+async fn receive_sink(r: &mut TcpStream, sink: &mut Sink, counter: &AtomicU64) -> Result<u64, UploadError> {
     let stalled = || std::io::Error::new(std::io::ErrorKind::TimedOut, "data connection stalled");
     let mut buf = vec![0u8; 32 * 1024];
     let mut total = 0u64;
     loop {
-        let n = tokio::time::timeout(DATA_STALL_TIMEOUT, r.read(&mut buf)).await.map_err(|_| stalled())??;
+        let n = tokio::time::timeout(DATA_STALL_TIMEOUT, r.read(&mut buf))
+            .await
+            .unwrap_or_else(|_| Err(stalled()))
+            .map_err(UploadError::Data)?;
         if n == 0 {
             break;
         }
         // To a file or the master's channel, never a slow client: one
         // deadline for the chunk is right here.
-        tokio::time::timeout(DATA_STALL_TIMEOUT, sink.write_all(&buf[..n])).await.map_err(|_| stalled())??;
+        tokio::time::timeout(DATA_STALL_TIMEOUT, sink.write_all(&buf[..n]))
+            .await
+            .unwrap_or_else(|_| Err(StoreError::Io("writing the file timed out".into())))
+            .map_err(UploadError::Store)?;
         total += n as u64;
         counter.store(total, Ordering::Relaxed);
     }
@@ -1229,7 +1246,7 @@ async fn receive_sink(r: &mut TcpStream, sink: &mut Sink, counter: &AtomicU64) -
 }
 
 /// One transfer, from opening the data connection to the final reply.
-async fn run_job(
+pub(super) async fn run_job(
     plan: DataPlan,
     peer_ip: IpAddr,
     job: Job,
@@ -1287,8 +1304,12 @@ async fn run_job(
                         Done { code, text, log: Some(format!("{what}: not saved ({e:?})")) }
                     }
                 },
-                // `upload` drops here, taking a Replace upload's temp file.
-                Err(e) => Done {
+                // `upload` drops here, taking an unfinished file with it.
+                Err(UploadError::Store(e)) => {
+                    let (code, text) = e.reply();
+                    Done { code, text, log: Some(format!("{what}: not saved ({e:?})")) }
+                }
+                Err(UploadError::Data(e)) => Done {
                     code: 426,
                     text: "Transfer interrupted.".into(),
                     log: Some(format!("{what}: interrupted ({e})")),

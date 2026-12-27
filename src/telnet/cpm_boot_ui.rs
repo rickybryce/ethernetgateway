@@ -12,15 +12,16 @@
 //! * **One session per image.** A booted guest owns whole drives and writes
 //!   raw sectors, so the per-file claim that keeps two CP/M sessions from
 //!   interleaving records has nothing to grip. A second session is refused.
-//! * **Read-only unless asked, and then everywhere.** The guest can write
-//!   anywhere inside an image, and nothing above it interprets the format well
-//!   enough to notice a mistake. Protection is the default; writing is a
-//!   decision — one decision, covering every disk in the machine, because that
-//!   is what a machine with the write-protect tabs off is. The mounted disks
-//!   were once excluded from it on the strength of `Mount::read_only`, which
-//!   is our BDOS's opinion of a format a booted guest never asks us about; see
-//!   `plan_boot_disks`. What still refuses a write is the host refusing the
-//!   file.
+//! * **Writable unless turned off, and one answer for every disk.** The guest
+//!   can write anywhere inside an image, and nothing above it interprets the
+//!   format well enough to notice a mistake; but an operating system that
+//!   cannot save loses the user's work silently, which is worse. So
+//!   `cpm_boot_writable` is on by default, and covers every disk in the
+//!   machine, because that is what a machine with the write-protect tabs off
+//!   is. The mounted disks were once excluded from it on the strength of
+//!   `Mount::read_only`, which is our BDOS's opinion of a format a booted guest
+//!   never asks us about; see `plan_boot_disks`. What still refuses a write is
+//!   the host refusing the file.
 //! * **No instruction ceiling.** `cpm_emu_max_minstr` bounds one transient
 //!   program in the emulator and hands the user back their `A>`. A booted
 //!   operating system *is* the session, and running indefinitely at its own
@@ -34,8 +35,9 @@
 
 use super::*;
 use crate::cpm::boot_machine::{BootMachine, ModemAttach};
-use crate::telnet::cpm_emu::{cpm_peer_register, idle_nap, poll_once};
+use crate::telnet::cpm_emu::{cpm_peer_register, idle_nap, poll_once, EscPair};
 use crate::telnet::cpm_modem::CpmModem;
+use crate::telnet::gateway::EscStep;
 use iz80::Cpu;
 
 /// How a booted session names itself in the web UI's screen list.
@@ -492,8 +494,11 @@ fn gap_warning<T>(disks: &[Option<T>]) -> Option<String> {
 /// DISK11's console is its VDM-1, so the wire shows nothing.  The third row is
 /// the one that matters here: for CP/M 1.x the rubout *is* the editing key
 /// and BS prints a literal `^H`, so translating breaks something that already
-/// worked.  Hence `cpm_boot_backspace`, and hence the boot picker asking
-/// again per disk.
+/// worked.  Hence `cpm_boot_backspace`.
+///
+/// A Commodore's back-arrow (`0x5F`) is handed over as ESC.  It is that
+/// keyboard's ESC everywhere else in the gateway, the emulator included, and
+/// the pump already counts it as one towards leaving.
 fn boot_key_for_guest(byte: u8, is_petscii: bool, erase: bool) -> u8 {
     // Whichever byte this session's guest edits with.
     let del = if erase { 0x08 } else { 0x7F };
@@ -504,6 +509,7 @@ fn boot_key_for_guest(byte: u8, is_petscii: bool, erase: bool) -> u8 {
         // give a C64 no editing key at all rather than the disk's own one.
         0x7F => del,
         0x14 if is_petscii => del,
+        b if is_esc_key(b, is_petscii) => 0x1B,
         // The guest is an ASCII machine, so a Commodore's letters are folded on
         // the way in as its output is folded on the way out.
         b if is_petscii => petscii_to_ascii_byte(b),
@@ -645,6 +651,11 @@ fn saving_path(path: &std::path::Path) -> std::path::PathBuf {
 }
 
 async fn save_image_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    // The file itself, not a link to it.  `rename` replaces a symlink rather
+    // than following it, so an image linked in from another disk kept its old
+    // contents there and became a separate copy in the images folder.
+    let real = tokio::fs::canonicalize(path).await;
+    let path = real.as_deref().unwrap_or(path);
     // `rename` needs write permission on the *directory*, not on the file — so
     // unlike the plain write this replaced, it would happily replace an image
     // the operator had chmod'd read-only, and leave the new file writable into
@@ -913,18 +924,30 @@ impl TelnetSession {
             .await?;
             self.send_line(&format!("  {}", self.dim("only one session can have it at"))).await?;
             self.send_line(&format!("  {}", self.dim("a time."))).await?;
-            self.send_line("").await?;
-            return Ok(());
+            return self.cpm_boot_pause().await;
         };
 
         let bytes = match tokio::fs::read(image).await {
             Ok(b) => b,
             Err(e) => {
+                drop(claim);
                 self.send_line(&format!("  {}", self.red(&format!("Cannot read image: {e}"))))
                     .await?;
-                return Ok(());
+                return self.cpm_boot_pause().await;
             }
         };
+
+        // A disk the lists withhold boots because it was named, and is likely
+        // to go quiet, so the way out is said before it starts.
+        // Off the runtime, because the test reads the disk and starts it.
+        let tried = image.to_path_buf();
+        let known = tokio::task::spawn_blocking(move || crate::cpm::boot::image_can_boot(&tried)).await;
+        if matches!(known, Ok(false)) {
+            self.send_line("").await?;
+            self.send_line(&format!("  {}", self.amber("WARNING: this disk is not known to")))
+                .await?;
+            self.send_line(&format!("  {}", self.amber("boot here, and may show nothing."))).await?;
+        }
 
         let mut machine = BootMachine::new();
         // Be the machine the operator chose, before anything else touches this
@@ -968,8 +991,9 @@ impl TelnetSession {
         let mut disks: Vec<Option<BootDisk>> = (0..MAX_BOOT_UNITS).map(|_| None).collect();
         let mut remounts = RemountOnDrop { base: self.cpmmount_base(), taken: Vec::new() };
         if let Err(e) = machine.insert(0, bytes, !writable) {
+            drop(claim);
             self.send_line(&format!("  {}", self.red(&e))).await?;
-            return Ok(());
+            return self.cpm_boot_pause().await;
         }
         disks[0] = Some(BootDisk {
             path: image.to_path_buf(),
@@ -997,9 +1021,10 @@ impl TelnetSession {
         {
             Ok(n) => n,
             Err(why) => {
+                drop(remounts);
+                drop(disks);
                 self.send_line(&format!("  {}", self.red(&why))).await?;
-                self.send_line("").await?;
-                return Ok(());
+                return self.cpm_boot_pause().await;
             }
         };
         // Hold every drive we took for as long as the guest runs.  Without
@@ -1094,9 +1119,12 @@ impl TelnetSession {
         let cpu_setting = config::get_config().cpm_cpu.clone();
         let mut cpu = BootMachine::new_cpu_for(&cpu_setting);
         if let Err(e) = machine.boot(&mut cpu, 0) {
+            // Everything goes back before the wait, in the order it would drop.
+            drop(busy);
+            drop(remounts);
+            drop(disks);
             self.send_line(&format!("  {}", self.red(&e.to_string()))).await?;
-            self.send_line("").await?;
-            return Ok(());
+            return self.cpm_boot_pause().await;
         }
 
         let name = image.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
@@ -1315,11 +1343,15 @@ impl TelnetSession {
             }
         }
 
-        // Release the drives before the mounts go back: `mount_image` refuses a
-        // drive that is in use, and this session is the one holding them.  The
-        // remount itself happens when `remounts` drops, a few lines later, so
-        // that it also covers the paths that never reach here.
+        // Everything goes back now, before the wait for a key below: the guest
+        // has gone and its disks are saved, so an operator who walks away from
+        // that prompt must not keep other sessions off them.  The order is the
+        // one the declarations above explain -- busy marks, then the mounts,
+        // then the image claims -- and the drops still cover the paths that
+        // never reach here.
         drop(busy);
+        drop(remounts);
+        drop(disks);
 
         self.send_line("").await?;
         self.send_line(&format!("  {}", self.dim("Returned to the gateway."))).await?;
@@ -1334,18 +1366,26 @@ impl TelnetSession {
         // connection still reaches the idle timeout.
         if !self.held_print_notices.is_empty() {
             self.show_held_print_notices().await?;
-            self.send_line("").await?;
-            self.send("  Press any key to continue.").await?;
-            self.flush().await?;
-            self.drain_input().await;
-            if self.idle_timeout.is_zero() {
-                self.wait_for_key().await?;
-            } else if let Ok(r) = tokio::time::timeout(self.idle_timeout, self.wait_for_key()).await {
-                r?;
-            }
+            self.cpm_boot_pause().await?;
         }
         self.send_line("").await?;
         result
+    }
+
+    /// Hold what was just said until a key is pressed, because the main menu
+    /// clears the screen the moment a boot session returns.  Bounded by the
+    /// idle timeout, so an abandoned connection still ends.
+    async fn cpm_boot_pause(&mut self) -> Result<(), std::io::Error> {
+        self.send_line("").await?;
+        self.send("  Press any key to continue.").await?;
+        self.flush().await?;
+        self.drain_input().await;
+        if self.idle_timeout.is_zero() {
+            self.wait_for_key().await?;
+        } else if let Ok(r) = tokio::time::timeout(self.idle_timeout, self.wait_for_key()).await {
+            r?;
+        }
+        self.send_line("").await
     }
 
     /// Drive the booted guest, and close its print job however the visit ends.
@@ -1403,9 +1443,20 @@ impl TelnetSession {
                 screen,
             )
             .await;
-        // Whatever the guest left on the platen is still a print.  The file is
-        // written before anything here can fail, so a hung-up session loses the
-        // notice and keeps the document.
+        // Whatever the guest left on the platen is still a print, including
+        // what it sent since the last seam: every way out of the loop comes
+        // before that seam collects the printer's bytes.
+        let last = machine.take_print();
+        if !last.is_empty() {
+            let job = spool.get_or_insert_with(|| {
+                crate::cpm::printer::SpoolJob::with_auto_lf(print_auto_lf)
+            });
+            for b in last {
+                job.push(b);
+            }
+        }
+        // The file is written before anything here can fail, so a hung-up
+        // session loses the notice and keeps the document.
         let _ = self.cpm_boot_spool_close(&mut spool, print_format, &transfer_dir).await;
         let secs = pace_started.elapsed().as_secs_f64();
         let cycles = cpu.cycle_count().saturating_sub(pace_cycles);
@@ -1476,15 +1527,15 @@ impl TelnetSession {
             glog!("CP/M boot: holding the guest to {:.2} MHz", g.mhz());
         }
         let mut executed: u64 = 0;
-        let mut esc_run = 0u8;
+        let mut esc = EscPair::default();
         let is_petscii = self.terminal_type == TerminalType::Petscii;
         // Consecutive key-poll seams at which the guest did nothing we could
         // see, and the activity marks used to decide that.
         let mut idle_seams: u32 = 0;
         let mut disk_before = machine.disk_accesses();
-        // Set when the guest printed since the last key-poll seam.  Checked
-        // there rather than where it is set, because output arrives one byte at
-        // a time and pacing is decided once per seam.
+        // Set when the guest wrote to its console or its printer since the last
+        // key-poll seam.  Checked there rather than where it is set, because
+        // output arrives one byte at a time and pacing is decided once per seam.
         let mut printed = false;
         // When the user was last heard from.  A booted operating system has no
         // natural end — it sits at its prompt for ever, which is correct — so
@@ -1551,9 +1602,11 @@ impl TelnetSession {
                     &mut keys_full_since,
                     tokio::time::Instant::now(),
                 );
+                let mut wire_empty = false;
                 while keys < budget {
                     let Some(read) = poll_once(self.session_read_byte()) else {
-                        break; // nothing waiting right now
+                        wire_empty = true; // nothing waiting right now
+                        break;
                     };
                     let Some(b) = read? else {
                         return Ok(()); // disconnected
@@ -1563,16 +1616,22 @@ impl TelnetSession {
                     // emulator uses. A single ESC is passed through, because
                     // plenty of guest software wants it.  `is_esc_key` rather
                     // than a bare 0x1B, so a Commodore's own escape gets a user
-                    // out too.
-                    if is_esc_key(b, is_petscii) {
-                        esc_run += 1;
-                        if esc_run >= 2 {
-                            return Ok(());
-                        }
-                    } else {
-                        esc_run = 0;
+                    // out too.  An arrow key starts with ESC and is not a
+                    // second press of it -- see `EscPair`.
+                    match esc.key(b, is_petscii, tokio::time::Instant::now()) {
+                        EscStep::Leave => return Ok(()),
+                        EscStep::Hold => continue,
+                        EscStep::Release => machine.send_key(0x1B),
+                        EscStep::Pass => {}
                     }
                     machine.send_key(boot_key_for_guest(b, is_petscii, erase));
+                }
+                // Only once everything typed has been read, or the rest of a
+                // key still waiting behind a slow write would come too late.
+                if wire_empty
+                    && esc.time_left(tokio::time::Instant::now()).is_some_and(|left| left.is_zero())
+                {
+                    return Ok(());
                 }
                 if keys > 0 {
                     last_key = tokio::time::Instant::now();
@@ -1655,6 +1714,7 @@ impl TelnetSession {
                 // modern machine, not onto a Commodore's screen.
                 let printed_bytes = machine.take_print();
                 if !printed_bytes.is_empty() {
+                    printed = true; // a long report is not an abandoned session
                     let job = spool.get_or_insert_with(|| {
                         crate::cpm::printer::SpoolJob::with_auto_lf(print_auto_lf)
                     });
@@ -1836,6 +1896,220 @@ mod tests {
         registry::clear_all();
     }
 
+    /// One whole visit to a booted disk, driven as a caller drives it.
+    ///
+    /// `image` is written as `boot.dsk` and booted with the printer on; `typist`
+    /// plays the user, and is dropped when the visit ends.  Returns what the
+    /// caller saw, the printed documents, and how long the visit took.
+    fn visit<F>(
+        name: &str,
+        image: &[u8],
+        idle: std::time::Duration,
+        prepare: impl FnOnce(&std::path::Path),
+        typist: F,
+    ) -> (String, String, std::time::Duration)
+    where
+        F: AsyncFnOnce(&mut tokio::io::WriteHalf<tokio::io::DuplexStream>),
+    {
+        use tokio::io::AsyncReadExt;
+        let _cfg = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _g = crate::cpm::image::registry::tests_lock();
+        crate::cpm::image::registry::tests_reset();
+        let dir = std::env::temp_dir().join(format!("egw_boot_visit_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("CPM").join(crate::cpm::image::IMAGES_DIR)).unwrap();
+        let transfer_dir = dir.to_string_lossy().to_string();
+        let saved = crate::config::swap_config_for_test(Some(crate::config::Config {
+            transfer_dir: transfer_dir.clone(),
+            cpm_emu_uart: "off".to_string(),
+            ..Default::default()
+        }));
+        let base = crate::cpm::layout::cpm_dir(&transfer_dir);
+        let path = crate::cpm::image::images_dir(&base).join("boot.dsk");
+        std::fs::write(&path, image).unwrap();
+        prepare(&base);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (seen, took) = rt.block_on(async {
+            let (mut session, peer) =
+                crate::telnet::tests::make_test_session_with_peer(TerminalType::Ansi);
+            session.idle_timeout = idle;
+            let (mut rd, mut wr) = tokio::io::split(peer);
+            let collector = tokio::spawn(async move {
+                let mut out = Vec::new();
+                let _ = rd.read_to_end(&mut out).await;
+                String::from_utf8_lossy(&out).into_owned()
+            });
+            let started = std::time::Instant::now();
+            let took = {
+                let user = async {
+                    typist(&mut wr).await;
+                    std::future::pending::<()>().await
+                };
+                let visit = tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    session.cpm_boot_session(&path, true, true),
+                );
+                tokio::select! {
+                    r = visit => r.expect("the visit never ended").expect("the visit failed"),
+                    _ = user => unreachable!(),
+                }
+                started.elapsed()
+            };
+            drop(session);
+            drop(wr);
+            (collector.await.unwrap(), took)
+        });
+        let mut printed = String::new();
+        if let Ok(rd) = std::fs::read_dir(dir.join(crate::cpm::printer::SPOOL_DIR)) {
+            for e in rd.flatten() {
+                printed.push_str(&std::fs::read_to_string(e.path()).unwrap_or_default());
+            }
+        }
+        crate::config::swap_config_for_test(saved);
+        crate::cpm::image::registry::tests_reset();
+        let _ = std::fs::remove_dir_all(&dir);
+        (seen, printed, took)
+    }
+
+    /// Type `bytes`.  An error is the visit having ended, which its own test
+    /// judges.
+    async fn send(w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, bytes: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let _ = w.write_all(bytes).await;
+    }
+
+    /// Press the space bar until the visit ends.
+    async fn any_key(w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>) {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            send(w, b" ").await;
+        }
+    }
+
+    /// `LXI SP` and a jump to itself: a guest that runs and does nothing.
+    const SPIN: &[u8] = &[0x31, 0x00, 0xDF, 0xC3, 0x03, 0x00];
+
+    /// Prints `HELLO` on the Altair line printer (port 03h), then spins.
+    const HELLO: &[u8] = &[
+        0x31, 0x00, 0xDF, 0x3E, b'H', 0xD3, 0x03, 0x3E, b'E', 0xD3, 0x03, 0x3E, b'L', 0xD3, 0x03,
+        0x3E, b'L', 0xD3, 0x03, 0x3E, b'O', 0xD3, 0x03, 0xC3, 0x17, 0x00,
+    ];
+
+    /// What the guest printed since the last seam is in the document.  The two
+    /// ESCs are waiting before it starts, so the visit ends at the very first
+    /// seam, ahead of the point where the pump collects the printer's bytes.
+    #[test]
+    fn test_the_last_bytes_printed_are_not_lost_on_leaving() {
+        let image = crate::cpm::boot::tests::image_running(HELLO);
+        let (seen, printed, _) =
+            visit("tail", &image, std::time::Duration::ZERO, |_| {}, async |w| {
+                // The third byte settles the pair at once.
+                send(w, b"\x1b\x1b ").await;
+                any_key(w).await;
+            });
+        assert!(printed.contains("HELLO"), "the document lost its end: {printed:?}\n{seen}");
+    }
+
+    /// A guest that prints and does nothing else is not an idle session.  It
+    /// prints a character about every 16,000 instructions; the idle timeout is
+    /// one second and the user leaves after four.
+    #[test]
+    fn test_printing_holds_off_the_idle_timeout() {
+        let program = [
+            0x31, 0x00, 0xDF, // LXI SP,DF00
+            0x3E, b'A', 0xD3, 0x03, // MVI A,'A' / OUT 3
+            0x01, 0x00, 0x10, // LXI B,1000h
+            0x0B, 0x78, 0xB1, 0xC2, 0x0A, 0x00, // DCX B / MOV A,B / ORA C / JNZ 000A
+            0xC3, 0x03, 0x00, // JMP 0003
+        ];
+        let image = crate::cpm::boot::tests::image_running(&program);
+        let (seen, printed, took) =
+            visit("idle", &image, std::time::Duration::from_secs(1), |_| {}, async |w| {
+                tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+                send(w, b"\x1b\x1b").await;
+                any_key(w).await;
+            });
+        assert!(printed.contains("AAA"), "the guest never printed: {seen}");
+        assert!(took >= std::time::Duration::from_millis(3900), "cut off after {took:?} while printing");
+    }
+
+    /// ESC and then an arrow key stays in the guest; ESC twice still leaves.
+    #[test]
+    fn test_an_arrow_key_after_esc_does_not_end_the_boot() {
+        let image = crate::cpm::boot::tests::image_running(SPIN);
+        let (_, _, took) = visit("arrow", &image, std::time::Duration::ZERO, |_| {}, async |w| {
+            send(w, b"\x1b").await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            send(w, b"\x1b[A").await;
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            send(w, b"\x1b\x1b").await;
+        });
+        assert!(took >= std::time::Duration::from_millis(1900), "the arrow key ended the visit after {took:?}");
+    }
+
+    /// A disk with no boot program, booted because it was named: the warning
+    /// and the reason are held on the screen, and a key goes back to the menu.
+    #[test]
+    fn test_a_named_disk_that_cannot_start_says_so_and_waits() {
+        let blank = vec![0u8; crate::cpm::boot::tests::bootable_image().len()];
+        let (seen, _, _) = visit("dud", &blank, std::time::Duration::ZERO, |_| {}, any_key);
+        assert!(seen.contains("not known to"), "no warning: {seen}");
+        assert!(seen.contains("no boot sector"), "no reason: {seen}");
+        assert!(seen.contains("Press any key"), "the menu would clear it unread: {seen}");
+    }
+
+    /// The drives come back when the guest has gone, not when somebody presses
+    /// a key at the printout notice.
+    #[test]
+    fn test_lent_drives_come_back_before_the_wait_for_a_key() {
+        use crate::cpm::image::registry;
+        let image = crate::cpm::boot::tests::image_running(HELLO);
+        let back = std::cell::Cell::new(false);
+        let mount = |base: &std::path::Path| {
+            let blank =
+                crate::cpm::image::format::by_token("altair8").unwrap().blank_image().unwrap();
+            std::fs::write(crate::cpm::image::images_dir(base).join("altair8_b.dsk"), blank).unwrap();
+            crate::cpm::image::mount_image(base, 1, "altair8_b.dsk").expect("mounted on B:");
+        };
+        visit("lent", &image, std::time::Duration::ZERO, mount, async |w| {
+            for _ in 0..200 {
+                if registry::is_lent(1) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(registry::is_lent(1), "the boot never borrowed the drive");
+            send(w, b"\x1b\x1b").await;
+            for _ in 0..500 {
+                if !registry::is_lent(1) && registry::get(1).is_some() {
+                    back.set(true);
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            any_key(w).await;
+        });
+        assert!(back.get(), "the drive was still lent while the notice waited for a key");
+    }
+
+    /// A linked image is saved into the file it links to.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_saving_a_linked_image_writes_the_real_file() {
+        let dir = std::env::temp_dir().join(format!("egw_boot_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("elsewhere")).unwrap();
+        let real = dir.join("elsewhere").join("work.dsk");
+        let link = dir.join("work.dsk");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        save_image_atomically(&link, b"new").await.unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"new", "the real file kept its old contents");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link was replaced");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// **A full console queue holds the client back, until the guest is
     /// plainly not reading.**  Past 4 KB a paste used to be dropped; now the
     /// pump stops reading while the queue is full -- but not for ever, or a
@@ -1901,11 +2175,13 @@ mod tests {
         let session = body("cpm_boot_session");
         let back = session.find("Returned to the gateway.").expect("the parting line");
         let show = session.find("self.show_held_print_notices()").expect("the notices are never shown");
-        let drain = show + session[show..].find("self.drain_input()").expect("stale input is not drained");
-        let key = show + session[show..].find("self.wait_for_key()").expect("no key is waited for");
-        assert!(back < show && show < drain && drain < key, "parting line, notices, drain, then a key");
+        assert!(session[show..].contains("self.cpm_boot_pause()"), "no key is waited for");
+        let pause = body("cpm_boot_pause");
+        let drain = pause.find("self.drain_input()").expect("stale input is not drained");
+        let key = pause.find("self.wait_for_key()").expect("no key is waited for");
+        assert!(back < show && drain < key, "parting line, notices, drain, then a key");
         assert!(
-            session[drain..].contains("tokio::time::timeout(self.idle_timeout, self.wait_for_key())"),
+            pause[drain..].contains("tokio::time::timeout(self.idle_timeout, self.wait_for_key())"),
             "the keypress is not bounded by the idle timeout"
         );
         assert!(
@@ -2146,6 +2422,8 @@ mod tests {
     fn test_the_rest_of_the_key_path_is_untouched() {
         for erase in [true, false] {
             assert_eq!(boot_key_for_guest(0x14, false, erase), 0x14, "^T from ASCII");
+            assert_eq!(boot_key_for_guest(0x5F, true, erase), 0x1B, "a Commodore's back-arrow is its ESC");
+            assert_eq!(boot_key_for_guest(0x5F, false, erase), 0x5F, "an underscore from ASCII");
             assert_eq!(boot_key_for_guest(b'A', true, erase), b'a', "PETSCII upper bank");
             assert_eq!(boot_key_for_guest(0xC1, true, erase), b'A', "PETSCII shifted-upper");
             for b in [b'A', b'z', b'7', 0x1B, 0x0D, 0x03] {
