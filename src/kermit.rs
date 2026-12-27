@@ -970,10 +970,12 @@ fn is_transfer_packet(kind: u8) -> bool {
 
 /// The block check of a packet whose data and check are `len` bytes: `chkt`,
 /// or the finished upload's own for a late packet of it.  One too short for
-/// that is read as `chkt`.
+/// that is read as `chkt`.  A sender giving up on the upload sends its E in
+/// that check too, but an E can also be a command's, so [`read_packet`] tries
+/// both.
 fn check_type_for(kind: u8, len: usize, chkt: u8, state: &ReadState) -> u8 {
     match state.late_chkt {
-        Some(late) if is_transfer_packet(kind) && len >= check_size(late) => late,
+        Some(late) if (is_transfer_packet(kind) || kind == TYPE_ERROR) && len >= check_size(late) => late,
         _ => chkt,
     }
 }
@@ -990,6 +992,7 @@ async fn read_packet_after_mark(
     state: &mut ReadState,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<Packet, String> {
+    let asked = chkt;
     // 2. LEN
     let len_byte = read_byte_with_deadline(reader, is_tcp, state, deadline).await?;
     let mut header_input: Vec<u8> = Vec::with_capacity(8);
@@ -1115,7 +1118,17 @@ async fn read_packet_after_mark(
     // 5. Verify CHECK over header_input ++ payload.
     let mut check_input: Vec<u8> = header_input.clone();
     check_input.extend_from_slice(&payload);
-    if let Err(e) = verify_check(chkt, &check_input, &check_bytes) {
+    let mut checked = verify_check(chkt, &check_input, &check_bytes);
+    if checked.is_err() && kind == TYPE_ERROR && chkt != asked {
+        // Not the upload's E: the same bytes, divided as `asked` has it.
+        let mut body = [&payload[..], &check_bytes[..]].concat();
+        let check = body.split_off(body.len() - check_size(asked));
+        if verify_check(asked, &[&header_input[..], &body[..]].concat(), &check).is_ok() {
+            payload = body;
+            checked = Ok(());
+        }
+    }
+    if let Err(e) = checked {
         if verbose {
             // Hex-dump the whole packet (header bytes + payload + check
             // bytes) so vintage-Kermit interop debugging can compare
@@ -1417,7 +1430,7 @@ pub(crate) fn parse_send_init_payload(data: &[u8]) -> Capabilities {
     }
     if data.len() > idx {
         c.chkt = data[idx];
-        if !matches!(c.chkt, b'1' | b'2' | b'3') {
+        if !matches!(c.chkt, b'1'..=b'3') {
             c.chkt = b'1';
         }
         idx += 1;
@@ -5855,12 +5868,15 @@ async fn kermit_server_dispatch(
         let next = match kind {
             TYPE_HOST => server.refuse_host_command(pkt.seq).await?,
             TYPE_INIT => server.reinit(pkt.seq).await?,
-            // Its answer to a refused upload.
-            TYPE_ERROR if upload.as_ref().is_some_and(|u| u.refused.is_some()) => Next::Idle,
+            // The sender giving up on the upload, not on the session.
+            TYPE_ERROR if upload.is_some() => Next::Idle,
             TYPE_ERROR => server.peer_error(&pkt),
             // Our last reply to the upload was lost and the sender is
             // repeating its packet: answer again, and go on serving.
-            _ if is_transfer_packet(kind) && let Some(u) = &upload => server.late(&pkt, u).await?,
+            _ if is_transfer_packet(kind) && upload.is_some() => match &upload {
+                Some(u) => server.late(&pkt, u).await?,
+                None => Next::Idle,
+            },
             TYPE_EOT => server.end_of_session(pkt.seq).await?,
             TYPE_GENERIC => server.generic(&pkt).await?,
             TYPE_SEND_INIT => {
@@ -9517,7 +9533,7 @@ mod tests {
             // always sets — proves the payload is a real Send-Init,
             // not just empty bytes.
             assert!(parsed.maxl >= MIN_PACKET_LEN as u16);
-            assert!(matches!(parsed.chkt, b'1' | b'2' | b'3'));
+            assert!(matches!(parsed.chkt, b'1'..=b'3'));
             // Now send B to close the session cleanly.
             w.write_all(&wire_packet(TYPE_EOT, 1, &[])).await.unwrap();
             let close = read_server_packet(r).await;
@@ -16434,11 +16450,16 @@ mod tests {
         kind: u8,
         why: &str,
     ) {
-        w.write_all(&build_packet(kind, 2, b"x", b'3', 0, 0, CR)).await.unwrap();
-        let again = read_reply_with_check(r, b'3').await;
-        assert_eq!((again.kind, again.seq), (TYPE_ERROR, 2));
-        assert!(String::from_utf8_lossy(&again.payload).contains(why));
-        w.write_all(&wire_packet(TYPE_ERROR, 2, b"giving up")).await.unwrap();
+        for _ in 0..2 {
+            w.write_all(&build_packet(kind, 2, b"x", b'3', 0, 0, CR)).await.unwrap();
+            // The very next packet: nothing answers the Errors below.
+            let again = read_reply_with_check(r, b'3').await;
+            assert_eq!((again.kind, again.seq), (TYPE_ERROR, 2));
+            assert!(String::from_utf8_lossy(&again.payload).contains(why));
+            for chkt in *b"31" {
+                w.write_all(&build_packet(TYPE_ERROR, 2, b"giving up", chkt, 0, 0, CR)).await.unwrap();
+            }
+        }
         kermit_client_version(r, w, false, false, false).await.expect("the refusal ended the session");
         kermit_client_finish(r, w, false, false, false).await.unwrap();
     }
@@ -16642,6 +16663,8 @@ mod tests {
                 w.write_all(&build_packet(TYPE_EOT, 5, &[], b'3', 0, 0, CR)).await.unwrap();
                 let reply = read_reply_with_check(r, b'3').await;
                 assert_eq!((reply.kind, reply.seq), (TYPE_ACK, 5));
+                // Giving up on the B is not answered, and ends nothing.
+                w.write_all(&build_packet(TYPE_ERROR, 5, b"no answer", b'3', 0, 0, CR)).await.unwrap();
             }
             kermit_client_version(r, w, false, false, false).await.expect("still serving");
             kermit_client_finish(r, w, false, false, false).await.unwrap();

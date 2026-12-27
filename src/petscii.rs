@@ -341,7 +341,7 @@ impl AnsiToPetscii {
                     out.push(HOME);
                 }
             }
-            b'A' | b'B' | b'C' | b'D' => {
+            b'A'..=b'D' => {
                 // Cursor movement.  The parameter is a repeat count that
                 // defaults to 1, and PETSCII expresses a repeat by repeating
                 // the byte.  Capped so a host asking for 9999 rows of movement

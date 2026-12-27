@@ -410,7 +410,7 @@ pub(in crate::telnet) fn filter_gateway_output(
     }
     // `ESC ] <0|1|2> ;` — the window-title codes, and the only ones dropped.
     fn is_title(held: &[u8]) -> bool {
-        held.len() >= 4 && matches!(held[2], b'0' | b'1' | b'2') && held[3] == b';'
+        held.len() >= 4 && matches!(held[2], b'0'..=b'2') && held[3] == b';'
     }
     for &b in input {
         match st.state {
