@@ -31,11 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   sides agree, and resume only when the sender asks.
 - **Kermit server:** an upload that cannot be saved is reported to the sender,
   not acknowledged, and uploads are refused when the disk is nearly full; the
-  session goes on after either. A lost reply to the end of an upload no longer
-  ends the session. A
-  damaged command is asked for again; it ended the session. The CP/M folders
-  and files being uploaded by FTP cannot be renamed or removed. An always-on
-  serial port keeps the `remote cd` folder after a failed transfer.
+  session goes on after either, and when the sender gives up on an upload. A
+  lost reply to the end of an upload no longer ends the session. A damaged
+  command is asked for again; it ended the session. The CP/M folders and files
+  being uploaded by FTP cannot be renamed or removed. An always-on serial port
+  keeps the `remote cd` folder after a failed transfer.
 - **FTP:** a single passive port works again after a refused transfer; a slow
   download through a relay is not cut off; a folder in use cannot be moved; a
   full disk is reported as one; a failed unique-name upload (STOU) removes its
@@ -63,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   again. A dialup number typed with a leading `#` works.
 - **EGT8080 / EGT80:** digits are accepted in a filename at the transfer
   prompt.
+- Security: `zbus` (RUSTSEC-2026-0724) is gone. `rfd` 0.18, which opens the
+  desktop console's file dialogs, uses the system's `libdbus` instead, or
+  `zenity` where there is none.
+- `russh` 0.66.2.
 
 ## [1.1.3] - 2026-12-20
 
