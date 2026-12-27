@@ -16707,6 +16707,8 @@ mod tests {
             .unwrap();
     }
 
+    /// Each caller prints its own `skipping` line: the scan in `interop.rs`
+    /// checks that the function holding that call is `#[ignore]`d.
     #[cfg(unix)]
     fn ckermit_and_script_found() -> bool {
         for tool in ["kermit", "script"] {
@@ -16717,7 +16719,6 @@ mod tests {
                 .status()
                 .is_ok_and(|s| s.success());
             if !found {
-                crate::interop::skipping("ckermit and script on PATH");
                 return false;
             }
         }
@@ -16790,6 +16791,7 @@ mod tests {
     #[ignore]
     async fn test_ckermit_every_command_through_the_tcp_listener() {
         if !ckermit_and_script_found() {
+            crate::interop::skipping("ckermit and script on PATH");
             return;
         }
         let guard = server_drill::DrillGuard::acquire("ckermit").await;
@@ -16865,6 +16867,7 @@ mod tests {
     #[ignore]
     async fn test_ckermit_goes_on_after_a_refused_upload() {
         if !ckermit_and_script_found() {
+            crate::interop::skipping("ckermit and script on PATH");
             return;
         }
         let guard = server_drill::DrillGuard::acquire("ckrefuse").await;
@@ -16935,6 +16938,7 @@ mod tests {
     #[ignore]
     async fn test_ckermit_resend_resumes_a_partial_upload() {
         if !ckermit_and_script_found() {
+            crate::interop::skipping("ckermit and script on PATH");
             return;
         }
         let guard = server_drill::DrillGuard::acquire("ckresume").await;
