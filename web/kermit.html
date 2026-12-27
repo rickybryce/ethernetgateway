@@ -915,7 +915,7 @@
                         <tr>
                             <td><code>send &lt;file&gt;</code><br><span class="dim-text">aka <code>put</code></span></td>
                             <td>S</td>
-                            <td>Upload a file from your local system into the gateway's current effective directory (<code>transfer_dir</code> + any <code>cwd</code> you set this session). Wildcards and multi-file batches work — <code>send *.bas</code> sends every match in one S/B exchange. If a file cannot be saved, your client gets an E-packet with the reason instead of a success; an upload is refused at its start when the gateway's disk is more than 90% full.</td>
+                            <td>Upload a file from your local system into the gateway's current effective directory (<code>transfer_dir</code> + any <code>cwd</code> you set this session). Wildcards and multi-file batches work — <code>send *.bas</code> sends every match in one S/B exchange. If a file cannot be saved, your client gets an E-packet with the reason instead of a success; an upload is refused at its start when the gateway's disk is more than 90% full. The session goes on, so you can make room with <code>remote delete</code> and send it again.</td>
                         </tr>
                         <tr>
                             <td><code>get &lt;file&gt;</code></td>

@@ -2137,7 +2137,7 @@ impl TelnetSession {
         // modem to ring, and must not be closed for it.  BDOS 6 does because
         // it used to wait for the key, with the timeout running.
         let mut key_wait: Option<tokio::time::Instant> = None;
-        let mut csi_since: Option<tokio::time::Instant> = None;
+        let mut csi_since: Option<(tokio::time::Instant, usize)> = None;
         // Ring depth before this pass serviced the modem, so the pacing below can
         // tell "bytes arrived" from "bytes are sitting unread".
         let mut rx_before_service: usize = 0;
@@ -2236,26 +2236,30 @@ impl TelnetSession {
                                 // It waited for a key until 1.1.3, which stopped
                                 // every program that looks for one while doing
                                 // something else.
-                                0xFF if !ready => {
-                                    idle_poll = true;
-                                    looked_for_key = true;
-                                    cpm.bdos_return(0);
-                                }
-                                0xFF => match self
-                                    .cpmemu_conin(
-                                        &mut pending_input,
-                                        pair,
-                                        &mut ConinSpool::new(spool, print_format, transfer_dir),
-                                    )
-                                    .await?
-                                {
-                                    ConIn::Byte(b) => cpm.bdos_return(b),
-                                    ConIn::BreakOut => {
-                                        self.cpmemu_break_notice().await?;
-                                        return Ok(RunEnd::Broken);
+                                // Only what is buffered, never the wire: a
+                                // key sequence can prove to be no key when
+                                // its last bytes come (F5), and there may be
+                                // nothing behind it.
+                                0xFF => {
+                                    let key = if ready {
+                                        self.cpmemu_buffered_conin(&mut pending_input, pair).await?
+                                    } else {
+                                        None
+                                    };
+                                    match key {
+                                        Some(ConIn::Byte(b)) => cpm.bdos_return(b),
+                                        Some(ConIn::BreakOut) => {
+                                            self.cpmemu_break_notice().await?;
+                                            return Ok(RunEnd::Broken);
+                                        }
+                                        Some(ConIn::Disconnect) => return Ok(RunEnd::Gone),
+                                        None => {
+                                            idle_poll = true;
+                                            looked_for_key = true;
+                                            cpm.bdos_return(0);
+                                        }
                                     }
-                                    ConIn::Disconnect => return Ok(RunEnd::Gone),
-                                },
+                                }
                                 // Status: 0xFF if a key is buffered, else 0.
                                 0xFE => {
                                     idle_poll = !ready;
@@ -2696,6 +2700,46 @@ impl TelnetSession {
         Some(b)
     }
 
+    /// The next key among the bytes the out-of-band drain already read (while
+    /// the program was computing), or `None` when they hold none.  The drain
+    /// already escape-tracked them via the shared `pair`, so this does not --
+    /// it only translates.
+    ///
+    /// A key sequence is handed over whole or not at all, exactly as from the
+    /// wire: its tail may still be on the way, and is waited for 50 ms at a
+    /// time; one no CP/M program knows (F5, Home) is dropped whole.
+    async fn cpmemu_buffered_conin(
+        &mut self,
+        pending: &mut VecDeque<u8>,
+        pair: &mut EscPair,
+    ) -> Result<Option<ConIn>, std::io::Error> {
+        let is_petscii = self.terminal_type == TerminalType::Petscii;
+        if !is_petscii {
+            loop {
+                while !pair.is_held() && pending_csi(pending) == PendingCsi::Partial {
+                    let Some(b) = self.cpmemu_peek_byte().await? else { break };
+                    if self.cpmemu_buffer_key(b, pending, pair) {
+                        return Ok(Some(ConIn::BreakOut));
+                    }
+                }
+                let PendingCsi::Unknown(n) = pending_csi(pending) else { break };
+                pending.drain(..n);
+            }
+        }
+        let Some(code) = Self::cpmemu_pending_key(pending, is_petscii) else {
+            return Ok(None);
+        };
+        if self.trace_bytes {
+            glog!(
+                "cpmkey CONIN from-buffer {} (0x{:02X}) pending_left={}",
+                keyname(code),
+                code,
+                pending.len()
+            );
+        }
+        Ok(Some(ConIn::Byte(code)))
+    }
+
     /// Read one console byte for a running program, translating the client's
     /// keys into the ADM-3A codes the guest expects and detecting the
     /// double-`ESC` break-out.
@@ -2720,34 +2764,8 @@ impl TelnetSession {
     ) -> Result<ConIn, std::io::Error> {
         let is_petscii = self.terminal_type == TerminalType::Petscii;
         loop {
-            // Bytes the out-of-band drain already read (while the program was
-            // computing) are delivered first.  The drain already escape-tracked
-            // them via the shared `pair`, so don't retrack here -- just
-            // translate.  A key sequence is handed over whole or not at all,
-            // exactly as from the wire: its tail may still be on the way, and
-            // one no CP/M program knows (F5, Home) is dropped whole.
-            if !is_petscii {
-                while !pair.is_held() && pending_csi(pending) == PendingCsi::Partial {
-                    let Some(b) = self.cpmemu_peek_byte().await? else { break };
-                    if self.cpmemu_buffer_key(b, pending, pair) {
-                        return Ok(ConIn::BreakOut);
-                    }
-                }
-                if let PendingCsi::Unknown(n) = pending_csi(pending) {
-                    pending.drain(..n);
-                    continue;
-                }
-            }
-            if let Some(code) = Self::cpmemu_pending_key(pending, is_petscii) {
-                if self.trace_bytes {
-                    glog!(
-                        "cpmkey CONIN from-buffer {} (0x{:02X}) pending_left={}",
-                        keyname(code),
-                        code,
-                        pending.len()
-                    );
-                }
-                return Ok(ConIn::Byte(code));
+            if let Some(key) = self.cpmemu_buffered_conin(pending, pair).await? {
+                return Ok(key);
             }
             let b = if let Some(left) = pair.time_left(tokio::time::Instant::now()) {
                 // The second ESC of a pair is held: a key's next byte is right
@@ -2817,13 +2835,15 @@ impl TelnetSession {
     }
 
     /// Is a key waiting in the buffer?  What BDOS 6 and 11 and BIOS CONST
-    /// answer.  A key sequence counts once it is whole -- `since` is when its
-    /// first part was seen, and after 50 ms a lone ESC is a key -- and one no
-    /// CP/M program knows is dropped, or the program would be told of a key
-    /// and the read behind it would then wait.
+    /// answer.  A key sequence counts once it is whole, and one no CP/M
+    /// program knows is dropped, or the program would be told of a key and the
+    /// read behind it would then wait.  An unfinished one counts (a lone ESC is
+    /// a key) when nothing has been added to it for 50 ms: `since` is when it
+    /// last grew, and its length then.  Timed from its first byte, F5 on a
+    /// 300-baud line was reported half-way.
     fn cpmemu_key_ready(
         pending: &mut VecDeque<u8>,
-        since: &mut Option<tokio::time::Instant>,
+        since: &mut Option<(tokio::time::Instant, usize)>,
         is_petscii: bool,
     ) -> bool {
         if !is_petscii {
@@ -2834,8 +2854,13 @@ impl TelnetSession {
                         *since = None;
                     }
                     PendingCsi::Partial => {
-                        let since = since.get_or_insert_with(tokio::time::Instant::now);
-                        return since.elapsed() >= std::time::Duration::from_millis(50);
+                        let len = pending.len();
+                        let grew = match *since {
+                            Some((at, was)) if was == len => at,
+                            _ => tokio::time::Instant::now(),
+                        };
+                        *since = Some((grew, len));
+                        return grew.elapsed() >= std::time::Duration::from_millis(50);
                     }
                     PendingCsi::Deliver => break,
                 }
@@ -3469,10 +3494,33 @@ mod repl_tests {
         assert!(pending.is_empty());
         pending.push_back(0x1B);
         assert!(!TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false));
-        since = Some(tokio::time::Instant::now() - std::time::Duration::from_millis(60));
+        let earlier = tokio::time::Instant::now() - std::time::Duration::from_millis(60);
+        since = Some((earlier, 1));
         assert!(TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false), "a lone ESC never counts");
+        // Still arriving, on a slow line: not yet, however long ago it began.
+        pending.push_back(b'[');
+        assert!(!TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false), "half of F5 counted as a key");
         pending = b"a".iter().copied().collect();
         assert!(TelnetSession::cpmemu_key_ready(&mut pending, &mut since, false));
+    }
+
+    /// BDOS 6 never waits: F5 whose tail comes only as the key is fetched is
+    /// no key, and nothing is behind it.
+    #[tokio::test]
+    async fn test_a_polled_key_that_proves_to_be_none_does_not_wait() {
+        use tokio::io::AsyncWriteExt;
+        let (mut sess, mut peer) = make_test_session_with_peer(TerminalType::Ansi);
+        let mut pending: VecDeque<u8> = b"\x1b[15".iter().copied().collect();
+        peer.write_all(b"~").await.unwrap();
+        let key = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sess.cpmemu_buffered_conin(&mut pending, &mut EscPair::default()),
+        )
+        .await
+        .expect("it waited for another key")
+        .unwrap();
+        assert!(key.is_none(), "F5 was typed into the program");
+        assert!(pending.is_empty());
     }
 
     /// `^Z` in a BDOS 10 line shows as two columns and rubs out as two.

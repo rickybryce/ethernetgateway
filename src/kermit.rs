@@ -962,6 +962,22 @@ pub(crate) async fn read_packet(
     got
 }
 
+/// The packets only a transfer has.  One that reaches the idle server is a
+/// late one: the sender did not hear our last reply to its upload.
+fn is_transfer_packet(kind: u8) -> bool {
+    matches!(kind, TYPE_FILE | TYPE_ATTRIBUTE | TYPE_DATA | TYPE_EOF | TYPE_EOT)
+}
+
+/// The block check of a packet whose data and check are `len` bytes: `chkt`,
+/// or the finished upload's own for a late packet of it.  One too short for
+/// that is read as `chkt`.
+fn check_type_for(kind: u8, len: usize, chkt: u8, state: &ReadState) -> u8 {
+    match state.late_chkt {
+        Some(late) if is_transfer_packet(kind) && len >= check_size(late) => late,
+        _ => chkt,
+    }
+}
+
 /// The rest of [`read_packet`], from the byte after MARK.  Any error leaves
 /// the stream part-way through a packet -- the caller marks it.
 #[allow(clippy::too_many_arguments)]
@@ -1008,6 +1024,7 @@ async fn read_packet_after_mark(
         // HCHECK participates in the trailing CHECK trailer, per spec.
         header_input.push(hcheck);
         let extended_len = (unchar(lenx1) as usize) * 95 + unchar(lenx2) as usize;
+        chkt = check_type_for(kind, extended_len, chkt, state);
         let cklen = check_size(chkt);
         // extended_len covers DATA + CHECK only (per spec / C-Kermit
         // wire format) — everything after HCHECK.
@@ -1044,6 +1061,7 @@ async fn read_packet_after_mark(
         if kind == TYPE_SEND_INIT || kind == TYPE_INIT {
             chkt = b'1';
         }
+        chkt = check_type_for(kind, n - 2, chkt, state);
         let cklen = check_size(chkt);
         if n < 2 + cklen {
             // Drain enough bytes to log a useful hex dump — at least
@@ -3936,6 +3954,7 @@ pub(crate) async fn kermit_receive_in(
         },
         // The Upload menu checked the disk before it began.
         || false,
+        &mut None,
     )
     .await
     .err();
@@ -3956,7 +3975,7 @@ pub(crate) async fn kermit_receive_with_init_in(
     init_pkt: Option<Packet>,
     save_dir: &std::path::Path,
 ) -> Result<Vec<KermitReceive>, String> {
-    kermit_receive_committing(reader, writer, is_tcp, is_petscii, verbose, init_pkt, save_dir, |f| Ok(f.data.len()), || false)
+    kermit_receive_committing(reader, writer, is_tcp, is_petscii, verbose, init_pkt, save_dir, |f| Ok(f.data.len()), || false, &mut None)
         .await
 }
 
@@ -3977,6 +3996,9 @@ pub(crate) async fn kermit_receive_with_init_in(
 ///
 /// `disk_low` is asked at each file header; `true` refuses the file there,
 /// before the sender spends minutes on data that has nowhere to go.
+///
+/// `end` is set once the parameters are agreed, for the server, which goes on
+/// after the upload.
 #[allow(clippy::too_many_arguments)]
 async fn kermit_receive_committing(
     reader: &mut (impl AsyncRead + Unpin),
@@ -3988,6 +4010,7 @@ async fn kermit_receive_committing(
     save_dir: &std::path::Path,
     mut on_complete: impl FnMut(&mut KermitReceive) -> Result<usize, &'static str>,
     disk_low: fn() -> bool,
+    end: &mut Option<UploadEnd>,
 ) -> Result<Vec<KermitReceive>, String> {
     let cfg = config::get_config();
     let save_dir_str = save_dir.to_string_lossy().into_owned();
@@ -4033,6 +4056,7 @@ async fn kermit_receive_committing(
     }
     let peer_init = parse_send_init_payload(&s_pkt.payload);
     let session = intersect_capabilities(&our_caps, &peer_init);
+    *end = Some(UploadEnd { session: session.clone(), refused: None });
     let flavor = detect_flavor(&peer_init);
     // Honor peer's TIME for our retransmit/read deadlines from here on.
     let pkt_timeout = effective_packet_timeout(session.time, cfg.kermit_packet_timeout);
@@ -4512,17 +4536,9 @@ async fn kermit_receive_committing(
                     ));
                 }
                 if disk_low() {
-                    send_error(
-                        writer,
-                        pkt.seq,
-                        "Disk space is low",
-                        session.chkt,
-                        session.npad,
-                        session.padc,
-                        session.eol,
-                        is_tcp,
-                    )
-                    .await?;
+                    let why = "Disk space is low";
+                    send_session_error(writer, pkt.seq, why, &session, is_tcp).await?;
+                    *end = Some(UploadEnd { session, refused: Some(why) });
                     return Err("Kermit recv: refused, disk space is low".into());
                 }
                 d_packets_received = 0;
@@ -5027,17 +5043,8 @@ async fn kermit_receive_committing(
                         // and a sender that deletes what it sent would lose it.
                         Err(why) => {
                             let name = sanitize_for_terminal(&last.filename);
-                            send_error(
-                                writer,
-                                pkt.seq,
-                                why,
-                                session.chkt,
-                                session.npad,
-                                session.padc,
-                                session.eol,
-                                is_tcp,
-                            )
-                            .await?;
+                            send_session_error(writer, pkt.seq, why, &session, is_tcp).await?;
+                            *end = Some(UploadEnd { session, refused: Some(why) });
                             return Err(format!("Kermit recv: '{}' not saved: {}", name, why));
                         }
                     }
@@ -5756,9 +5763,10 @@ async fn kermit_server_dispatch(
     //
     // Damaged packets in a row, so line noise cannot be NAKed for ever.
     let mut damaged: u32 = 0;
-    // The last command was an upload, so a B now is its own B again.
-    let mut after_upload = false;
+    // The last command was an upload: how it ended, for its late packets.
+    let mut upload: Option<UploadEnd> = None;
     loop {
+        server.state.late_chkt = upload.as_ref().map(|u| u.session.chkt);
         let now = tokio::time::Instant::now();
         let idle_deadline = if cfg.kermit_idle_timeout == 0 {
             None
@@ -5847,18 +5855,25 @@ async fn kermit_server_dispatch(
         let next = match kind {
             TYPE_HOST => server.refuse_host_command(pkt.seq).await?,
             TYPE_INIT => server.reinit(pkt.seq).await?,
+            // Its answer to a refused upload.
+            TYPE_ERROR if upload.as_ref().is_some_and(|u| u.refused.is_some()) => Next::Idle,
             TYPE_ERROR => server.peer_error(&pkt),
-            // Our ACK of the upload's B was lost and the sender is repeating
-            // it: answer, and go on serving.
-            TYPE_EOT if after_upload => {
-                server.ack(pkt.seq).await?;
-                Next::Idle
-            }
+            // Our last reply to the upload was lost and the sender is
+            // repeating its packet: answer again, and go on serving.
+            _ if is_transfer_packet(kind) && let Some(u) = &upload => server.late(&pkt, u).await?,
             TYPE_EOT => server.end_of_session(pkt.seq).await?,
             TYPE_GENERIC => server.generic(&pkt).await?,
             TYPE_SEND_INIT => {
-                let received = server.receive(pkt, &mut on_file, retain_data).await?;
-                all_received.extend(received);
+                upload = None;
+                match server.receive(pkt, &mut on_file, retain_data, &mut upload).await {
+                    Ok(received) => all_received.extend(received),
+                    // The sender has the reason, and stays connected: it may
+                    // want to make room with `remote delete`.
+                    Err(e) if upload.as_ref().is_some_and(|u| u.refused.is_some()) => {
+                        glog!("Kermit server: {}", e);
+                    }
+                    Err(e) => return Err(e),
+                }
                 Next::Idle
             }
             TYPE_R => server.get(&pkt, cfg.kermit_wait_for_receiver).await?,
@@ -5872,7 +5887,9 @@ async fn kermit_server_dispatch(
                 finished: kind != TYPE_ERROR,
             });
         }
-        after_upload = kind == TYPE_SEND_INIT || (after_upload && kind == TYPE_EOT);
+        if kind != TYPE_SEND_INIT && kind != TYPE_ERROR && !is_transfer_packet(kind) {
+            upload = None;
+        }
     }
 }
 
@@ -5882,6 +5899,14 @@ async fn kermit_server_dispatch(
 fn is_damaged_packet(e: &str) -> bool {
     e == crate::tnio::IAC_TIMEOUT_ERR
         || (e.starts_with("Kermit: ") && e != "Kermit: read timeout" && !is_cancel(e))
+}
+
+/// How an upload to the server ended.
+struct UploadEnd {
+    /// What was agreed for it; its late packets, and our answers, use this.
+    session: Capabilities,
+    /// Why the server refused it, once the sender has been told.
+    refused: Option<&'static str>,
 }
 
 /// What the server does after answering a command.
@@ -6613,6 +6638,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
         pkt: Packet,
         on_file: &mut impl FnMut(&KermitReceive) -> Result<(), &'static str>,
         retain_data: bool,
+        end: &mut Option<UploadEnd>,
     ) -> Result<Vec<KermitReceive>, String> {
         // Hand
         // the pre-read S off to the receiver state machine and
@@ -6658,6 +6684,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
                 Ok(rx.data.len())
             },
             self.disk_low,
+            end,
         )
         .await?;
         if self.verbose {
@@ -6855,6 +6882,20 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> KermitServer<'_, R, W> {
             );
         }
         self.identity().await?;
+        Ok(Next::Idle)
+    }
+
+    /// A packet of the upload that has just ended, sent again: the answer it
+    /// had, in the upload's own format.
+    async fn late(&mut self, pkt: &Packet, upload: &UploadEnd) -> Result<Next, String> {
+        let s = &upload.session;
+        match upload.refused {
+            Some(why) => send_session_error(self.writer, pkt.seq, why, s, self.is_tcp).await?,
+            None if pkt.kind == TYPE_EOT => {
+                send_ack(self.writer, pkt.seq, s.chkt, s.npad, s.padc, s.eol, self.is_tcp).await?;
+            }
+            None => return self.unexpected(pkt).await,
+        }
         Ok(Next::Idle)
     }
 
@@ -16383,6 +16424,33 @@ mod tests {
         (got, ended)
     }
 
+    /// After a refused upload the server serves on: the packet it refused,
+    /// sent again because the refusal was lost, gets the reason again in the
+    /// upload's block check (3, by default), an Error packet ends nothing, and
+    /// commands work.
+    async fn assert_still_serving_after_refusal(
+        r: &mut tokio::io::ReadHalf<tokio::io::DuplexStream>,
+        w: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        kind: u8,
+        why: &str,
+    ) {
+        w.write_all(&build_packet(kind, 2, b"x", b'3', 0, 0, CR)).await.unwrap();
+        let again = read_reply_with_check(r, b'3').await;
+        assert_eq!((again.kind, again.seq), (TYPE_ERROR, 2));
+        assert!(String::from_utf8_lossy(&again.payload).contains(why));
+        w.write_all(&wire_packet(TYPE_ERROR, 2, b"giving up")).await.unwrap();
+        kermit_client_version(r, w, false, false, false).await.expect("the refusal ended the session");
+        kermit_client_finish(r, w, false, false, false).await.unwrap();
+    }
+
+    /// The server's next packet, which must carry block check `chkt`.
+    async fn read_reply_with_check(r: &mut (impl AsyncRead + Unpin), chkt: u8) -> Packet {
+        let soon = tokio::time::Instant::now() + tokio::time::Duration::from_secs(10);
+        read_packet(r, false, false, chkt, CR, false, &mut ReadState::default(), Some(soon))
+            .await
+            .expect("no reply in the upload's block check")
+    }
+
     /// A file the server could not save is refused, not acknowledged: the ACK
     /// of its Z is the sender's proof of delivery.
     #[tokio::test]
@@ -16393,12 +16461,16 @@ mod tests {
             std::env::temp_dir(),
             |_| Err("File could not be saved"),
             || false,
-            async |r, w| kermit_send(r, w, &file, false, false, false).await,
+            async |r, w| {
+                let sent = kermit_send(r, w, &file, false, false, false).await;
+                assert_still_serving_after_refusal(r, w, TYPE_EOF, "could not be saved").await;
+                sent
+            },
         )
         .await;
         let e = sent.expect_err("the sender was told the file arrived");
         assert!(e.contains("could not be saved"), "the reason did not reach the sender: {e}");
-        assert!(ended.is_err_and(|e| e.contains("lost.bin")));
+        assert!(ended.unwrap().finished);
     }
 
     /// With the disk nearly full an upload is refused at its header.
@@ -16406,15 +16478,20 @@ mod tests {
     async fn test_a_low_disk_refuses_an_upload_at_its_header() {
         let _guard = ConfigTestGuard::acquire().await;
         let file = [KermitSendFile { name: "big.bin", data: b"payload", modtime: None, mode: None }];
-        let (sent, _) = server_with_hook(
+        let (sent, ended) = server_with_hook(
             std::env::temp_dir(),
             |_| panic!("a file was received with no room for it"),
             || true,
-            async |r, w| kermit_send(r, w, &file, false, false, false).await,
+            async |r, w| {
+                let sent = kermit_send(r, w, &file, false, false, false).await;
+                assert_still_serving_after_refusal(r, w, TYPE_FILE, "Disk space is low").await;
+                sent
+            },
         )
         .await;
         let e = sent.expect_err("the upload was accepted");
         assert!(e.contains("Disk space is low"), "{e}");
+        assert!(ended.unwrap().finished);
     }
 
     /// The TCP listener's own hook reports a failed save too.  The transfer
@@ -16553,15 +16630,19 @@ mod tests {
     }
 
     /// The B that ends an upload, sent again because our ACK was lost, is
-    /// answered and does not end the session.
+    /// answered and does not end the session -- in the upload's block check,
+    /// which is 3 unless set otherwise, and not the 1 commands use.
     #[tokio::test]
     async fn test_a_repeated_b_after_an_upload_does_not_end_the_session() {
         let _guard = ConfigTestGuard::acquire().await;
         let file = [KermitSendFile { name: "one.bin", data: b"payload", modtime: None, mode: None }];
         let ((), ended) = server_with_hook(std::env::temp_dir(), |_| Ok(()), || false, async |r, w| {
             kermit_send(r, w, &file, false, false, false).await.unwrap();
-            w.write_all(&wire_packet(TYPE_EOT, 5, &[])).await.unwrap();
-            assert_eq!(read_server_packet(r).await.kind, TYPE_ACK);
+            for _ in 0..2 {
+                w.write_all(&build_packet(TYPE_EOT, 5, &[], b'3', 0, 0, CR)).await.unwrap();
+                let reply = read_reply_with_check(r, b'3').await;
+                assert_eq!((reply.kind, reply.seq), (TYPE_ACK, 5));
+            }
             kermit_client_version(r, w, false, false, false).await.expect("still serving");
             kermit_client_finish(r, w, false, false, false).await.unwrap();
         })

@@ -30,7 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   transfer at the same byte every time. 8th-bit quoting is used only when both
   sides agree, and resume only when the sender asks.
 - **Kermit server:** an upload that cannot be saved is reported to the sender,
-  not acknowledged, and uploads are refused when the disk is nearly full. A
+  not acknowledged, and uploads are refused when the disk is nearly full; the
+  session goes on after either. A lost reply to the end of an upload no longer
+  ends the session. A
   damaged command is asked for again; it ended the session. The CP/M folders
   and files being uploaded by FTP cannot be renamed or removed. An always-on
   serial port keeps the `remote cd` folder after a failed transfer.

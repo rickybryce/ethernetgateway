@@ -155,6 +155,9 @@ pub(crate) struct ReadState {
     pub(crate) pushback: Option<u8>,
     pub(crate) pending_can: bool,
     pub(crate) resync: bool,
+    /// The Kermit server is idle after an upload that used this block check:
+    /// its late packets still carry it (`kermit::check_type_for`).
+    pub(crate) late_chkt: Option<u8>,
 }
 
 /// Forsberg's CAN×2 abort rule, factored so every read site applies
@@ -536,7 +539,7 @@ mod tests {
         // state.pushback; the next read must return it before touching the wire.
         let data = vec![0x42];
         let mut cur = std::io::Cursor::new(data);
-        let mut s = ReadState { pushback: Some(0x99), pending_can: false, resync: false };
+        let mut s = ReadState { pushback: Some(0x99), ..ReadState::default() };
         assert_eq!(nvt_read_byte(&mut cur, true, &mut s).await.unwrap(), 0x99);
         assert_eq!(nvt_read_byte(&mut cur, true, &mut s).await.unwrap(), 0x42);
     }

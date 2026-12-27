@@ -3196,7 +3196,9 @@ relayed Kermit port (&sect;9.14.3).
 <p>
 If a file cannot be saved, for example because the disk is full, your Kermit
 is told so with an Error packet, and does not report the file as sent.  An
-upload is refused at its start when the disk is more than 90% full.
+upload is refused at its start when the disk is more than 90% full.  The
+session goes on, so you can make room with <code>remote delete</code> and send
+the file again.
 </p>
 </aside>
 
