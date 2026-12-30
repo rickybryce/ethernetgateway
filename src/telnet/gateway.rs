@@ -1588,16 +1588,15 @@ impl TelnetSession {
         self.flush().await?;
 
         // Connect to remote SSH server
-        let ssh_config = std::sync::Arc::new(russh::client::Config {
-            // No `inactivity_timeout`: how long a quiet session may last is
-            // `idle_timeout_secs`, which the bridge applies.  Ten minutes here
-            // cut a login left at its prompt whatever that was set to.  The
-            // keepalive finds a remote that has gone, as on our other links.
-            inactivity_timeout: None,
-            keepalive_interval: Some(std::time::Duration::from_secs(30)),
-            keepalive_max: 3,
-            ..Default::default()
-        });
+        let mut ssh_config = russh::client::Config::default();
+        // No `inactivity_timeout`: how long a quiet session may last is
+        // `idle_timeout_secs`, which the bridge applies.  Ten minutes here
+        // cut a login left at its prompt whatever that was set to.  The
+        // keepalive finds a remote that has gone, as on our other links.
+        ssh_config.inactivity_timeout = None;
+        ssh_config.keepalive_interval = Some(std::time::Duration::from_secs(30));
+        ssh_config.keepalive_max = 3;
+        let ssh_config = std::sync::Arc::new(ssh_config);
         let server_key_slot: Arc<std::sync::Mutex<Option<russh::keys::PublicKey>>> =
             Arc::new(std::sync::Mutex::new(None));
         let handler = GatewayHandler {

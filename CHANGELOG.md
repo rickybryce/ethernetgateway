@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SSH login:** an address that is locked out, and a login when the server is
   full, are disconnected instead of rejected: the password is not what is wrong.
 - **Reset Defaults** says that it turns the login off, and what it clears.
+- **SSH:** the Diffie-Hellman groups 15 to 18 are no longer offered, by the SSH
+  server or by the SSH gateway. Curve25519 (with and without ML-KEM), group
+  exchange and group 14 remain.
 
 ### Fixed
 
@@ -70,6 +73,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Add-ons:** keys an add-on does not read no longer keep a processor busy
   after it closed its input, and an update that was cut off between its two
   renames is put back instead of deleted.
+
+### Security
+
+- `russh` 0.67.1: a client that has not logged in can no longer keep the
+  processor busy with key exchanges, the channels on one connection are
+  limited, and the SSH gateway and the relay refuse channels opened by the
+  server and a host key that changes during a session.
 
 ## [1.1.4] - 2026-12-27
 

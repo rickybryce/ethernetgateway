@@ -2902,7 +2902,9 @@ async fn test_a_refused_relay_request_is_known_at_once() {
         let server = tokio::spawn(async move {
             let (tcp, _) = listener.accept().await.unwrap();
             let key = russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519).unwrap();
-            let cfg = Arc::new(russh::server::Config { keys: vec![key], ..Default::default() });
+            let mut cfg = russh::server::Config::default();
+            cfg.keys = vec![key];
+            let cfg = Arc::new(cfg);
             if let Ok(s) = russh::server::run_stream(cfg, tcp, Server { accept }).await {
                 let _ = s.await;
             }

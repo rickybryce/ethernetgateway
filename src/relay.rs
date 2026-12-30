@@ -1776,11 +1776,10 @@ pub(crate) async fn connect_master_session(
     // every 30s and give up after 3 unanswered, so a dead link is detected
     // in ~2 min and the slave's reconnect loop (#14) re-establishes.  No
     // `inactivity_timeout` — an idle-but-alive registration must stay up.
-    let config = Arc::new(russh::client::Config {
-        keepalive_interval: Some(std::time::Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let mut config = russh::client::Config::default();
+    config.keepalive_interval = Some(std::time::Duration::from_secs(30));
+    config.keepalive_max = 3;
+    let config = Arc::new(config);
     let server_key = std::sync::Arc::new(std::sync::Mutex::new(None));
     let handler = SlaveRelayHandler {
         server_key: server_key.clone(),

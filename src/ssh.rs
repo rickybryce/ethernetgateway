@@ -99,22 +99,22 @@ pub fn start_ssh_server(
             }
         };
 
-        let config = russh::server::Config {
-            keys: vec![key],
-            auth_rejection_time: std::time::Duration::from_secs(1),
-            // Keepalive (§9 #15): detect and reap dead clients — most
-            // importantly a slave whose relay/registration link died
-            // silently, so its master-side session slot and remote-port
-            // registry entry are released promptly (SshHandler::drop) instead
-            // of lingering until a write happens to fail.  Benefits ordinary
-            // SSH sessions too (frees slots from half-open connections).
-            // `inactivity_timeout` is left at russh's default (600 s); the
-            // bound on a connection that has not logged in is
-            // `PRE_LOGIN_DEADLINE`, enforced by `PreLoginStream`.
-            keepalive_interval: Some(std::time::Duration::from_secs(30)),
-            keepalive_max: 3,
-            ..Default::default()
-        };
+        // Set field by field: russh's `Config` is `#[non_exhaustive]` since 0.67,
+        // so a struct literal with `..Default::default()` does not compile.
+        let mut config = russh::server::Config::default();
+        config.keys = vec![key];
+        config.auth_rejection_time = std::time::Duration::from_secs(1);
+        // Keepalive (§9 #15): detect and reap dead clients — most
+        // importantly a slave whose relay/registration link died
+        // silently, so its master-side session slot and remote-port
+        // registry entry are released promptly (SshHandler::drop) instead
+        // of lingering until a write happens to fail.  Benefits ordinary
+        // SSH sessions too (frees slots from half-open connections).
+        // `inactivity_timeout` is left at russh's default (600 s); the
+        // bound on a connection that has not logged in is
+        // `PRE_LOGIN_DEADLINE`, enforced by `PreLoginStream`.
+        config.keepalive_interval = Some(std::time::Duration::from_secs(30));
+        config.keepalive_max = 3;
         let config = Arc::new(config);
 
         let mut server = SshServer {
@@ -1785,6 +1785,10 @@ impl russh::server::Handler for SshHandler {
     /// trait's own default, and **refuses every SSH session**.  The trait
     /// default is `async { Ok(()) }` precisely because a handler that says
     /// nothing is a handler that declines.
+    ///
+    /// **`channel` must be dropped here, not kept.**  Input arrives through
+    /// `data()`.  Since russh 0.67 a `Channel` that is held and not read stops
+    /// refilling the peer's window, so its input would stall after 2 MB.
     async fn channel_open_session(
         &mut self,
         channel: russh::Channel<russh::server::Msg>,
@@ -2859,7 +2863,9 @@ mod tests {
             russh::keys::Algorithm::Ed25519,
         )
         .unwrap();
-        Arc::new(russh::server::Config { keys: vec![host_key], ..Default::default() })
+        let mut config = russh::server::Config::default();
+        config.keys = vec![host_key];
+        Arc::new(config)
     }
 
     /// A connection that is cut ends though its peer is still there, logged in
@@ -3355,10 +3361,9 @@ mod tests {
             russh::keys::Algorithm::Ed25519,
         )
         .unwrap();
-        let config = Arc::new(russh::server::Config {
-            keys: vec![host_key],
-            ..Default::default()
-        });
+        let mut config = russh::server::Config::default();
+        config.keys = vec![host_key];
+        let config = Arc::new(config);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
