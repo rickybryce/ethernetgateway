@@ -80,6 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   processor busy with key exchanges, the channels on one connection are
   limited, and the SSH gateway and the relay refuse channels opened by the
   server and a host key that changes during a session.
+- `html2text` 0.17.5 (RUSTSEC-2026-0736). The text browser was not affected.
 
 ## [1.1.4] - 2026-12-27
 
