@@ -52,6 +52,9 @@ pub(super) struct CpmWizard {
     fetch_note: String,
     /// Download was pressed this frame: [`Outcome::Fetch`] to the host.
     want_fetch: bool,
+    /// The first question's answer, until Next applies it.  Applied on the
+    /// click, a look at the other answer threw the boot plan away.
+    runs_pick: Option<Runs>,
     saving: Option<Receiver<Result<Vec<String>, String>>>,
     result: Option<Result<Vec<String>, String>>,
     plan: Plan,
@@ -78,6 +81,7 @@ impl CpmWizard {
             after_fetch: false,
             fetch_note: String::new(),
             want_fetch: false,
+            runs_pick: None,
             saving: None,
             result: None,
             plan: Plan::emulator(),
@@ -137,6 +141,11 @@ impl CpmWizard {
         self.msg = "Another download is running: press Download again once it has finished.".to_string();
     }
 
+    /// The transfer folder this wizard reads, saves for and downloads into.
+    pub(super) fn transfer_dir(&self) -> &str {
+        &self.transfer_dir
+    }
+
     fn disk(&self, name: &str) -> Option<&DiskFacts> {
         self.disks.as_ref()?.iter().find(|d| d.name == name)
     }
@@ -147,6 +156,7 @@ impl CpmWizard {
     /// not lead to steps answered for the plan that was just replaced.
     fn on_loaded(&mut self, d: Vec<DiskFacts>, offer: Option<SampleOffer>) {
         self.plan = Plan::opening(&d);
+        self.runs_pick = None;
         self.offer = offer;
         self.disks = Some(d);
         self.loading = None;
@@ -369,15 +379,13 @@ impl CpmWizard {
                 Self::para(ui, wizard::RUNS_HELP);
                 // Both always: Boot too with nothing here that boots, for an
                 // operator with images of their own (the next step says where).
-                // Through `choose_runs`, which knows what each answer keeps.
+                // Applied by Next (`Self::next`), as on the other surfaces.
                 let advised = wizard::opening_runs(disks);
                 let mark = |r: Runs| if r == advised { " (advised)" } else { "" };
-                let mut runs = self.plan.runs;
+                let mut runs = self.runs_pick.unwrap_or(self.plan.runs);
                 ui.radio_value(&mut runs, Runs::Emulator, format!("{}{}", wizard::EMULATOR_LABEL, mark(Runs::Emulator)));
                 ui.radio_value(&mut runs, Runs::Boot, format!("{}{}", wizard::BOOT_LABEL, mark(Runs::Boot)));
-                if runs != self.plan.runs {
-                    self.plan.choose_runs(runs);
-                }
+                self.runs_pick = Some(runs);
                 if !self.fetch_note.is_empty() {
                     ui.label(egui::RichText::new(format!("Sample disks: {}", self.fetch_note)).small().color(AMBER_DIM));
                 }
@@ -554,6 +562,13 @@ impl CpmWizard {
             return true;
         }
         match self.step {
+            Step::Runs => {
+                // Through `choose_runs`, which knows what each answer keeps.
+                if let Some(runs) = self.runs_pick.take().filter(|r| *r != self.plan.runs) {
+                    self.plan.choose_runs(runs);
+                }
+                self.go_on();
+            }
             Step::EmulatorDrives | Step::ExtraDisks => self.go_on_checked(),
             Step::BootDisk if self.plan.boot_disk.is_none() => {
                 self.msg = "Choose the disk to boot.".to_string();
@@ -590,7 +605,7 @@ mod tests {
         let gui = include_str!("../gui.rs").replace('\r', "");
         let arm = &gui[gui.find("cpm_wizard::Outcome::Fetch =>").expect("the host's Fetch arm")..];
         let arm = &arm[..arm.find("\n                }\n").expect("its end")];
-        assert!(arm.contains("if !self.start_cpm_fetch(&ctx) {") && arm.contains("w.fetch_refused()"), "{arm}");
+        assert!(arm.contains("if !self.start_cpm_fetch(&ctx, w.transfer_dir()) {") && arm.contains("w.fetch_refused()"), "{arm}");
         let start = &gui[gui.find("fn start_cpm_fetch(").unwrap()..];
         let start = &start[..start.find("\n    }\n").unwrap()];
         assert!(start.contains("return false;") && start.trim_end().ends_with("true"), "{start}");
@@ -634,6 +649,47 @@ mod tests {
         w.on_loaded(Vec::new(), None);
         assert!(w.trail.is_empty(), "Back still leads to the replaced plan's steps");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// **Looking at the other answer keeps the boot plan.**  Each click on the
+    /// first question's radio used to be applied at once, so trying "The CP/M
+    /// Emulator" and going back to Boot lost the disk, machine and riders.
+    #[test]
+    fn test_the_first_answer_is_applied_by_next() {
+        let boot = DiskFacts {
+            name: "BOOT.DSK".into(),
+            bytes: 337_568,
+            boots: true,
+            files: Some(vec!["PIP.COM".into()]),
+            summary: String::new(),
+            machine: crate::cpm::console::AUTO_MACHINE.to_string(),
+            machine_why: None,
+            board: None,
+            slots: None,
+            altair_basic: false,
+            needs_rom: false,
+        };
+        let mut w = CpmWizard::new("/nonexistent");
+        w.on_loaded(vec![boot.clone()], None);
+        w.plan = Plan::boot(&boot);
+        w.step = Step::Runs;
+        // Clicked to the emulator and back, then Next.
+        w.runs_pick = Some(Runs::Emulator);
+        assert_eq!(w.plan.boot_disk.as_deref(), Some("BOOT.DSK"), "applied before Next");
+        w.runs_pick = Some(Runs::Boot);
+        w.next();
+        assert_eq!(w.plan.boot_disk.as_deref(), Some("BOOT.DSK"), "the plan was thrown away");
+        assert_ne!(w.step, Step::Runs, "Next did not go on");
+        // And an answer that did change is applied.
+        w.step = Step::Runs;
+        w.runs_pick = Some(Runs::Emulator);
+        w.next();
+        assert_eq!(w.plan.runs, Runs::Emulator);
+        // The radio only records the pick.
+        let me = include_str!("cpm_wizard.rs").replace('\r', "");
+        let draw = &me[me.find("    fn draw_step_with(").expect("the drawing")..];
+        let draw = &draw[..draw.find("\n    }\n").expect("its end")];
+        assert!(draw.contains("self.runs_pick = Some(runs);") && !draw.contains("choose_runs("), "the radio applies its answer");
     }
 
     /// The desktop takes every key the wizard writes back from the global

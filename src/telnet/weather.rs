@@ -291,7 +291,7 @@ impl TelnetSession {
                 .await?;
         } else {
             // Folded and cut like the settings row that shows the same value
-            // (`test_weather_row_fits_petscii`): it may be 60 characters and
+            // (Other Settings): it may be 60 characters and
             // not ASCII ("Zürich").
             let room = if self.terminal_type == TerminalType::Petscii { 24 } else { 60 };
             let shown = truncate_to_width(&self.web_text(&saved_location), room);

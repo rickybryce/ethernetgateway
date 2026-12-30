@@ -854,8 +854,10 @@ fn ask_answers(form: &WebForm, file: Option<&[u8]>) -> Vec<u8> {
 }
 
 /// Send an `+ASK` form's answers and draw the reply.  Also returns the
-/// reply's bytes, for an `AskF` to save.
-pub(crate) fn submit_ask(form: &WebForm, file: Option<&[u8]>, width: usize) -> Result<(WebPage, Vec<u8>), String> {
+/// reply's bytes, for an `AskF` to save: `None` when they are not all of it
+/// (cut short, or stopped at the page limit) -- as in `fetch_file_as`, a part
+/// is not saved as if it were whole.
+pub(crate) fn submit_ask(form: &WebForm, file: Option<&[u8]>, width: usize) -> Result<(WebPage, Option<Vec<u8>>), String> {
     let g = GopherUrl::parse(&form.action)?;
     let data = ask_answers(form, file);
     // `selector<TAB>+<TAB>1`, then the data block -- counted, so nothing in
@@ -865,12 +867,13 @@ pub(crate) fn submit_ask(form: &WebForm, file: Option<&[u8]>, width: usize) -> R
     request.extend_from_slice(&data);
     let body = exchange(&g.host, g.port, &request, GOPHER_MAX_BODY, ask_secs(file), &plus_reply_complete, &|_| false)?;
     let framed = plus_header(&body).is_none();
+    let whole = body.len() < GOPHER_MAX_BODY && plus_reply_whole(&body);
     let data = match split_plus_reply(&body) {
         PlusReply::Data(d) => d,
         PlusReply::Error { lines, .. } => return Err(plus_error_text(&lines)),
     };
     let page = render_gopher_reply(&g, &data, width, g.to_url(), framed)?;
-    Ok((page, data))
+    Ok((page, whole.then_some(data)))
 }
 
 fn too_large(max: usize) -> String {
@@ -1541,7 +1544,33 @@ mod tests {
         want.extend_from_slice(answers);
         assert_eq!(String::from_utf8_lossy(&sent), String::from_utf8_lossy(&want));
         assert_eq!(page.lines, vec!["Thanks"]);
-        assert_eq!(raw, b"Thanks\r\n");
+        assert_eq!(raw.as_deref(), Some(b"Thanks\r\n".as_slice()));
+    }
+
+    /// A reply cut short, or stopped at the page limit, is drawn but not
+    /// handed on to be saved: `AskF` said "Reply saved as" over half a file.
+    #[test]
+    fn test_part_of_a_reply_is_not_offered_for_saving() {
+        let big = [b"+-2\r\n".as_slice(), &b"line\r\n".repeat(GOPHER_MAX_BODY / 6 + 10)].concat();
+        for (reply, whole) in [
+            (b"+9\r\nThanks!\r\n".to_vec(), true),
+            (b"+200000\r\nThanks!\r\n".to_vec(), false),
+            (b"+-1\r\nThanks!\r\n".to_vec(), false),
+            (big, false),
+        ] {
+            let said = String::from_utf8_lossy(&reply[..reply.len().min(20)]).into_owned();
+            let (port, server) = serve(reply);
+            let form = WebForm {
+                action: format!("gopher://127.0.0.1:{port}/0/f%09%09+"),
+                method: ASK_METHOD.into(),
+                label: "Form".into(),
+                fields: Vec::new(),
+            };
+            let (page, raw) = submit_ask(&form, None, 72).unwrap();
+            let _ = server.join();
+            assert!(!page.lines.is_empty(), "{said:?}: the page is still drawn");
+            assert_eq!(raw.is_some(), whole, "{said:?}");
+        }
     }
 
     /// A form the server wrote in Latin-1 is answered in Latin-1; one in

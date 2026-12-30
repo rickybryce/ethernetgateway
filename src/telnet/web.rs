@@ -851,9 +851,12 @@ impl TelnetSession {
         let page = match result {
             Ok((mut page, raw)) => {
                 if let Some(name) = save_as {
-                    let note = match self.web_save_reply(&name, raw).await {
-                        Some(as_name) => format!("Reply saved as {as_name} in the transfer folder."),
-                        None => "The reply could not be saved.".to_string(),
+                    let note = match raw {
+                        Some(raw) => match self.web_save_reply(&name, raw).await {
+                            Some(as_name) => format!("Reply saved as {as_name} in the transfer folder."),
+                            None => "The reply could not be saved.".to_string(),
+                        },
+                        None => "The reply was cut short or is too large, so it was not saved.".to_string(),
                     };
                     let note = crate::aichat::sanitize_for_terminal(&note);
                     let mut lines = crate::aichat::wrap_line(&note, width);

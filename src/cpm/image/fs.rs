@@ -662,7 +662,9 @@ impl ImageFs {
             done += 1;
         }
         if result.is_err() {
-            for (index, old, _) in changes[..done].iter().rev() {
+            // The one that failed too: its bytes may have landed before the
+            // failure (a check byte refused, a read-back that did not match).
+            for (index, old, _) in changes[..(done + 1).min(changes.len())].iter().rev() {
                 let _ = self.write_dir_entry(*index, old);
             }
         }
@@ -2091,6 +2093,30 @@ mod tests {
             assert_eq!(view.extents_of(0, &n, &e).len(), 2, "{what}: both extents keep the old name");
             assert!(!view.exists(0, &nn, &ne), "{what}: nothing under the new name");
             assert_eq!(view.file_records(0, &n, &e), Some(201), "{what}");
+        }
+    }
+
+    /// The entry whose write failed may be on the medium already: an Altair
+    /// sector is written as data and then a check byte.  Whichever of the
+    /// writes fails, the file is whole again -- the second extent used to keep
+    /// the new name.
+    #[test]
+    fn test_a_failed_change_puts_back_the_entry_that_failed() {
+        let fmt = by_token("altair8").unwrap();
+        for fail_at in 0..4 {
+            let (mut fs, bytes, log, fail_in) = scripted(blank(fmt), fmt);
+            let (n, e) = name_of("OLD.DAT");
+            fs.create(0, &n, &e).unwrap();
+            fs.write_record(0, &n, &e, 0, &[1; 128]).unwrap();
+            fs.write_record(0, &n, &e, 200, &[2; 128]).unwrap();
+            assert_eq!(fs.extents_of(0, &n, &e).len(), 2);
+            log.lock().unwrap().clear();
+            *fail_in.lock().unwrap() = Some((fail_at, false));
+            let (nn, ne) = name_of("NEW.DAT");
+            assert!(fs.rename(0, &n, &e, &nn, &ne).is_err(), "write {fail_at} did not fail");
+            let medium = mount(bytes.lock().unwrap().clone(), fmt);
+            assert_eq!(medium.extents_of(0, &n, &e).len(), 2, "write {fail_at}: an extent is lost");
+            assert!(!medium.exists(0, &nn, &ne), "write {fail_at}: an extent kept the new name");
         }
     }
 

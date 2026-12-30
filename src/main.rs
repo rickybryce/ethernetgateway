@@ -734,6 +734,12 @@ fn main() {
                 // Give sessions a moment to receive the shutdown message
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
+                // And booted CP/M sessions the time to write their disks back:
+                // dropping the runtime drops them where they stand, with
+                // everything the visit changed.  Returns at once when nothing
+                // is booted.
+                telnet::wait_for_boot_saves(telnet::BOOT_SAVE_WAIT).await;
+
                 // Hand the serial-manager thread handles back to this (server)
                 // thread so we can join them BEFORE the runtime is dropped
                 // below — see the bounded-join note there.

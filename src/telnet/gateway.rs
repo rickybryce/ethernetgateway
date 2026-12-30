@@ -442,9 +442,25 @@ pub(in crate::telnet) fn filter_gateway_output(
                 // CSI and every other two-character sequence.  Stripping modes
                 // swallow them; ANSI releases the ESC with the byte that
                 // followed and reads the rest as the ordinary text it is.
+                //
+                // Stripping follows `crate::petscii`: an intermediate byte
+                // (`ESC ( B`, xterm's `sgr0`) means the final one is still to
+                // come -- it used to land on screen as a stray `B` -- and a
+                // control byte cuts the sequence short and is still acted on
+                // (but for a NUL, which is only padding).
                 _ => {
                     if strip_all {
-                        st.state = if b == b'[' { 2 } else { 0 };
+                        st.state = match b {
+                            b'[' => 2,
+                            0x20..=0x2F => {
+                                st.swallowed = 1;
+                                7
+                            }
+                            _ => 0,
+                        };
+                        if (0x01..0x20).contains(&b) {
+                            out.push(b);
+                        }
                     } else {
                         out.push(0x1B);
                         out.push(b);
@@ -461,6 +477,21 @@ pub(in crate::telnet) fn filter_gateway_output(
                     st.state = 1;
                 } else if b < 0x20 || b == 0x7F {
                     st.state = 0;
+                    if (0x01..0x20).contains(&b) {
+                        out.push(b);
+                    }
+                }
+            }
+            // Stripping: past an intermediate byte, up to the final one.
+            7 => {
+                if (0x20..=0x2F).contains(&b) && st.swallowed < crate::petscii::CSI_PARAM_CAP {
+                    st.swallowed += 1;
+                } else {
+                    st.swallowed = 0;
+                    st.state = if b == 0x1B { 1 } else { 0 };
+                    if (0x01..0x20).contains(&b) && b != 0x1B {
+                        out.push(b);
+                    }
                 }
             }
             3 => {

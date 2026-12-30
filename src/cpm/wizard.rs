@@ -753,6 +753,11 @@ pub fn check_plan(plan: &Plan, all: &[DiskFacts]) -> Result<(), String> {
         if plan.disks[i + 1..].iter().any(|(m, _)| m == n) {
             return Err("Two disks are on one drive.".to_string());
         }
+        // `mount_image` refuses it, and found out there the settings were
+        // already saved and the slot left empty.
+        if name.contains(',') {
+            return Err(format!("{name} has a comma in its name; rename it to mount it."));
+        }
     }
     let find = |name: &str| all.iter().find(|d| d.name == name);
     match plan.runs {
@@ -817,28 +822,55 @@ pub fn check_plan(plan: &Plan, all: &[DiskFacts]) -> Result<(), String> {
 /// off.  The wizard's last screen says so before it is confirmed, because the
 /// point of a wizard is that its answers are the whole configuration, and a
 /// mount left over from an earlier setup is the kind of thing that makes a
-/// booted disk find a stranger in its slot 1.
+/// booted disk find a stranger in its slot 1.  One that a booted session is
+/// holding cannot be, and comes back when that session ends: said, by name.
 pub fn apply(plan: &Plan, transfer_dir: &str) -> Result<Vec<String>, String> {
     let base = super::layout::cpm_dir(transfer_dir);
     check_plan(plan, &all_disks(&base))?;
     let pairs = plan.settings();
     let borrowed: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    crate::config::update_config_values(&borrowed);
-    let (mounted, errors) = super::image::apply_mount_selection(&base, &plan.disks);
-    super::image::persist_mounts();
+    let (_, unwritten) = crate::config::update_config_values_reporting(&borrowed);
+    let (mounted, mut errors) = super::image::apply_mount_selection(&base, &plan.disks);
+    errors.extend(held_by_a_boot(&plan.disks));
+    let unwritten = super::image::persist_mounts().or(unwritten);
+    let rom_missing = plan.rom != super::rom::ROM_OFF && super::rom::missing(&base, &plan.rom);
+    Ok(save_notes(unwritten, errors, rom_missing, mounted))
+}
+
+/// The mounts a booted session holds that `disks` leaves out, one line each.
+/// `apply_mount_selection` sees such a drive as empty, so nothing else says
+/// that it is still in `cpm_mounts` and will be back.
+fn held_by_a_boot(disks: &[(u8, String)]) -> Vec<String> {
+    super::image::registry::boot_loans()
+        .into_iter()
+        .filter(|(n, _)| !disks.iter().any(|(d, _)| d == n))
+        .map(|(n, name)| {
+            format!("{name} is held by a booted disk; it is back on {}: when that session ends.", (b'A' + n) as char)
+        })
+        .collect()
+}
+
+/// What a save came to, the most important first: a screen with no room for
+/// all of it cuts the end.
+fn save_notes(unwritten: Option<String>, errors: Vec<String>, rom_missing: bool, mounted: Vec<String>) -> Vec<String> {
     let mut notes = Vec::new();
+    if let Some(why) = unwritten {
+        notes.push(format!(
+            "The settings file could not be written ({why}): these settings are lost when the gateway stops."
+        ));
+    }
     if !errors.is_empty() {
-        notes.push("The settings are saved, but these disks are not where the plan put them:".to_string());
+        notes.push("The settings are changed, but these disks are not where the plan put them:".to_string());
         notes.extend(errors);
     }
-    notes.extend(mounted);
-    if plan.rom != super::rom::ROM_OFF && super::rom::missing(&base, &plan.rom) {
+    if rom_missing {
         notes.push(
             "The monitor ROM is not here yet: fetch it from CP/M settings (or Download sample disks)."
                 .to_string(),
         );
     }
-    Ok(notes)
+    notes.extend(mounted);
+    notes
 }
 
 /// Where the images live, for a surface that has only `transfer_dir`.
@@ -1040,6 +1072,7 @@ mod tests {
             floppy("BOOT.DSK"),
             floppy("B.DSK"),
             floppy("C.DSK"),
+            floppy("GAMES,1.DSK"),
             DiskFacts { boots: false, ..floppy("DATA.DSK") },
             disk("NOFS.DSK", false, false),
             DiskFacts { bytes: 4_988_928, ..floppy("HARD.DSK") },
@@ -1062,6 +1095,7 @@ mod tests {
             ("no CP/M filesystem", boot(&[(1, "NOFS.DSK")])),
             ("another board", boot(&[(1, "HARD.DSK")])),
             ("not in the folder", boot(&[(1, "GONE.DSK")])),
+            ("a comma, which cpm_mounts cannot hold", boot(&[(1, "GAMES,1.DSK")])),
         ] {
             assert!(check_plan(&p, &all).is_err(), "{why} was accepted");
         }
@@ -1106,18 +1140,57 @@ mod tests {
         }
     }
 
-    /// `apply` checks the plan before it writes a setting, and a save that
-    /// mounted only some disks says so first.
+    /// **What matters most is said first**, since a short screen cuts the end:
+    /// a file that was not written, then disks not where they should be, then
+    /// the ROM to fetch, and only then what was mounted.
+    #[test]
+    fn test_the_save_notes_lead_with_what_went_wrong() {
+        let s = |v: &str| v.to_string();
+        let notes = save_notes(Some(s("disk full")), vec![s("B: is busy")], true, vec![s("B: A.DSK")]);
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        assert!(notes[0].contains("could not be written (disk full)"), "{notes:?}");
+        assert!(notes[1].contains("not where the plan put them"), "{notes:?}");
+        assert_eq!(notes[2], "B: is busy");
+        assert!(notes[3].contains("monitor ROM"), "{notes:?}");
+        assert_eq!(notes[4], "B: A.DSK");
+        assert!(save_notes(None, Vec::new(), false, Vec::new()).is_empty(), "a clean save has nothing to add");
+    }
+
+    /// **A mount a booted session holds is named when the plan leaves it
+    /// out.**  It is still in `cpm_mounts` and comes back when the session
+    /// ends, and the wizard said only "Saved."
+    #[test]
+    fn test_a_mount_held_by_a_boot_is_not_dropped_in_silence() {
+        use crate::cpm::image::registry;
+        let _g = registry::tests_lock();
+        registry::tests_reset();
+        registry::mount(1, registry::test_mount("RIDER.DSK")).unwrap();
+        assert!(held_by_a_boot(&[]).is_empty(), "nothing is lent yet");
+        assert!(registry::lend_for_boot(1).is_some());
+        let lines = held_by_a_boot(&[]);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("RIDER.DSK") && lines[0].contains("B:"), "{lines:?}");
+        // With something planned for that drive the mount itself reports it.
+        assert!(held_by_a_boot(&[(1, "RIDER.DSK".to_string())]).is_empty());
+        registry::end_boot_loan(1);
+        registry::tests_reset();
+        // `apply` asks, and asks whether the file was written.
+        let src = include_str!("wizard.rs").replace('\r', "");
+        let f = &src[src.find("pub fn apply(plan: &Plan").expect("apply")..];
+        let f = &f[..f.find("\n}\n").expect("its end")];
+        assert!(f.contains("errors.extend(held_by_a_boot(&plan.disks));"), "{f}");
+        assert!(f.contains("persist_mounts().or(unwritten)"), "{f}");
+    }
+
+    /// `apply` checks the plan before it writes a setting.
     #[test]
     fn test_apply_checks_before_it_writes() {
         let src = include_str!("wizard.rs").replace('\r', "");
         let f = &src[src.find("pub fn apply(plan: &Plan").expect("apply")..];
         let f = &f[..f.find("\n}\n").expect("its end")];
         let check = f.find("check_plan(").expect("apply does not check the plan");
-        let write = f.find("update_config_values(").expect("apply writes the settings");
+        let write = f.find("update_config_values_reporting(").expect("apply writes the settings");
         assert!(check < write, "the settings are written before the plan is checked");
-        let partial = f.find("not where the plan put them").expect("a partial save is not said");
-        assert!(partial < f.find("notes.extend(mounted)").expect("the mount notes"), "the partial save is not said first");
     }
 
     /// The emulator plan boots nothing and switches the emulator on; a boot

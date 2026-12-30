@@ -1125,6 +1125,22 @@ mod tests {
         assert!(SingleInstance::claim("egw-test-solo").is_some(), "the slot was never freed");
     }
 
+    /// Start a script this test has just written.  Another test that forks while
+    /// the script is still open for writing holds it open a moment longer, and
+    /// Linux refuses to run it until then ("Text file busy").
+    #[cfg(unix)]
+    async fn start_script(root: &std::path::Path, name: &str) -> (tokio::process::Child, Tree) {
+        for _ in 0..100 {
+            match Tree::spawn(&mut command(root, name, &[], &add_on_env(&[])).unwrap()) {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                r => return r.unwrap(),
+            }
+        }
+        panic!("{name} was busy for two seconds");
+    }
+
     /// Leaving takes the add-on's children with it, not just the add-on.
     #[cfg(unix)]
     #[tokio::test]
@@ -1141,7 +1157,7 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        let (mut child, mut tree) = Tree::spawn(&mut command(&root, "parent.sh", &[], &add_on_env(&[])).unwrap()).unwrap();
+        let (mut child, mut tree) = start_script(&root, "parent.sh").await;
         let mut pid = String::new();
         for _ in 0..100 {
             pid = std::fs::read_to_string(&pidfile).unwrap_or_default();
@@ -1177,7 +1193,7 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(root.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (mut child, mut tree) = Tree::spawn(&mut command(&root, "run.sh", &[], &add_on_env(&[])).unwrap()).unwrap();
+        let (mut child, mut tree) = start_script(&root, "run.sh").await;
         let _ = child.wait().await;
         assert!(child.id().is_none(), "the precondition: tokio has forgotten the id");
         let grandchild: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();

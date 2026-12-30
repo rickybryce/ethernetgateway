@@ -137,6 +137,7 @@ pub(crate) mod weather;
 mod kernel;
 mod cpm_emu;
 mod cpm_boot_ui;
+pub(crate) use cpm_boot_ui::{wait_for_boot_saves, BOOT_SAVE_WAIT};
 mod cpm_mount_ui;
 mod cpm_wizard_ui;
 mod cpm_modem;

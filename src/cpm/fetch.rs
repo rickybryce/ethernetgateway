@@ -766,12 +766,19 @@ mod generate {
     /// previous exclusion list was four names typed in from a survey run
     /// somewhere else, which is exactly the kind of claim that rots.
     ///
+    /// Set `ALTAIRDUINO_RECORD=1`, or it does nothing: it rewrites a checked-in
+    /// file, and a run of every ignored test must not.
+    ///
     /// Set `ALTAIR_DISKS` to Hansel's collection (default
     /// `$HOME/AltairRepos/Altair8800/disks`) and `DUINO_DISKS` to a checkout of
     /// `jpmcneely/AltairDuino-Disks` (default `$HOME/AltairRepos/AltairDuino-Disks`).
     #[test]
     #[ignore]
     fn record_altairduino_manifest() {
+        if std::env::var("ALTAIRDUINO_RECORD").ok().as_deref() != Some("1") {
+            eprintln!("ALTAIRDUINO_RECORD=1 not set; skipping (this test REWRITES src/cpm/altairduino.txt)");
+            return;
+        }
         let home = std::env::var("HOME").unwrap();
         let hansel = std::env::var("ALTAIR_DISKS")
             .unwrap_or_else(|_| format!("{home}/AltairRepos/Altair8800/disks"));

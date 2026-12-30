@@ -497,7 +497,7 @@ async fn test_attempts_remaining_counts_the_addresses_earlier_failures() {
             seen.clear();
             peer.write_all(keys).await.unwrap();
         }
-        while !String::from_utf8_lossy(&seen).contains("remaining") {
+        while !String::from_utf8_lossy(&seen).contains("left)") {
             let n = peer.read(&mut buf).await.unwrap();
             assert!(n > 0, "hung up before saying what was left");
             seen.extend_from_slice(&buf[..n]);
@@ -513,7 +513,7 @@ async fn test_attempts_remaining_counts_the_addresses_earlier_failures() {
         },
         driver
     );
-    assert!(said.contains("(1 attempt remaining)"), "one SSH failure + one here leaves one: {said:?}");
+    assert!(said.contains("(1 attempt left)"), "one SSH failure + one here leaves one: {said:?}");
 }
 
 /// **One credential check at a time per address.**  The lockout check and the
@@ -1675,6 +1675,28 @@ fn test_filter_petscii_folds_utf8_rather_than_sending_control_codes() {
     assert!(red.iter().any(|&b| (0x80..=0x9F).contains(&b) || b == 0x1C), "colour lost: {red:02x?}");
 }
 
+/// The ASCII stripper keeps the two rules the PETSCII one has: a sequence with
+/// an intermediate byte runs on to its final byte (`ESC ( B` left a stray `B`),
+/// and a control byte that cuts a sequence short is still acted on.
+#[test]
+fn test_filter_ascii_drops_whole_sequences_and_keeps_controls() {
+    for (sent, shown) in [
+        (b"a\x1b(Bb".as_slice(), b"ab".as_slice()),
+        (b"a\x1b(0b", b"ab"),
+        (b"a\x1b#8b", b"ab"),
+        (b"a\x1b$(Cb", b"ab"),
+        (b"a\x1b(\x1b[1mb", b"ab"),
+        (b"a\x1b\rb", b"a\rb"),
+        (b"a\x1b[3\rb", b"a\rb"),
+        (b"a\x1b(\r\nb", b"a\r\nb"),
+        (b"a\x1b[1;31mb\x1b7c\x1b[0m", b"abc"),
+    ] {
+        assert_eq!(filter_output(sent, false), shown, "{sent:02x?}");
+        // The pass-through terminal gets every byte of it.
+        assert_eq!(filter_output_ansi(&[sent]), sent);
+    }
+}
+
 #[test]
 fn test_filter_ascii_keeps_tilde() {
     assert_eq!(filter_output(b"~$ ", false), b"~$ ");
@@ -2798,7 +2820,7 @@ fn test_gateway_window_zero_means_auto_not_zero() {
 /// Every surface that explains the automatic geometry quotes the default sizes
 /// as prose — the telnet help (both widths) and the shared web/GUI hint. Those
 /// numbers are a hand-copy of `gateway_default_window`, which is the drift class
-/// that left `test_all_error_messages_fit_petscii` checking a dead string and
+/// that left a hand-copied list of error messages checking a dead string and
 /// the CP/M submenu hint naming the wrong keys. Derive them instead: change a
 /// default and this names the docs that still quote the old one.
 #[test]
@@ -3002,113 +3024,8 @@ fn test_normalize_double_cr() {
 
 // ─── Screen layout constraints ───────────────────────
 
-/// All user-facing error messages must fit in PETSCII width (40 cols).
-/// The "  " prefix + message must not exceed 40 chars.
-#[test]
-fn test_all_error_messages_fit_petscii() {
-    let messages = [
-        "Input too long.",
-        "Press A-C, F, R, S, T, W, X, or H.",
-        // Non-serial prompt includes E but is only shown to
-        // ANSI/SSH users (80 cols), so it is not tested here.
-        //
-        // The file-transfer menu's invalid-key hint used to sit here as
-        // "Press U, D, X, C, I, R, Q, or H." — a string the code stopped
-        // using once the menu grew to eleven keys.  This list is hand-copied,
-        // so it kept passing against the dead string while the live one was
-        // 43 cols and wrapped.  It is now two lines and is covered
-        // automatically by `test_show_error_literals_fit_petscii` below.
-        "Disk space is low. Uploads disabled.",
-        "File already exists.",
-        "No files available.",
-        "Invalid selection.",
-        "Enter a number, P, N, Q, or H.",
-        "File too large.",
-        "No files to delete.",
-        "No subdirectories.",
-        "Access denied.",
-        "Enter a number or Q.",
-        "Press S, R, Q, or H.",
-        "No serial ports detected.",
-        "Invalid port number.",
-        "Connection timed out.",
-        "Authentication failed.",
-        "Too many attempts. Try later.",
-        "Too many failed attempts.",
-        "Login incorrect.",
-        "Disconnected: idle timeout.",
-        "Press any key to continue.",
-        "No API key configured.",
-        // Weather
-        "Enter a city or postal code.",
-        "Location too long.",
-        "Not found - try 'City, Country'.",
-        // Web browser
-        "Press Enter, G, K, H, or Q.",
-        "Press G, K, H, or Q.",
-        "End of page.",
-        "Top of page.",
-        "No links on this page.",
-        "No forms on this page.",
-        "No history.",
-        "Enter a number.",
-        "Invalid form number.",
-        "Invalid field number.",
-        "Enter S, Q, H, N, P or field #.",
-        "Enter S, Q, H, or a field #.",
-        "Already bookmarked.",
-        "Bookmarks are full.",
-        "Could not save the bookmark.",
-        "No page to bookmark.",
-        "No bookmarks saved.",
-        "Could not delete it.",
-        "Not found.",
-        "Invalid number.",
-        "Unknown command.",
-        // Dialup mapping
-        "Press A, H, or Q.",
-        "Press A, D, H, or Q.",
-        "Number must contain digits.",
-        "Invalid entry number.",
-        "Mapping saved.",
-        "No other mappings defined.",
-        // Configuration
-        "Press E, F, G, M, O, R, S, T, H, or Q.",
-        // Other settings (uses the generic hint — too many keys to list)
-        "Press a letter from the menu.",
-        // CP/M emulator submenu
-        "Press E, C, D, U, or Q.",
-        // Security
-        // Post unified-credentials merge: S (Set SSH user) and
-        // W (Set SSH pass) menu keys went away.
-        "Press L, U, P, R, H, or Q.",
-        // File transfer submenu
-        "Press D, X, Y, Z, R, H, or Q.",
-        // XMODEM / YMODEM settings
-        "Press N, I, B, M, R, H, or Q.",
-        // ZMODEM settings
-        "Press N, I, F, M, R, H, or Q.",
-        "Press T, P, S, O, R, H, or Q.",
-        "Press a letter from the menu.",
-        "Invalid port number.",
-        // The port settings screen's hint is built, not listed here: see
-        // `test_the_port_settings_hint_names_exactly_the_keys_each_mode_answers`.
-    ];
-    for msg in &messages {
-        // Error messages are displayed as "  {msg}" — 2-char indent
-        let displayed = format!("  {}", msg);
-        assert!(
-            displayed.len() <= PETSCII_WIDTH,
-            "error message '{}' is {} chars with indent, exceeds {}",
-            msg,
-            displayed.len(),
-            PETSCII_WIDTH,
-        );
-    }
-}
-
-/// Drift-proof companion to `test_all_error_messages_fit_petscii`: instead of
-/// asserting against a hand-copied list, this reads the telnet module's own
+/// Every error message fits a C64.  Instead of asserting against a
+/// hand-copied list, this reads the telnet module's own
 /// source at compile time (`include_str!`) and checks **every** literal passed
 /// to `show_error` / `show_error_lines`.
 ///
@@ -3349,174 +3266,6 @@ fn test_cpm_disk_screen_literals_fit_petscii() {
 }
 
 
-/// All menu items must fit in PETSCII width (40 cols).
-#[test]
-fn test_all_menu_items_fit_petscii() {
-    let items = [
-        // Main menu
-        "  A  AI Chat",
-        "  B  Simple Browser",
-        "  C  Configuration",
-        "  F  File Transfer",
-        "  G  Serial Gateway",
-        "  K  CP/M System",
-        "  M  More",
-        "  R  Troubleshooting",
-        "  S  SSH Gateway",
-        "  T  Telnet Gateway",
-        "  W  Weather",
-        "  X  Exit",
-        // MORE page (main menu -> M).  Unix only, but the widths are a
-        // property of the strings, so they are checked on every platform.
-        // (The `Computer:` row is not here: its width depends on a runtime
-        // value, so its worst case is pinned by
-        // `test_the_computer_row_fits_at_its_longest` instead of by an
-        // invented hostname that proves nothing.)
-        "  R  Restart the computer",
-        "  S  Shut down the computer",
-        // Modem emulator menu
-        "  E  Toggle enabled/disabled",
-        "  S  Select serial port",
-        "  B  Set baud rate",
-        "  P  Set data/parity/stop",
-        "  F  Set flow control",
-        "  D  Dialup Mapping",
-        // Port selection menu
-        "  R  Refresh port list",
-        "  N  None (clear port)",
-        "  Enter #, R, N, or type a path.",
-        // Configuration submenu (post-dual-port refactor:
-        // M renamed to "Serial Configuration", T moved into the
-        // per-port settings menu).
-        "  E  Security",
-        "  M  Serial Configuration",
-        "  T  Toggle Modem/Console mode", // now lives on the per-port menu
-        "  S  Server Configuration",
-        "  F  File Transfer",
-        "  O  Other Settings",
-        "  R  Reset Defaults",
-        // Other settings menu
-        //
-        // NOTE: this list is hand-copied, which is exactly the drift this
-        // project distrusts — it held "  A  Set AI API key (Groq)" for a while
-        // after the menu started drawing something else, and passed, because
-        // both strings fit.  A stale row here measures nothing.  Prefer
-        // extracting the lines and iterating them (see the `*_help_lines`
-        // cluster) when a screen's rows are worth guarding properly.
-        "  A  Set Groq API key (optional)",
-        "  B  Set browser homepage",
-        "  W  Set weather location",
-        "  U  Cycle weather units",
-        "  V  Toggle verbose transfer logging",
-        "  G  Toggle GUI on startup",
-        "  E  CP/M settings",
-        // CP/M boot settings menu
-        "  S  Browser typing: off",
-        // L shares a row with R — Other Settings is at its 22-row budget, so
-        // this is the two-column form and both keys must fit together.
-        "  L  Log file         R  Restart server",
-        // Log file submenu (Other Settings -> L)
-        "  E  Toggle logging to file",
-        "  F  Set log file name",
-        "  S  Set rotate size (KB, 0 = never)",
-        "  K  Set old logs to keep (0 = none)",
-        // CP/M emulator submenu (Configuration -> C)
-        "  E  Toggle emulator on/off",
-        "  C  Set runaway ceiling (M-instr)",
-        "  U  Cycle virtual-modem port",
-        // Security menu (post unified-credentials merge — the
-        // Telnet/SSH user+pass items collapsed into a single
-        // username/password pair shared across both protocols
-        // and the web UI).
-        "  L  Toggle require login",
-        "  U  Set username",
-        "  P  Set password",
-        // File transfer submenu
-        "  D  Change transfer directory",
-        "  X  XMODEM settings",
-        "  Y  YMODEM settings",
-        "  Z  ZMODEM settings",
-        // XMODEM / YMODEM settings menu
-        "  N  Set negotiation timeout",
-        "  I  Set retry interval",
-        "  B  Set block timeout",
-        "  M  Set max retries",
-        // ZMODEM settings menu
-        "  F  Set frame timeout",
-        // Shared by XMODEM/YMODEM/ZMODEM pages
-        "  R  Restart server",
-        // Server configuration menu
-        "  T  Toggle telnet",
-        "  P  Set telnet port",
-        "  S  Toggle SSH",
-        "  O  Set SSH port",
-        "  K  Toggle Kermit",
-        "  J  Set Kermit port",
-        "  W  Toggle Web",
-        "  B  Set Web port",
-        "  I  IP safety",
-        "  R  Restart server",
-        "  C  Session cap",
-        "  D  Idle timeout",
-        // The two-key rows the server menu actually renders.
-        // We test the full formatted strings (key letter included)
-        // because the W/B and C/D rows are the tightest fit at 37 chars.
-        "  T  Toggle telnet    P  Set telnet port",
-        "  S  Toggle SSH       O  Set SSH port",
-        "  K  Toggle Kermit    J  Set Kermit port",
-        "  W  Toggle Web       B  Set Web port",
-        "  I  IP safety        R  Restart server",
-        "  C  Session cap      D  Idle timeout",
-        "  M  Master/Slave",
-        // Master/Slave sub-screen (two-key rows; tightest ~38 chars)
-        "  R  Cycle role       A  Accept relays",
-        "  M  Master host      P  Master port",
-        "  U  Master user      W  Master pass",
-        // Dialup mapping menu
-        "  A  Add mapping",
-        "  D  Delete mapping",
-        // File transfer menu
-        "  U  Upload a file",
-        "  D  Download a file",
-        "  X  Delete a file",
-        "  C  Change directory",
-        // Upload protocol picker (reached from the File Transfer
-        // menu's U).  The key letter stands in for the color-wrapped
-        // cyan() key, matching how the rest of this test models width.
-        "  X  XMODEM         you name the file",
-        "  Y  YMODEM         sender's names",
-        "  Z  ZMODEM         sender's names",
-        "  K  KERMIT         sender's names",
-        "  P  PUNTER         C1 CCGMS/Novaterm",
-        // Download protocol picker (reached from D).  PUNTER's
-        // "C1 CCGMS/Novaterm" row is the tightest of these at 37 chars.
-        // (KERMIT's rows -- "K  KERMIT ... any flavor, auto" -- are shorter.)
-        "  X  XMODEM     128-byte blocks",
-        "  1  XMODEM-1K  1024-byte blocks",
-        "  Y  YMODEM     name+size hdr, 1K",
-        "  Z  ZMODEM     autostart, 1K",
-        "  P  PUNTER     C1 CCGMS/Novaterm",
-        // Navigation footers
-        "  R=Refresh Q=Back H=Help",
-        // Auth prompts
-        "  Username: ",
-        "  Password: ",
-        // AI chat
-        "  Type a question, or Q to exit.",
-        // Web browser
-        "  G=Go/Search K=Bookmarks Q=Back H=Help",
-    ];
-    for item in &items {
-        assert!(
-            item.len() <= PETSCII_WIDTH,
-            "menu item '{}' is {} chars, exceeds {}",
-            item,
-            item.len(),
-            PETSCII_WIDTH,
-        );
-    }
-}
-
 /// The main menu must fit the screen it is drawn on — counted from the
 /// **real** rows.
 ///
@@ -3583,21 +3332,6 @@ fn test_main_menu_row_count() {
             );
         }
     }
-}
-
-/// Main menu base items are A, B, C, F, G, R, S, T, W, X (10); the CP/M
-/// emulator adds an optional `K`, gated on `cpm_emu_enabled`, and the second
-/// page adds `2` — 12 at most.
-#[test]
-fn test_main_menu_item_count() {
-    let items = ["A", "B", "C", "F", "G", "R", "S", "T", "W", "X"];
-    assert_eq!(items.len(), 10, "main menu should have 10 base items");
-    // With the CP/M emulator enabled, `K` is the optional 11th item.
-    let items_with_cpm = ["A", "B", "C", "F", "G", "K", "R", "S", "T", "W", "X"];
-    assert_eq!(items_with_cpm.len(), 11, "with CP/M enabled there are 11 items");
-    // The second page (`2`, once `M`) is on every platform since Add-Ons.
-    let all = ["A", "B", "C", "F", "G", "K", "R", "S", "T", "W", "X", "2"];
-    assert_eq!(all.len(), 12, "with CP/M on and the second page there are 12 items");
 }
 
 /// Error hint must list exactly the valid main menu keys, in every variant it
@@ -3763,26 +3497,6 @@ fn test_dialup_help_content() {
             "dialup help line '{}' is {} chars, exceeds {}",
             line,
             line.len(),
-            PETSCII_WIDTH,
-        );
-    }
-}
-
-/// Dialup mapping prompts must fit PETSCII width.
-#[test]
-fn test_dialup_prompts_fit_petscii() {
-    let prompts = [
-        "  Phone number: ",
-        "  Host: ",
-        "  Port (23): ",
-        "  Entry # to delete: ",
-    ];
-    for prompt in &prompts {
-        assert!(
-            prompt.len() <= PETSCII_WIDTH,
-            "dialup prompt '{}' is {} chars, exceeds {}",
-            prompt,
-            prompt.len(),
             PETSCII_WIDTH,
         );
     }
@@ -4011,35 +3725,6 @@ fn test_an_ai_answer_line_never_reaches_the_last_column() {
     }
 }
 
-/// AI answer screen: header(3) + 14 content lines + padding + position,
-/// nav and prompt = ~22 rows max.
-#[test]
-fn test_ai_answer_row_count() {
-    let header = 3;  // sep + question + sep
-    let content = TelnetSession::PAGE_CONTENT_LINES; // 14
-    let footer = 3;  // position + nav + prompt
-    let total = header + content + footer;
-    assert!(
-        total <= 22,
-        "AI answer screen is {} rows, exceeds 22",
-        total,
-    );
-}
-
-/// Auth screen: header(3) + blank + up to 3 attempts * 4 lines = 15 rows max.
-#[test]
-fn test_auth_screen_row_count() {
-    // sep + title + sep + blank + (username + password + error + blank)*3
-    let header = 4;
-    let per_attempt = 4; // username prompt, password prompt, error, blank
-    let total = header + per_attempt * 3;
-    assert!(
-        total <= 22,
-        "auth screen is {} rows, exceeds 22",
-        total,
-    );
-}
-
 /// CP/M emulator settings: header(3) + blank + 2 warning lines + blank
 /// + 4 status rows + blank + 7 actions + blank + Back + prompt = 22.
 ///
@@ -4205,28 +3890,6 @@ fn test_cpm_settings_keys_are_displayed_handled_and_hinted() {
     assert!(hint.contains('D'), "a key that still works must stay in the hint");
 }
 
-/// The CP/M modem-profile screen: header(3) + blank + port + blank + 7 actions
-/// + blank + Back + prompt = 16.
-///
-/// The fourth screen split off the CP/M settings menu, and the reason is the
-/// one the row-count test above states: that menu is exactly on the 22-row
-/// PETSCII budget, so a new question brings its own screen. This one swapped
-/// `D` out rather than adding a row, so the parent is unchanged in size.
-///
-/// The state sits *in* the action rows (`E  Echo (E1)  ON`) rather than in a
-/// status block above them, which is what keeps this at 16 — printing six
-/// values twice would have cost six rows to say nothing new.
-#[test]
-fn test_cpm_modem_settings_row_count() {
-    let header = 3;
-    let port = 1 + 1; // blank + the port this profile belongs to
-    let actions = 1 + 7; // blank + E, V, T, X, C, S, D
-    let footer = 1 + 1 + 1; // blank + Back + prompt
-    let rows = header + port + actions + footer;
-    assert_eq!(rows, 16, "the CP/M modem screen is {rows} rows");
-    assert!(rows <= 22, "CP/M modem settings is {rows} rows, exceeds 22");
-}
-
 /// Every key that screen displays is handled and hinted, and every field of
 /// the saved profile is reachable.
 ///
@@ -4283,25 +3946,6 @@ fn test_cpm_modem_settings_reaches_every_field_of_the_profile() {
         !body.contains("self.cyan(\"Q\")"),
         "Q is Back here; a Quiet toggle bound to it would shadow the way out"
     );
-}
-
-/// The CP/M printer screen: header(3) + blank + 2 status + blank + up to 3
-/// note lines + blank + 2 actions + blank + Back + prompt = 16.
-///
-/// The third screen to be split off the CP/M settings menu, for the same reason
-/// as the other two: that menu sits exactly on the 22-row PETSCII budget, so a
-/// new question has to bring its own screen.  Six rows spare here, which is
-/// where a second printer board goes when one turns up.
-#[test]
-fn test_cpm_printer_settings_row_count() {
-    let header = 3;
-    let status = 1 + 3; // blank + Output/Board/Bare CR
-    let note = 1 + 3; // blank + the longer of the two explanations
-    let actions = 1 + 3; // blank + P, B, A
-    let footer = 1 + 1 + 1; // blank + Back + prompt
-    let rows = header + status + note + actions + footer;
-    assert_eq!(rows, 18, "the CP/M printer screen is {rows} rows");
-    assert!(rows <= 22, "CP/M printer settings is {rows} rows, exceeds 22");
 }
 
 /// The CP/M settings screen's merged Emulator/ceiling row must fit 40 columns
@@ -4581,31 +4225,6 @@ fn test_cpm_settings_opens_the_printer_screen() {
     );
 }
 
-/// CP/M boot settings: header(3) + blank + 4 status + blank + up to 3 note
-/// lines + 2 CPU note lines + blank + 4 actions + blank + Back + prompt = 22.
-///
-/// This screen exists *because* the CP/M settings screen is full, so the point
-/// of counting it is to know how much room the next question has — and there is
-/// a known next question: which controller takes an image whose size two boards
-/// both claim.  **There is no room left for it**: the CPU selector took the
-/// last four rows, so that question needs a screen of its own, the way the
-/// printer's did.
-#[test]
-fn test_cpm_boot_settings_row_count() {
-    let header = 3;
-    let status = 1 + 4; // blank + Runs/Machine/Backspace/CPU
-    let note = 1 + 2; // blank + the longest of the two explanations
-    // One row since 0.9.2: it read "The CPU applies to both. Run EGT8080 on
-    // the 8080", and the second sentence was a choice between two terminals on
-    // drive A:.  There is one now, and it runs on either processor.
-    let cpu_note = 1; // "The CPU applies to both."
-    let actions = 1 + 5; // blank + R, M, B, C, S
-    let footer = 1 + 1 + 1; // blank + Back + prompt
-    let rows = header + status + note + cpu_note + actions + footer;
-    assert_eq!(rows, 21, "the CP/M boot settings screen is {rows} rows");
-    assert!(rows <= 22, "CP/M boot settings is {rows} rows, exceeds 22");
-}
-
 /// The "choose what CP/M runs" picker has the same 22-row budget, and its page
 /// size is proven the same way rather than counted by hand.
 ///
@@ -4813,66 +4432,6 @@ fn test_machine_descriptions_fit_the_petscii_boot_screen() {
     }
 }
 
-/// Baud rate screen: header(3) + blank + 9 options + blank + footer + prompt = 15.
-#[test]
-fn test_baud_screen_row_count() {
-    let rows = 3 + 1 + 9 + 1 + 1 + 1; // 16
-    assert!(rows <= 22, "baud screen is {} rows, exceeds 22", rows);
-}
-
-/// Flow control screen: header(3) + blank + 3 options + blank + footer + prompt = 10.
-#[test]
-fn test_flow_control_screen_row_count() {
-    let rows = 3 + 1 + 3 + 1 + 1 + 1; // 10
-    assert!(rows <= 22, "flow control screen is {} rows, exceeds 22", rows);
-}
-
-/// Data bits screen: header(3) + blank + 4 options + blank + footer + prompt = 11.
-#[test]
-fn test_data_bits_screen_row_count() {
-    let rows = 3 + 1 + 4 + 1 + 1 + 1; // 11
-    assert!(rows <= 22, "data bits screen is {} rows, exceeds 22", rows);
-}
-
-/// Parity screen: header(3) + blank + 3 options + blank + footer + prompt = 10.
-#[test]
-fn test_parity_screen_row_count() {
-    let rows = 3 + 1 + 3 + 1 + 1 + 1; // 10
-    assert!(rows <= 22, "parity screen is {} rows, exceeds 22", rows);
-}
-
-/// Stop bits screen: header(3) + blank + 2 options + blank + footer + prompt = 9.
-#[test]
-fn test_stop_bits_screen_row_count() {
-    let rows = 3 + 1 + 2 + 1 + 1 + 1; // 9
-    assert!(rows <= 22, "stop bits screen is {} rows, exceeds 22", rows);
-}
-
-/// Configuration menu static rows (no addresses):
-/// header(3) + blank + status(2) + blank + menu(4) + blank + footer(1) + prompt(1) = 14.
-/// The IP address list is dynamic; with addresses it adds a label + N addrs + blank.
-/// Typical machines have 1-3 addresses, fitting well within 22.
-#[test]
-fn test_config_menu_row_count() {
-    // CONFIGURATION submenu now carries the "Server addresses:" banner
-    // at the top (relocated here from Server Config, §4.7):
-    // header(3) + address block [label(1) + N addrs + ATD example(1)]
-    // + blank + 8 items (E, G, M, S, F, C, O, R) + blank + Q/H + prompt.
-    // Worst case is N = SERVER_ADDR_DISPLAY_CAP.
-    //
-    // `C` (CP/M) moved up from Other Settings, which was at exactly 22 rows
-    // while carrying the entry that keeps growing.  This screen had the room:
-    // 19 -> 20 in the worst case, and the worst case needs three detected
-    // addresses.
-    // `A` (Add-Ons) made it 21, and the `X` row (only while something waits
-    // to be resolved) 22: exactly full in the very worst case.
-    let submenu_rows = 3 + (1 + SERVER_ADDR_DISPLAY_CAP + 1) + 1 + 1 + 9 + 1 + 1 + 1; // 22
-    assert!(submenu_rows <= 22, "config submenu is {} rows, exceeds 22", submenu_rows);
-    // SERVER CONFIGURATION is counted by `test_server_config_screen_row_count`
-    // below, which reads the real rows.  The arithmetic that used to live here
-    // said 18 while the screen drew 20.
-}
-
 /// SERVER CONFIGURATION must fit a PETSCII screen, **counted from the rows it
 /// actually draws**.
 ///
@@ -4931,67 +4490,6 @@ fn test_server_config_screen_row_count() {
     assert_eq!(rows, 22, "the screen grew or shrank; check it still fits and update this");
 }
 
-/// Master/Slave sub-screen row budget.  The status rows differ by role, so both
-/// shapes are counted and the master must remain the worst case.
-///
-/// MASTER: header(3) + blank + 4 status (role, accept-relays,
-/// Kermit-to-slaves, the "Master/User/Pass: (slave only)" note) + blank +
-/// 4 item rows (R/A, K, M/P, U/W) + Q/H + prompt = 15, plus the §9 #10
-/// live-status block — "Registered remote ports:" header, up to 3 entries
-/// (RELAY_STATUS_CAP), an optional "+N more", and a trailing blank = 6 — so 21.
-///
-/// SLAVE: header(3) + blank + 6 status (role, the two "(master only)" notes,
-/// master host:port, user, pass) + blank + 4 item rows + Q/H + prompt = 17, plus
-/// up to 2 link lines and a blank = 3 — so 20.
-///
-/// (Transport is not exposed until the raw transport is implemented; SSH is the
-/// only mode.)
-///
-/// These counts are hand-maintained, and that has already drifted: `9f72b85`
-/// added *both* the Kermit-to-slaves status row and its `K` item row without
-/// touching this test, which went on asserting the old "5 status + 3 item"
-/// shape — a shape that was also wrong about which role shows five status rows.
-/// It happened to still total 21 for the master, so nothing overflowed, but the
-/// guard demonstrably cannot notice a new row.
-///
-/// **Headroom is one row.** At 21 of 22, adding a second row to this screen
-/// means lowering `RELAY_STATUS_CAP` or splitting the screen.
-#[test]
-fn test_master_slave_menu_row_count() {
-    let master_base = 3 + 1 + 4 + 1 + 4 + 1 + 1; // 15
-    let master_status_worst = 1 + 3 + 1 + 1; // header + cap + "+N more" + blank
-    let master_rows = master_base + master_status_worst; // 21
-    assert!(
-        master_rows <= 22,
-        "master/slave menu (master) is {} rows, exceeds 22",
-        master_rows,
-    );
-
-    let slave_base = 3 + 1 + 6 + 1 + 4 + 1 + 1; // 17
-    let slave_status_worst = 2 + 1; // up to 2 link lines + blank
-    let slave_rows = slave_base + slave_status_worst; // 20
-    assert!(
-        slave_rows <= 22,
-        "master/slave menu (slave) is {} rows, exceeds 22",
-        slave_rows,
-    );
-    assert!(
-        slave_rows <= master_rows,
-        "the master shape must stay the worst case ({} vs {}) — otherwise the \
-         budget above is guarding the wrong screen",
-        slave_rows,
-        master_rows,
-    );
-}
-
-/// Configuration help screen (ANSI): header(3) + blank + 15 content lines +
-/// blank + "Press any key" = 21 rows.
-#[test]
-fn test_config_help_screen_row_count() {
-    let rows = 3 + 1 + 15 + 1 + 1; // 21
-    assert!(rows <= 22, "config help screen is {} rows, exceeds 22", rows);
-}
-
 /// Configuration help lines (PETSCII) must fit 40 cols.
 #[test]
 fn test_config_help_lines_fit_petscii() {
@@ -5006,17 +4504,6 @@ fn test_config_help_lines_fit_petscii() {
     }
 }
 
-/// Security menu row count after the unified-credentials merge:
-/// header(3) + blank + login-status + blank + 2 creds (Username,
-/// Password) + blank + 4 items (L/U/P/R) + blank + Q/H + prompt
-/// = 16.  Previously 20 with separate telnet/SSH user+pass rows
-/// and S/W menu items.
-#[test]
-fn test_security_menu_row_count() {
-    let rows = 3 + 1 + 1 + 1 + 2 + 1 + 4 + 1 + 1 + 1; // 16
-    assert!(rows <= 22, "security menu is {} rows, exceeds 22", rows);
-}
-
 /// Security help lines (PETSCII) must fit 40 cols.
 #[test]
 fn test_security_help_lines_fit_petscii() {
@@ -5029,38 +4516,6 @@ fn test_security_help_lines_fit_petscii() {
             PETSCII_WIDTH,
         );
     }
-}
-
-/// Security help screen (PETSCII): header(3) + blank + 13 content +
-/// blank + "Press any key" = 19 rows.
-#[test]
-fn test_security_help_screen_row_count() {
-    let rows = 3 + 1 + 13 + 1 + 1; // 19
-    assert!(rows <= 22, "security help screen is {} rows, exceeds 22", rows);
-}
-
-/// Other settings menu row count:
-/// header(3) + blank + 5 values + blank + 8 item rows + blank + Q/H + prompt = 21
-/// (Verbose and GUI share a value row, folding 6 statuses into 5 lines; the
-/// last item row carries BOTH `L` Log file and `R` Restart server.)
-///
-/// The CP/M status left with its menu entry — it shared the gateway-debug row,
-/// so the row count is unchanged, but a status a screen cannot act on and does
-/// not say where to act on is worse than none.
-///
-/// **This screen used to be at exactly 22** — its own comment said a new entry
-/// had to pair with an existing one. Moving CP/M up to the CONFIGURATION menu
-/// as `C` bought a row back, which is most of why it moved: the screen with no
-/// room to spare was the one carrying the entry that keeps growing (an
-/// emulator, a disk-image wizard, a boot picker and a printer).
-///
-/// The `L`/`R` pairing is kept rather than spent on un-pairing them: two
-/// entries that read fine together are not worth the only spare row.
-#[test]
-fn test_other_settings_menu_row_count() {
-    let rows = 3 + 1 + 5 + 1 + 8 + 1 + 1 + 1; // 21
-    assert!(rows <= 22, "other settings menu is {} rows, exceeds 22", rows);
-    assert_eq!(rows, 21, "the CP/M entry moved out; this screen should have a row spare");
 }
 
 /// **A screen that asks a question has to be a screen.**
@@ -5111,37 +4566,11 @@ fn test_a_value_prompt_gets_its_own_screen() {
     assert!(rows <= 22, "the value prompt draws {rows} rows, over the PETSCII budget");
 }
 
-/// **The widest that screen's value rows can get, measured rather than eyeballed.**
-///
-/// The label column on OTHER SETTINGS widened by one when "AI API key" became
-/// "Groq API key", and the weather row was already at *exactly* 40 columns with
-/// the longest units word — so that one character would have wrapped a C64 and
-/// pushed a 22-row menu's prompt off the screen.  The location truncation gave
-/// the character back.
-///
-/// Written as the arithmetic rather than as a literal, so the next person to
-/// widen the column sees which term they are spending.
-#[test]
-fn test_weather_row_fits_petscii() {
-    let prefix = "  Weather:      ".len(); // the aligned label column
-    let location = 15; // `max_loc` on a Commodore
-    let units = " [metric]".len(); // the longest of auto / us / metric
-    assert!(
-        prefix + location + units <= PETSCII_WIDTH,
-        "the weather row is {} columns, over {PETSCII_WIDTH}",
-        prefix + location + units
-    );
-    // And every other value row on that screen shares the column.
-    for label in ["  Groq API key: ", "  Homepage:     ", "  Weather:      "] {
-        assert_eq!(label.len(), 16, "{label:?} is out of step with the column");
-    }
-}
-
 /// The Master/Slave screen's accept-relays row carries an inline "(SSH off!)"
 /// qualifier when the relay cannot possibly work, and it must still fit 40 cols.
 ///
 /// The qualifier rides on the existing status row **on purpose**: that screen is
-/// at 21 of its 22 rows (see `test_master_slave_menu_row_count`), so a separate
+/// at 21 of its 22 rows (`test_the_settings_screens_fit_a_c64_drawn`), so a separate
 /// warning line would spend the last of the headroom. This pins the widest form
 /// so a reworded qualifier can't silently wrap on a C64.
 #[test]
@@ -5160,15 +4589,6 @@ fn test_accept_relays_ssh_qualifier_fits_petscii() {
         help.iter().any(|l| l.contains("SSH")),
         "master/slave help never mentions that the relay needs SSH: {help:?}"
     );
-}
-
-/// Log-file submenu (Other Settings -> L) must fit the 22-row PETSCII screen.
-/// header(3) + blank + 5 values (state/file/rotate/keep/max-disk) + blank
-/// + 4 items (E/F/S/K) + blank + Q + prompt = 17, well inside the budget.
-#[test]
-fn test_log_settings_menu_row_count() {
-    let rows = 3 + 1 + 5 + 1 + 4 + 1 + 1 + 1; // 17
-    assert!(rows <= 22, "log settings menu is {} rows, exceeds 22", rows);
 }
 
 /// `numeric_confirmation_lines` itself: one line when it fits, two when it
@@ -5593,15 +5013,6 @@ fn test_punter_help_lines_fit_petscii() {
     }
 }
 
-/// Punter settings menu must fit the 22-row PETSCII screen.
-/// header(3) + blank + 6 value lines + blank + 8 items (B/N/I/F/M/G/D/R)
-/// + blank + Q/H + prompt = 22.
-#[test]
-fn test_punter_settings_menu_row_count() {
-    let rows = 3 + 1 + 6 + 1 + 8 + 1 + 1 + 1; // 22
-    assert!(rows <= 22, "punter settings menu is {} rows, exceeds 22", rows);
-}
-
 /// Other settings help must stay a SINGLE page in both widths.  Derived from
 /// the real help lines and the real page limit rather than a hand-copied row
 /// count: the list sits exactly at the limit, so an added entry silently spills
@@ -5659,19 +5070,6 @@ fn test_file_transfer_help_documents_the_terminal_key() {
             if petscii { "PETSCII" } else { "wide" },
         );
     }
-}
-
-#[test]
-fn test_file_transfer_settings_menu_row_count() {
-    // header(3) + blank + "Transfer dir:" + blank + eight menu rows
-    // (D X Y Z K P T R) + blank + the Q/H row, then the prompt.
-    //
-    // The eight used to be written `5` here while the screen drew seven, so
-    // this sum said 14 for a 16-row screen.  It never went red because it only
-    // asserts a ceiling, and the ceiling was far away — the drift is the reason
-    // the count is spelled out per group now rather than as bare numbers.
-    let rows = 3 + 1 + 1 + 1 + 8 + 1 + 1 + 1; // 17 incl. the prompt line
-    assert!(rows <= 22, "file transfer settings menu is {} rows, exceeds 22", rows);
 }
 
 // ─── paginate_help ─────────────────────────────────────
@@ -5827,42 +5225,6 @@ fn test_paginate_help_zero_max_panics() {
     let _ = TelnetSession::paginate_help(&["a"], 0);
 }
 
-/// The paging footer string must fit PETSCII width (40 cols).
-/// If this test fails, update the `show_help_page` footer format
-/// string.
-#[test]
-fn test_paging_footer_fits_petscii() {
-    let examples = [
-        "  Page 1/2 - next key, Q to quit",
-        "  Page 10/99 - next key, Q to quit",
-        "  Page 2/2 - Press any key.",
-        "  Press any key to continue.",
-    ];
-    for s in &examples {
-        assert!(
-            s.len() <= PETSCII_WIDTH,
-            "paging footer '{}' is {} chars, exceeds {}",
-            s, s.len(), PETSCII_WIDTH
-        );
-    }
-}
-
-/// XMODEM / YMODEM settings menu row count (shared renderer):
-/// header(3) + blank + 5 values + blank + 5 items + blank + Q/H + prompt = 18
-#[test]
-fn test_xmodem_settings_menu_row_count() {
-    let rows = 3 + 1 + 5 + 1 + 5 + 1 + 1 + 1; // 18
-    assert!(rows <= 22, "xmodem settings menu is {} rows, exceeds 22", rows);
-}
-
-/// ZMODEM settings menu row count:
-/// header(3) + blank + 4 values + blank + 5 items + blank + Q/H + prompt = 17
-#[test]
-fn test_zmodem_settings_menu_row_count() {
-    let rows = 3 + 1 + 4 + 1 + 5 + 1 + 1 + 1; // 17
-    assert!(rows <= 22, "zmodem settings menu is {} rows, exceeds 22", rows);
-}
-
 /// XMODEM settings help lines (PETSCII) must fit 40 cols.
 #[test]
 fn test_xmodem_help_lines_fit_petscii() {
@@ -6000,35 +5362,6 @@ fn test_file_transfer_help_lines_fit_petscii() {
             PETSCII_WIDTH,
         );
     }
-}
-
-/// XMODEM help screen (PETSCII): header(3) + blank + 15 content +
-/// blank + "Press any key" = 21 rows.
-#[test]
-fn test_xmodem_help_screen_row_count() {
-    let rows = 3 + 1 + 15 + 1 + 1; // 21
-    assert!(rows <= 22, "xmodem help screen is {} rows, exceeds 22", rows);
-}
-
-/// ZMODEM help screen (PETSCII): header(3) + blank + 15 content +
-/// blank + "Press any key" = 21 rows.  Content grew by +2 rows (Retry
-/// interval) but we trimmed the footer by -2, net 0.
-#[test]
-fn test_zmodem_help_screen_row_count() {
-    let rows = 3 + 1 + 15 + 1 + 1; // 21
-    assert!(rows <= 22, "zmodem help screen is {} rows, exceeds 22", rows);
-}
-
-/// File Transfer help screen (PETSCII): header(3) + blank + 13 content
-/// + blank + "Press any key" = 19 rows.
-#[test]
-fn test_file_transfer_help_screen_row_count() {
-    let rows = 3 + 1 + 13 + 1 + 1; // 19
-    assert!(
-        rows <= 22,
-        "file transfer help screen is {} rows, exceeds 22",
-        rows,
-    );
 }
 
 /// **Every menu prompt fits a C64, and every path-shaped one hangs off the
@@ -6218,40 +5551,6 @@ fn test_every_menu_prompt_fits_petscii_and_shares_the_main_menu_root() {
     );
 }
 
-/// Every per-protocol settings page must render its status rows
-/// (value column) within PETSCII width.  The longest rendered
-/// status line is `  Applies to:    <applies_to>`, with the
-/// `applies_to` values below plugged into `xmodem_family_settings`.
-#[test]
-fn test_xmodem_family_applies_to_lines_fit_petscii() {
-    for applies_to in &["XMODEM family", "XMODEM family (shared)"] {
-        let line = format!("  Applies to:    {}", applies_to);
-        assert!(
-            line.len() <= PETSCII_WIDTH,
-            "'Applies to' line '{}' is {} chars, exceeds {}",
-            line,
-            line.len(),
-            PETSCII_WIDTH,
-        );
-    }
-}
-
-/// Modem help screen (ANSI): header(3) + blank + 16 content lines +
-/// blank + "Press any key" = 22 rows.
-#[test]
-fn test_modem_help_screen_row_count() {
-    let rows = 3 + 1 + 16 + 1 + 1; // 22
-    assert!(rows <= 22, "modem help screen is {} rows, exceeds 22", rows);
-}
-
-/// Main help screen: header(3) + blank + 16 content lines +
-/// blank + "Press any key" = 22 rows.
-#[test]
-fn test_main_help_screen_row_count() {
-    let rows = 3 + 1 + 16 + 1 + 1; // 22
-    assert!(rows <= 22, "main help screen is {} rows, exceeds 22", rows);
-}
-
 /// Serial Gateway pre-connect screen, counted from the screen itself: every
 /// `send_line` between its clear and the "Connect now?" prompt (the erase-fold
 /// warning's loop counts as its lines, the PETSCII `<-` hint as one), plus the
@@ -6271,45 +5570,6 @@ fn test_serial_gateway_screen_row_count() {
     let rows = lines + hint + 1;
     assert!(rows > 15, "counted only {rows} rows -- the window is wrong");
     assert!(rows <= 22, "serial gateway screen is {} rows, exceeds 22", rows);
-}
-
-/// Every fixed line in the Serial Gateway screen must fit PETSCII
-/// width.  The Port line varies with the configured device path
-/// but the chrome around it does not — those are the lines we can
-/// pin down.
-#[test]
-fn test_serial_gateway_lines_fit_petscii() {
-    let fixed = [
-        "  SERIAL GATEWAY",
-        // The ANSI wording is never drawn on a C64.
-        "  Press <- twice quickly to disconnect.",
-        "  A single ESC is forwarded so",
-        "  editors like vi keep working.",
-        "  Connect now? (Y/N): ",
-        "  Acquiring serial port...",
-        "  Connected.",
-        "  Serial bridge closed.",
-        "  Press any key to continue.",
-    ];
-    for line in &fixed {
-        assert!(
-            line.len() <= PETSCII_WIDTH,
-            "serial-gateway line '{}' is {} chars, exceeds {}",
-            line,
-            line.len(),
-            PETSCII_WIDTH,
-        );
-    }
-    // The Port line carries the full device path.  Confirm the
-    // template fits with a realistically long path.
-    let port = "  Port: /dev/ttyUSB10";
-    assert!(port.len() <= PETSCII_WIDTH, "port line {} chars", port.len());
-    // Highest baud anyone is realistically setting.
-    let baud = "  Baud: 115200";
-    assert!(baud.len() <= PETSCII_WIDTH, "baud line {} chars", baud.len());
-    // Worst-case data line: 8N1 flow=software.
-    let data = "  Data: 8N1 flow=software";
-    assert!(data.len() <= PETSCII_WIDTH, "data line {} chars", data.len());
 }
 
 /// Per-port picker rows in `gateway_serial_picker` and
@@ -6707,168 +5967,6 @@ fn test_modem_help_lines_fit_petscii() {
     }
 }
 
-/// Separator width must match terminal type.  PETSCII intentionally
-/// stays one column shy of `PETSCII_WIDTH` so a divider on a 40-col
-/// C64 doesn't auto-wrap and eat an extra row.
-#[test]
-fn test_separator_widths() {
-    assert_eq!("=".repeat(PETSCII_WIDTH - 1).len(), 39);
-    assert_eq!("=".repeat(56).len(), 56); // ANSI/ASCII separator
-}
-
-/// PAGE_CONTENT_LINES must leave room for header and footer within 22 rows.
-#[test]
-fn test_page_content_lines_fits_screen() {
-    let overhead = 3 + 3; // header (sep+title+sep) + footer (pos+nav+prompt)
-    assert!(
-        TelnetSession::PAGE_CONTENT_LINES + overhead <= 22,
-        "PAGE_CONTENT_LINES {} + overhead {} = {} exceeds 22",
-        TelnetSession::PAGE_CONTENT_LINES,
-        overhead,
-        TelnetSession::PAGE_CONTENT_LINES + overhead,
-    );
-}
-
-/// TRANSFER_PAGE_SIZE must fit within 22 rows with header and footer.
-#[test]
-fn test_transfer_page_size_fits_screen() {
-    let overhead = 3 + 2 + 5; // header + col headers + footer
-    assert!(
-        TelnetSession::TRANSFER_PAGE_SIZE + overhead <= 22,
-        "TRANSFER_PAGE_SIZE {} + overhead {} = {} exceeds 22",
-        TelnetSession::TRANSFER_PAGE_SIZE,
-        overhead,
-        TelnetSession::TRANSFER_PAGE_SIZE + overhead,
-    );
-}
-
-/// File listing column format must fit PETSCII width.
-/// Format: "  XX. FILENAME_22_CHARS_____ SIZE"
-#[test]
-fn test_file_listing_line_fits_petscii() {
-    // Worst case: "  10. 1234567890123456789012 1023 B"
-    let line = format!("  {:>2}. {:<22} {}", 10, "a]".repeat(11), "1023 B");
-    assert!(
-        line.len() <= PETSCII_WIDTH,
-        "file listing line '{}' is {} chars, exceeds {}",
-        line,
-        line.len(),
-        PETSCII_WIDTH,
-    );
-}
-
-/// Download/delete column header must fit PETSCII width.
-#[test]
-fn test_file_listing_header_fits_petscii() {
-    let header = format!("   {} {:<22} {}", "#.", "Filename", "Size");
-    // Without color codes, just the visible text
-    assert!(
-        header.len() <= PETSCII_WIDTH,
-        "column header '{}' is {} chars, exceeds {}",
-        header,
-        header.len(),
-        PETSCII_WIDTH,
-    );
-}
-
-/// File listing divider must fit PETSCII width.
-#[test]
-fn test_file_listing_divider_fits_petscii() {
-    let divider = format!("  {}", "-".repeat(36));
-    assert!(
-        divider.len() <= PETSCII_WIDTH,
-        "divider '{}' is {} chars, exceeds {}",
-        divider,
-        divider.len(),
-        PETSCII_WIDTH,
-    );
-}
-
-// ─── Pagination math ─────────────────────────────────
-
-#[test]
-fn test_pagination_zero_files() {
-    let files: Vec<(String, u64)> = vec![];
-    assert!(files.is_empty());
-}
-
-#[test]
-fn test_pagination_exactly_one_page() {
-    let page_size = TelnetSession::TRANSFER_PAGE_SIZE;
-    let files: Vec<usize> = (0..page_size).collect();
-    let total_pages = files.len().div_ceil(page_size);
-    assert_eq!(total_pages, 1);
-    assert_eq!(files.len(), page_size);
-}
-
-#[test]
-fn test_pagination_one_over_page() {
-    let page_size = TelnetSession::TRANSFER_PAGE_SIZE;
-    let files: Vec<usize> = (0..page_size + 1).collect();
-    let total_pages = files.len().div_ceil(page_size);
-    assert_eq!(total_pages, 2);
-    // Page 1
-    let offset = 0;
-    let end = (offset + page_size).min(files.len());
-    assert_eq!(end - offset, page_size);
-    // Page 2
-    let offset = page_size;
-    let end = (offset + page_size).min(files.len());
-    assert_eq!(end - offset, 1);
-}
-
-#[test]
-fn test_pagination_many_files() {
-    let page_size = TelnetSession::TRANSFER_PAGE_SIZE;
-    let count: usize = 105;
-    let total_pages = count.div_ceil(page_size);
-    assert_eq!(total_pages, 11); // 10 full pages + 1 partial
-    // Last page
-    let offset = (total_pages - 1) * page_size;
-    let end = (offset + page_size).min(count);
-    assert_eq!(end - offset, 5); // 105 - 100 = 5
-}
-
-#[test]
-fn test_ai_pagination_single_line() {
-    let page_h = TelnetSession::PAGE_CONTENT_LINES;
-    let total = 1;
-    let scroll = 0;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, 1);
-    assert_eq!(scroll, 0);  // no prev
-    assert!(end >= total);  // no next
-}
-
-#[test]
-fn test_ai_pagination_exactly_one_page() {
-    let page_h = TelnetSession::PAGE_CONTENT_LINES;
-    let total = page_h;
-    let scroll = 0;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, page_h);
-    assert_eq!(scroll, 0);
-    assert!(end >= total);
-}
-
-#[test]
-fn test_ai_pagination_two_pages() {
-    let page_h = TelnetSession::PAGE_CONTENT_LINES;
-    let total = page_h + 5;
-    // Page 1
-    let scroll = 0;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, page_h);
-    assert!(end < total); // has next
-    // Page 2
-    let scroll = page_h;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, total);
-    assert_eq!(end - scroll, 5);
-    assert!(scroll > 0);     // has prev
-    assert!(end >= total);   // no next
-}
-
 // ─── XMODEM constants ────────────────────────────────
 
 #[test]
@@ -7019,218 +6117,6 @@ async fn test_the_browser_page_fills_the_screen_and_no_more() {
     }
 }
 
-// ─── Web browser pagination ──────────────────────────
-
-#[test]
-fn test_web_pagination_single_line() {
-    let page_h = TelnetSession::WEB_PAGE_HEIGHT_PETSCII;
-    let total = 1;
-    let scroll = 0;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, 1);
-    assert!(scroll == 0);   // no prev
-    assert!(end >= total);   // no next
-}
-
-#[test]
-fn test_web_pagination_exact_page() {
-    let page_h = TelnetSession::WEB_PAGE_HEIGHT_PETSCII;
-    let total = page_h;
-    let scroll = 0;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, page_h);
-    assert!(end >= total); // no next
-}
-
-#[test]
-fn test_web_pagination_two_pages() {
-    let page_h = TelnetSession::WEB_PAGE_HEIGHT_PETSCII;
-    let total = page_h + 5;
-    // Page 1
-    let scroll = 0;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, page_h);
-    assert!(end < total); // has next
-    // Page 2
-    let scroll = page_h;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, total);
-    assert!(scroll > 0);    // has prev
-    assert!(end >= total);   // no next
-}
-
-// ─── Web browser top/end navigation ──────────────────
-
-#[test]
-fn test_web_end_scroll_calculation() {
-    let page_h = TelnetSession::WEB_PAGE_HEIGHT_PETSCII;
-    let total = 100;
-    // E command: scroll = total - page_h
-    let scroll = total - page_h;
-    let end = (scroll + page_h).min(total);
-    assert_eq!(end, total); // last line visible
-    assert_eq!(end - scroll, page_h); // full page
-}
-
-#[test]
-fn test_web_end_scroll_short_page() {
-    let page_h = TelnetSession::WEB_PAGE_HEIGHT_PETSCII;
-    let total: usize = 5;
-    // E command when total <= page_h: scroll stays 0
-    let scroll = total.saturating_sub(page_h);
-    assert_eq!(scroll, 0);
-}
-
-// ─── Web search ──────────────────────────────────────
-
-#[test]
-fn test_web_search_logic_finds_match() {
-    let lines: Vec<String> = vec![
-        "Hello world".to_string(),
-        "Foo bar".to_string(),
-        "Rust programming".to_string(),
-        "More text".to_string(),
-    ];
-    let query = "rust";
-    let total = lines.len();
-    let start_line = 1; // scroll (0) + 1
-    let mut found = None;
-    for offset in 0..total {
-        let idx = (start_line + offset) % total;
-        if lines[idx].to_ascii_lowercase().contains(query) {
-            found = Some(idx);
-            break;
-        }
-    }
-    assert_eq!(found, Some(2));
-}
-
-#[test]
-fn test_web_search_wraps_around() {
-    let lines: Vec<String> = vec![
-        "Match here".to_string(),
-        "No match".to_string(),
-        "No match".to_string(),
-    ];
-    let query = "match here";
-    let total = lines.len();
-    let start_line = 1 + 1; // searching from scroll=1, so start at 2
-    let mut found = None;
-    for offset in 0..total {
-        let idx = (start_line + offset) % total;
-        if lines[idx].to_ascii_lowercase().contains(query) {
-            found = Some(idx);
-            break;
-        }
-    }
-    assert_eq!(found, Some(0)); // wraps around to line 0
-}
-
-#[test]
-fn test_web_search_no_match() {
-    let lines: Vec<String> = vec![
-        "Hello".to_string(),
-        "World".to_string(),
-    ];
-    let query = "xyz";
-    let total = lines.len();
-    let start_line = 1; // scroll (0) + 1
-    let mut found = None;
-    for offset in 0..total {
-        let idx = (start_line + offset) % total;
-        if lines[idx].to_ascii_lowercase().contains(query) {
-            found = Some(idx);
-            break;
-        }
-    }
-    assert!(found.is_none());
-}
-
-// ─── Web history with scroll ─────────────────────────
-
-#[test]
-fn test_web_history_stores_scroll() {
-    let mut history: Vec<(String, usize)> = Vec::new();
-    history.push(("https://page1.com".to_string(), 42));
-    history.push(("https://page2.com".to_string(), 0));
-    assert_eq!(history.last().unwrap().1, 0);
-    history.pop();
-    assert_eq!(history.last().unwrap().1, 42);
-}
-
-#[test]
-fn test_web_history_cap_with_scroll() {
-    let max = TelnetSession::WEB_MAX_HISTORY;
-    let mut history: Vec<(String, usize)> = Vec::new();
-    for i in 0..max {
-        history.push((format!("https://page{}.com", i), i * 10));
-    }
-    assert_eq!(history.len(), max);
-    // Push one more — evict oldest
-    history.push(("https://new.com".to_string(), 99));
-    if history.len() > max {
-        history.remove(0);
-    }
-    assert_eq!(history.len(), max);
-    assert_eq!(history[0].0, "https://page1.com");
-    assert_eq!(history.last().unwrap().1, 99);
-}
-
-// ─── Bookmarks UI layout ─────────────────────────────
-
-#[test]
-fn test_bookmarks_screen_lines_fit_petscii() {
-    let lines = [
-        "  BOOKMARKS",
-        "  #=Open D=Delete",
-        "  Page 10/10 N=Next P=Prev",
-    ];
-    for line in &lines {
-        assert!(
-            line.len() <= PETSCII_WIDTH,
-            "line '{}' is {} chars, exceeds {}",
-            line, line.len(), PETSCII_WIDTH,
-        );
-    }
-}
-
-#[test]
-fn test_bookmark_entry_fits_petscii() {
-    // Worst case: "  100. " (MAX_BOOKMARKS) + 30 chars title
-    let line = format!("  {:>2}. {}", 100, "a".repeat(30));
-    assert!(
-        line.len() <= PETSCII_WIDTH,
-        "bookmark entry '{}' is {} chars, exceeds {}",
-        line, line.len(), PETSCII_WIDTH,
-    );
-}
-
-// ─── Troubleshooting ─────────────────────────────────
-
-#[test]
-fn test_troubleshooting_lines_fit_petscii() {
-    let lines = [
-        "  CHARACTER TROUBLESHOOTING",
-        "  Client:   Serial modem",
-        "  Terminal: PETSCII",
-        "  IAC esc:  Off",
-        "  Press any key to see its hex value.",
-        "  Press <- twice to return to menu.",
-        "  Key: 0x1B ( 27) = ESC",
-        "  Key: 0x41 ( 65) = 'A'",
-        "  Key: 0x14 ( 20) = DC4/C64-DEL",
-        "  Key: 0x9D (157) = C64-LEFT",
-        "  Returning to main menu...",
-    ];
-    for line in &lines {
-        assert!(
-            line.len() <= PETSCII_WIDTH,
-            "troubleshooting line '{}' is {} chars, exceeds {}",
-            line, line.len(), PETSCII_WIDTH,
-        );
-    }
-}
-
 // ─── Help screen ──────────────────────────────────────
 
 #[test]
@@ -7272,28 +6158,6 @@ fn test_web_help_pages_fit_the_screen() {
         let wanted: Vec<&str> = lines.iter().copied().filter(|l| !l.is_empty()).collect();
         assert_eq!(joined.iter().copied().filter(|l| !l.is_empty()).collect::<Vec<_>>(), wanted);
     }
-}
-
-// ─── URL/Search prompt ───────────────────────────────
-
-#[test]
-fn test_url_search_prompt_fits_petscii() {
-    let prompt = "  URL/Search: ";
-    assert!(
-        prompt.len() <= PETSCII_WIDTH,
-        "prompt '{}' is {} chars, exceeds {}",
-        prompt, prompt.len(), PETSCII_WIDTH,
-    );
-}
-
-#[test]
-fn test_find_prompt_fits_petscii() {
-    let prompt = "  Find: ";
-    assert!(
-        prompt.len() <= PETSCII_WIDTH,
-        "prompt '{}' is {} chars, exceeds {}",
-        prompt, prompt.len(), PETSCII_WIDTH,
-    );
 }
 
 // ─── Telnet option negotiation ───────────────────────
@@ -9279,6 +8143,14 @@ mod qmethod_proptest {
     use super::*;
     use proptest::prelude::*;
 
+    /// What a gateway that starts no negotiation of its own says yes to.
+    fn reactive_accepts(verb: u8, opt: u8) -> bool {
+        match verb {
+            DO => matches!(opt, OPT_ECHO | OPT_BINARY),
+            _ => opt == OPT_BINARY,
+        }
+    }
+
     #[derive(Debug, Clone)]
     enum Op {
         RecvWill(u8),
@@ -9502,20 +8374,26 @@ mod qmethod_proptest {
             for op in &ops {
                 apply(&mut iac, op, &mut data, &mut replies);
             }
-            // Walk the reply stream: if we see an accepting verb it
-            // must be DO ECHO or the byte sequence must be part of a
-            // refusal cycle from an active-change helper.  For the
-            // simpler check, verify there are no SB sequences at all
-            // (reactive mode never emits subnegotiations).
-            let mut i = 0;
-            while i + 1 < replies.len() {
-                if replies[i] == IAC && replies[i + 1] == SB {
-                    panic!(
-                        "reactive mode emitted SB subnegotiation: \
-                         replies = {:?}", replies,
-                    );
+            // Every reply is a three-byte negotiation, never a
+            // subnegotiation, and accepts only what a bridge that starts
+            // nothing itself accepts -- or what the session asked for
+            // (`LocalEnable`, our WILL).
+            let asked: Vec<u8> = ops
+                .iter()
+                .filter_map(|o| if let Op::LocalEnable(opt) = o { Some(*opt) } else { None })
+                .collect();
+            for r in replies.chunks(3) {
+                prop_assert!(r.len() == 3 && r[0] == IAC && r[1] != SB, "not a plain negotiation: {replies:?}");
+                match r[1] {
+                    DO => prop_assert!(reactive_accepts(DO, r[2]), "accepted a WILL {}: {replies:?}", r[2]),
+                    WILL => prop_assert!(
+                        reactive_accepts(WILL, r[2]) || asked.contains(&r[2]),
+                        "accepted a DO {}: {replies:?}",
+                        r[2],
+                    ),
+                    WONT | DONT => {}
+                    other => prop_assert!(false, "verb {other}: {replies:?}"),
                 }
-                i += 1;
             }
         }
     }
@@ -9791,6 +8669,12 @@ fn test_the_telnet_bridge_follows_the_callers_binary() {
     let mut out = Vec::new();
     iac.caller_binary(true, &mut out);
     assert!(out.is_empty(), "asked a peer not known to speak telnet: {out:?}");
+    for b in [IAC, WILL, OPT_ECHO] {
+        iac.feed(b, &mut Vec::new(), &mut out);
+    }
+    out.clear();
+    iac.ask_binary(&mut out);
+    assert_eq!(out, vec![IAC, WILL, OPT_BINARY, IAC, DO, OPT_BINARY], "the ask left our side out");
 }
 
 /// **Every bridge answers, and the SSH Gateway's fold follows BINARY live.**
@@ -11957,9 +10841,8 @@ async fn test_poll_once_probes_without_arming_a_timer() {
 /// lines are emitted inline rather than from an extracted function.
 #[test]
 fn test_cpmemu_trust_warning_fits_petscii() {
-    // Exactly the strings the two screens send, in order.
-    let banner = ["WARNING: Be sure you trust the CP/M", "files you run in the emulator."];
-    let config_screen = ["Be sure you trust the CP/M files", "you run in the emulator."];
+    let banner = crate::telnet::cpm_emu::TRUST_BANNER;
+    let config_screen = crate::telnet::cpm_emu::TRUST_SETTINGS;
 
     for (screen, lines) in [("banner", &banner), ("config screen", &config_screen)] {
         for line in lines.iter() {
@@ -12451,11 +11334,16 @@ fn test_the_transfer_outcome_fits_a_40_column_screen() {
     // is six digits of seconds.  `u32::MAX` bytes is kept as a hard upper
     // bound even though MAX_FILE_SIZE forbids it -- if a future cap rises,
     // this is what notices.
+    let long = std::time::Duration::from_millis(223_200_900);
+    let one = |n: usize| vec![("a.bin".to_string(), n)];
+    let many = vec![("a.bin".to_string(), 1); 999];
+    let skipped = vec![("b.bin".to_string(), "exists"); 999];
     let notes = [
-        format!("Sent {} bytes, {:.1}s", u32::MAX, 223_200.9),
-        format!("Rcvd {} bytes, {:.1}s", u32::MAX, 223_200.9),
-        format!("Rcvd {} file(s), {} skipped", 999, 999),
+        TelnetSession::bytes_note("Sent", u32::MAX as usize, long),
+        TelnetSession::upload_note(&one(u32::MAX as usize), &[], &None, long).text,
+        TelnetSession::upload_note(&many, &skipped, &None, long).text,
     ];
+    assert!(notes[1].contains("4294967295 bytes") && notes[2].contains("999 skipped"), "{notes:?}");
     for n in &notes {
         // **Assert the line is UNCHANGED, not that it fits.**  Asserting the
         // length was asserting `truncate_to_width`'s own postcondition, so
@@ -12715,7 +11603,7 @@ async fn test_a_transfer_arms_the_menu_prompt_exactly_once() {
     .await
     .expect("the post-transfer prompt must not hang");
     done.expect("it must not error on a real key");
-    let _peer = keypress.await.unwrap();
+    let mut peer = keypress.await.unwrap();
 
     assert!(
         session.arm_next_prompt,
@@ -12723,12 +11611,22 @@ async fn test_a_transfer_arms_the_menu_prompt_exactly_once() {
          Punter's trailing `D` selected Download a file"
     );
 
-    // Taken, not left set: a second menu prompt is the operator's own.
-    assert!(std::mem::take(&mut session.arm_next_prompt));
-    assert!(
-        !session.arm_next_prompt,
-        "the arming must apply to one prompt only"
-    );
+    // The next prompt drops what arrives as it opens, and takes a later key.
+    peer.write_all(b"d").await.unwrap();
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        peer.write_all(b"x").await.unwrap();
+        peer
+    });
+    let wait = std::time::Duration::from_secs(20);
+    let got = tokio::time::timeout(wait, session.get_menu_input(false)).await.expect("hung").unwrap();
+    assert_eq!(got.as_deref(), Some("x"), "the protocol's leftover answered the menu");
+    let mut peer = late.await.unwrap();
+    assert!(!session.arm_next_prompt, "the arming must apply to one prompt only");
+    // The one after is the operator's own: a key already waiting counts.
+    peer.write_all(b"d").await.unwrap();
+    let got = tokio::time::timeout(wait, session.get_menu_input(false)).await.expect("hung").unwrap();
+    assert_eq!(got.as_deref(), Some("d"), "a second prompt dropped the operator's key");
 }
 
 /// The post-transfer prompt is re-offered until somebody answers it.
@@ -14160,7 +13058,15 @@ fn test_only_the_door_builds_an_inherited_context() {
         let src = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{name}: {e}"));
         // Product code only: these files carry their own `#[cfg(test)]`
         // modules, which may legitimately build a context.
-        let product = src.split("\n#[cfg(test)]").next().unwrap_or(&src);
+        // Up to the test MODULE: a file can hold a test-only item near its top
+        // (`cpm_mount_ui.rs` has one at line 36), and cutting there left a
+        // thousand lines unread.
+        let src = src.replace("\r\n", "\n");
+        let product = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or(&src);
+        assert!(
+            product.len() * 3 > src.len() || src.contains("\n#[cfg(test)]\nmod "),
+            "{name}: most of the file was not read"
+        );
         let code: String = product
             .lines()
             .filter(|l| !l.trim_start().starts_with("//"))
@@ -15117,7 +14023,7 @@ fn test_no_port_settings_row_builds_its_own_columns() {
 /// The `Computer:` row must fit at the longest name it can ever carry.
 ///
 /// **Its width comes from a runtime value, so no fixture measures it.**  The
-/// hand-copied list in `test_all_menu_items_fit_petscii` held
+/// hand-copied list this replaced held
 /// `"  Computer: raspberrypi"` — an invented eleven-character name that is
 /// safe by accident — and `test_more_menu_rows_fit_the_screen` measures
 /// whatever `/etc/hostname` happens to say on the machine running the suite.
@@ -16602,12 +15508,15 @@ where
         out
     });
     wr.write_all(keys).await.unwrap();
-    let sess = tokio::time::timeout(std::time::Duration::from_secs(10), run(sess))
-        .await
-        .expect("the screen never left");
-    drop(sess);
+    let left = tokio::time::timeout(std::time::Duration::from_secs(10), run(sess)).await;
+    let left = left.map(drop);
     drop(wr);
     let out = drain.await.unwrap();
+    if left.is_err() {
+        let last = out.rsplit(|&b| b == PETSCII_CLEAR).next().unwrap_or_default();
+        let last = String::from_utf8_lossy(last).replace('\r', "\n");
+        panic!("the keys {:?} never left the screen; the last it drew:\n{last}", String::from_utf8_lossy(keys));
+    }
     out.split(|&b| b == PETSCII_CLEAR)
         .skip(1)
         .map(|frame| {
@@ -20349,4 +19258,426 @@ async fn test_the_kermit_listener_takes_no_more_than_max_sessions() {
     stop.store(true, Ordering::SeqCst);
     wake.notify_waiters();
     assert!(freed, "a caller that left kept its place");
+}
+
+// ─── The screens, drawn ──────────────────────────────
+
+/// The running settings swapped for a test's own, in memory only, and put
+/// back however the test ends.  Hold `CONFIG_TEST_LOCK` with it.
+struct SwappedConfig(Option<crate::config::Config>);
+impl SwappedConfig {
+    fn new(cfg: crate::config::Config) -> Self {
+        SwappedConfig(crate::config::swap_config_for_test(Some(cfg)))
+    }
+}
+impl Drop for SwappedConfig {
+    fn drop(&mut self) {
+        crate::config::swap_config_for_test(self.0.take());
+    }
+}
+
+/// Settings as long and as large as the config takes, both ports set up.
+fn widest_config() -> crate::config::Config {
+    let mut c = crate::config::Config::default();
+    let long = "a-rather-long-name-somebody-might-well-type.example.net";
+    for s in [
+        &mut c.username,
+        &mut c.password,
+        &mut c.transfer_dir,
+        &mut c.groq_api_key,
+        &mut c.ai_model,
+        &mut c.browser_homepage,
+        &mut c.weather_location,
+        &mut c.log_file,
+        &mut c.addon_display,
+        &mut c.addons_disabled,
+        &mut c.cpm_boot_image,
+        &mut c.slave_master_host,
+        &mut c.slave_master_username,
+        &mut c.slave_master_password,
+    ] {
+        *s = long.into();
+    }
+    c.weather_units = "metric".into();
+    c.ftp_passive_ports = "50000-50100".into();
+    c.log_to_file = true;
+    (c.log_max_size_kb, c.log_max_files) = (99_999_999, crate::config::MAX_LOG_MAX_FILES);
+    (c.max_sessions, c.conn_rate_max, c.conn_rate_window_secs) = (9999, 99_999, 99_999);
+    c.idle_timeout_secs = u64::MAX;
+    for v in [
+        &mut c.xmodem_negotiation_timeout,
+        &mut c.xmodem_block_timeout,
+        &mut c.xmodem_negotiation_retry_interval,
+        &mut c.zmodem_negotiation_timeout,
+        &mut c.zmodem_frame_timeout,
+        &mut c.zmodem_negotiation_retry_interval,
+        &mut c.kermit_negotiation_timeout,
+        &mut c.kermit_packet_timeout,
+        &mut c.kermit_idle_timeout,
+        &mut c.punter_negotiation_timeout,
+        &mut c.punter_block_timeout,
+        &mut c.punter_negotiation_retry_interval,
+    ] {
+        *v = u64::MAX;
+    }
+    c.xmodem_max_retries = usize::MAX;
+    for v in [
+        &mut c.zmodem_max_retries,
+        &mut c.kermit_max_retries,
+        &mut c.kermit_resume_max_age_hours,
+        &mut c.punter_max_retries,
+        &mut c.punter_max_bad_rounds,
+        &mut c.cpm_emu_max_minstr,
+    ] {
+        *v = u32::MAX;
+    }
+    c.clamp_transfer_limits();
+    (c.kermit_max_packet_length, c.kermit_window_size, c.punter_block_size) = (9024, 31, 255);
+    for p in [
+        &mut c.telnet_port,
+        &mut c.ssh_port,
+        &mut c.web_port,
+        &mut c.ftp_port,
+        &mut c.kermit_server_port,
+        &mut c.slave_master_port,
+    ] {
+        *p = 65_535;
+    }
+    for id in crate::config::SERIAL_PORT_IDS {
+        let p = c.port_mut(id);
+        (p.enabled, p.mode, p.baud) = (true, "console".into(), 115_200);
+        p.port = "/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A10KXYZ-if00-port0".into();
+    }
+    c
+}
+
+/// What is wrong with these frames for a C64: more than 22 rows, a row that
+/// fills the line (the 40th column wraps, and the CR after it costs a row),
+/// or next to nothing drawn.
+fn c64_misfits(what: &str, frames: &[Vec<String>]) -> Vec<String> {
+    let mut bad = Vec::new();
+    if frames.is_empty() {
+        bad.push(format!("{what}: nothing drawn"));
+    }
+    for (i, f) in frames.iter().enumerate() {
+        if f.len() > 22 {
+            bad.push(format!("{what} (screen {i}): {} rows:\n{}", f.len(), f.join("\n")));
+        }
+        if f.len() < 6 {
+            bad.push(format!("{what} (screen {i}): only {} rows:\n{}", f.len(), f.join("\n")));
+        }
+        for l in f.iter().filter(|l| l.chars().count() > 39) {
+            bad.push(format!("{what} (screen {i}): {} columns: {l:?}", l.chars().count()));
+        }
+    }
+    bad
+}
+
+/// **The settings screens fit a C64, drawn**, with the longest names and the
+/// largest numbers the config takes.  Replaces some twenty tests that added
+/// up a screen's rows from numbers written in the test, or measured a copy of
+/// its text: none could fail on a change to the screen, and Other Settings
+/// had grown to 23 rows behind one that said 21.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // test serializers, held for the whole test
+async fn test_the_settings_screens_fit_a_c64_drawn() {
+    use crate::config::SerialPortId;
+    let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+    let _relay = crate::relay::key_auth_test_lock();
+    let mut bad: Vec<String> = Vec::new();
+    macro_rules! draw {
+        ($what:expr, $keys:expr, $s:ident => $draw:expr) => {{
+            let frames = petscii_frames($keys, |mut $s| async move {
+                let _ = $draw.await;
+                $s
+            })
+            .await;
+            bad.extend(c64_misfits(&$what, &frames));
+            frames
+        }};
+    }
+    // Every switch both ways, since a row can depend on one.
+    for on in [true, false] {
+        let mut cfg = widest_config();
+        for b in [
+            &mut cfg.verbose,
+            &mut cfg.enable_console,
+            &mut cfg.gateway_debug,
+            &mut cfg.security_enabled,
+            &mut cfg.cpm_emu_enabled,
+            &mut cfg.kermit_streaming,
+            &mut cfg.punter_hangup_on_failure,
+            &mut cfg.disable_ip_safety,
+            &mut cfg.disable_gateway_connections,
+            &mut cfg.kermit_server_enabled,
+            &mut cfg.ftp_enabled,
+            &mut cfg.telnet_gateway_raw,
+        ] {
+            *b = on;
+        }
+        if !on {
+            cfg.idle_timeout_secs = 0;
+            cfg.kermit_idle_timeout = 0;
+            cfg.kermit_block_check_type = 1;
+            cfg.cpm_boot_image = String::new();
+        } else {
+            cfg.cpm_cpu = crate::cpm::cpu::CPU_8080.into();
+            cfg.cpm_printer = crate::cpm::printer::PRINTER_ODT.into();
+            cfg.cpm_boot_machine = "console_04_cuter".into();
+        }
+        let _swap = SwappedConfig::new(cfg);
+        let n = |s: &str| format!("{s}, switches {on}");
+        draw!(n("Configuration"), b"q", s => s.configuration());
+        let other = draw!(n("Other Settings"), b"q", s => s.other_settings());
+        assert_eq!(other[0].len(), 22, "Other Settings is full; the next entry must share a row:\n{}", other[0].join("\n"));
+        draw!(n("Log settings"), b"q", s => s.log_settings());
+        draw!(n("CP/M settings"), b"q", s => s.cpm_settings());
+        draw!(n("CP/M modem"), b"q", s => s.cpm_modem_settings());
+        draw!(n("CP/M printer"), b"q", s => s.cpm_printer_settings());
+        draw!(n("CP/M boot"), b"q", s => s.cpm_boot_settings());
+        draw!(n("Security"), b"q", s => s.security_settings());
+        draw!(n("Server"), b"q", s => s.server_configuration());
+        draw!(n("Gateway"), b"q", s => s.gateway_configuration());
+        draw!(n("File Transfer settings"), b"q", s => s.file_transfer_settings());
+        draw!(n("XMODEM"), b"q", s => s.xmodem_settings());
+        draw!(n("YMODEM"), b"q", s => s.ymodem_settings());
+        draw!(n("ZMODEM"), b"q", s => s.zmodem_settings());
+        draw!(n("Punter"), b"q", s => s.punter_settings());
+        let both = draw!(n("Kermit"), b"mq", s => s.kermit_settings());
+        assert!(both.len() >= 2, "the settings page behind M was not drawn");
+        for id in crate::config::SERIAL_PORT_IDS {
+            draw!(n("Baud"), b"q", s => s.modem_set_baud(id));
+            draw!(n("Flow control"), b"q", s => s.modem_set_flow(id));
+            draw!(n("Data bits"), b"q", s => s.modem_set_data_params(id));
+        }
+        draw!(n("Serial gateway"), b"n", s => s.gateway_serial_local(SerialPortId::A));
+    }
+
+    // Master / Slave, each role at its longest: a master with more ports
+    // registered than it lists and SSH off, a slave with both links up.
+    let mut held = Vec::new();
+    for i in 0..5u8 {
+        let ip: std::net::IpAddr = format!("203.0.113.{}", 180 + i).parse().unwrap();
+        let (dev, master_end) = tokio::io::duplex(64);
+        let facts = crate::relay::RemotePortFacts { mode: Some("console".into()), erase: None };
+        let generation = crate::relay::register_remote_port(ip, "A".into(), facts, master_end);
+        held.push((ip, generation, dev));
+    }
+    for (role, ssh) in [("master", false), ("master", true), ("slave", true), ("standalone", true)] {
+        let mut cfg = widest_config();
+        cfg.gateway_role = role.into();
+        cfg.ssh_enabled = ssh;
+        cfg.master_accept_relays = true;
+        cfg.allow_relay_kermit = true;
+        let _swap = SwappedConfig::new(cfg);
+        let f = draw!(format!("Master/Slave as {role}, SSH {ssh}"), b"q", s => s.master_slave_config());
+        let all = f[0].join("\n").to_ascii_lowercase();
+        if role == "master" {
+            assert!(all.contains("more"), "not the worst case, the list was not cut:\n{all}");
+            assert_eq!(all.contains("(ssh off!)"), !ssh, "{all}");
+        }
+    }
+    for (ip, generation, _dev) in held {
+        let _ = crate::relay::remove_remote_port_gen(ip, "A", generation);
+    }
+
+    // The login, wrong three times over.
+    {
+        let _swap = SwappedConfig::new(widest_config());
+        let f = draw!("Login", b"a\rb\ra\rb\ra\rb\r", s => s.authenticate());
+        let all = f[0].join("\n").to_ascii_lowercase();
+        assert!(all.contains("too many failed attempts"), "all three attempts were not drawn:\n{all}");
+    }
+    assert!(bad.is_empty(), "{} misfit(s):\n{}", bad.len(), bad.join("\n"));
+}
+
+/// The parity and stop-bit questions follow the data bits, each its own
+/// screen.  Apart from the test above because answering them saves.
+#[tokio::test]
+async fn test_the_data_bits_questions_fit_a_c64_drawn() {
+    let _lock = crate::config::CONFIG_TEST_LOCK.lock().await;
+    let id = crate::config::SerialPortId::B;
+    let (bits, parity) = {
+        let c = crate::config::get_config();
+        (c.port(id).databits.to_string(), c.port(id).parity.clone())
+    };
+    let frames = petscii_frames(b"81q", |mut sess| async move {
+        sess.modem_set_data_params(id).await.unwrap();
+        sess
+    })
+    .await;
+    crate::config::update_config_value(&crate::config::serial_key(id, "databits"), &bits);
+    crate::config::update_config_value(&crate::config::serial_key(id, "parity"), &parity);
+    assert_eq!(frames.len(), 3, "data bits, parity, stop bits: {frames:#?}");
+    let bad = c64_misfits("data bits", &frames);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// The help pager and the AI answer screen: every page inside the screen, and
+/// every line on exactly one page.
+#[tokio::test]
+async fn test_the_paged_screens_fit_a_c64_and_lose_nothing() {
+    static LINES: [&str; 40] = {
+        let mut l = ["  line"; 40];
+        l[20] = "";
+        l
+    };
+    let frames = petscii_frames(b"          ", |mut sess| async move {
+        sess.show_help_page("A HELP SCREEN", &LINES).await.unwrap();
+        sess
+    })
+    .await;
+    assert!(frames.len() > 2, "forty lines are more than two pages: {}", frames.len());
+    let bad = c64_misfits("help", &frames);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    let drawn = frames.concat().iter().filter(|l| l.eq_ignore_ascii_case("  line")).count();
+    assert_eq!(drawn, 39, "a help line is on no page, or on two");
+
+    let answer: Vec<String> = (0..40).map(|i| format!("answer line {i:02} {}", "x".repeat(60))).collect();
+    let frames = petscii_frames(b"n\rn\rp\rn\rq\r", |mut sess| async move {
+        sess.ai_show_answer("a question somewhat longer than one row of a C64", &answer).await.unwrap();
+        sess
+    })
+    .await;
+    let bad = c64_misfits("answer", &frames);
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+    // Pages 1, 2, 3, back to 2, 3 again.
+    let on = |f: &Vec<String>| -> Vec<usize> {
+        f.iter()
+            .filter_map(|l| l.to_ascii_lowercase().trim().strip_prefix("answer line ")?.get(..2)?.parse().ok())
+            .collect()
+    };
+    let h = TelnetSession::PAGE_CONTENT_LINES;
+    let page = |n: usize| (n * h..((n + 1) * h).min(40)).collect::<Vec<_>>();
+    assert_eq!(frames.iter().map(on).collect::<Vec<_>>(), [page(0), page(1), page(2), page(1), page(2)]);
+}
+
+/// The bookmarks list and the character test, drawn.
+#[tokio::test]
+#[allow(clippy::await_holding_lock)] // a test serializer, held for the whole test
+async fn test_the_bookmarks_and_troubleshooting_screens_fit_a_c64_drawn() {
+    let _marks = crate::webbrowser::BookmarksForTest::new();
+    for i in 0..30 {
+        let title = format!("Bookmark {i} with a title longer than the screen is wide");
+        assert_eq!(
+            crate::webbrowser::add_bookmark(&format!("http://b{i}.test/"), &title),
+            crate::webbrowser::BookmarkAdd::Added
+        );
+    }
+    let frames = petscii_frames(b"n\rn\r_", |mut sess| async move {
+        sess.web_show_bookmarks().await.unwrap();
+        sess
+    })
+    .await;
+    assert_eq!(frames.len(), 3, "thirty bookmarks are three pages");
+    for (i, f) in frames.iter().enumerate() {
+        let all = f.join("\n").to_ascii_lowercase();
+        assert!(all.contains(&format!("page {}/3", i + 1)), "page {} is not the one N went to:\n{all}", i + 1);
+    }
+    let mut bad = c64_misfits("bookmarks", &frames);
+
+    // A key of every kind the screen has a name for, then the way out.
+    let frames = petscii_frames(b"A\x14\x1d\x9d\x91\x93\xc1\xdb\x01\x80__", |mut sess| async move {
+        sess.troubleshooting().await.unwrap();
+        sess
+    })
+    .await;
+    let all = frames[0].join("\n").to_ascii_lowercase();
+    assert!(all.contains("dc4/c64-del") && all.contains("shifted key"), "the keys were not named:\n{all}");
+    // It scrolls by design as keys are pressed: only the widths are a rule.
+    bad.extend(c64_misfits("troubleshooting", &frames).into_iter().filter(|b| b.contains("columns")));
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
+}
+
+/// **N, P, T and E move through a page as they say**, driven, and stop at its
+/// ends.  This and the two tests below used to repeat the browser's loops in
+/// the test, so none could fail on a change to the browser.
+#[tokio::test]
+async fn test_the_browser_keys_move_through_a_page() {
+    let (mut sess, peer) = make_test_session_with_peer(TerminalType::Petscii);
+    let h = sess.web_page_height();
+    let total = 2 * h + 5;
+    sess.web_lines = (0..total).map(|i| format!("line {i}")).collect();
+    let screen = script_peer(peer, vec![("End of page.", b""), ("any key", b" "), ("Top of page.", b""), ("any key", b" ")]);
+    let steps = [
+        ("n", h),
+        ("n", 2 * h),
+        ("n", 2 * h), // the last page: said, not moved
+        ("p", h),
+        ("t", 0),
+        ("p", 0), // the top: said, not moved
+        ("e", total - h),
+        ("p", total - 2 * h),
+    ];
+    for (key, at) in steps {
+        tokio::time::timeout(std::time::Duration::from_secs(10), sess.handle_web_browser_command(key))
+            .await
+            .unwrap_or_else(|_| panic!("{key} hung"))
+            .unwrap();
+        assert_eq!(sess.web_scroll, at, "after {key}");
+    }
+    // Shorter than a screen: E stays at the top.
+    sess.web_lines.truncate(5);
+    sess.web_scroll = 0;
+    sess.handle_web_browser_command("e").await.unwrap();
+    assert_eq!(sess.web_scroll, 0);
+    drop(sess);
+    screen.await.unwrap();
+}
+
+/// Find starts below the line it is on, wraps to the top, comes back to the
+/// line it is on last, and says when there is nothing.
+#[tokio::test]
+async fn test_find_goes_on_from_where_it_is_and_wraps() {
+    for (lines, lands) in [
+        (["no", "match", "no", "match"], Some(3)), // below, past the one it is on
+        (["match", "no", "no", "no"], Some(0)),    // above: wrapped
+        (["no", "match", "no", "no"], Some(1)),    // only where it is
+        (["no", "no", "no", "no"], None),
+    ] {
+        let (mut sess, peer) = make_test_session_with_peer(TerminalType::Ansi);
+        sess.color_enabled = false;
+        sess.web_lines = lines.iter().map(|l| l.to_string()).collect();
+        sess.web_scroll = 1;
+        let mut steps: Vec<(&'static str, &'static [u8])> = vec![("Find", b"match\r")];
+        if lands.is_none() {
+            steps.push(("any key", b" "));
+        }
+        let screen = script_peer(peer, steps);
+        tokio::time::timeout(std::time::Duration::from_secs(10), sess.web_search_in_page())
+            .await
+            .expect("hung")
+            .unwrap();
+        assert_eq!(sess.web_scroll, lands.unwrap_or(1), "{lines:?}");
+        drop(sess);
+        assert_eq!(screen.await.unwrap().contains("Not found."), lands.is_none(), "{lines:?}");
+    }
+}
+
+/// The browser's history keeps the last `WEB_MAX_HISTORY` pages, each with
+/// the place it was left at, and drops the oldest first.
+#[tokio::test]
+async fn test_the_browser_history_is_capped_and_keeps_places() {
+    let mut sess = make_test_session(TerminalType::Ansi);
+    let page = |i: usize| crate::webbrowser::WebPage {
+        title: None,
+        lines: vec!["x".into(); 500],
+        links: Vec::new(),
+        url: format!("http://p{i}.test/"),
+        forms: Vec::new(),
+        fallback_sites: Vec::new(),
+        alternates: Vec::new(),
+    };
+    let max = TelnetSession::WEB_MAX_HISTORY;
+    for i in 0..max + 3 {
+        assert!(sess.web_apply_result(Ok(page(i)), true).await.unwrap());
+        assert_eq!(sess.web_scroll, 0, "a new page starts at its top");
+        sess.web_scroll = i;
+    }
+    // The page shown is not in it, and the two before the cap are gone.
+    let want: Vec<(String, usize)> = (2..max + 2).map(|i| (format!("http://p{i}.test/"), i)).collect();
+    assert_eq!(sess.web_history, want);
+    // A reload or a step back does not add to it.
+    assert!(sess.web_apply_result(Ok(page(999)), false).await.unwrap());
+    assert_eq!(sess.web_history.len(), max);
 }

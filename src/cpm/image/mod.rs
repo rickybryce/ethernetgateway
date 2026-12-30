@@ -784,10 +784,12 @@ pub fn current_mounts_value() -> String {
 /// and written under one lock: read first and written later, two screens
 /// changing drives at the same moment could land in either order and leave the
 /// older table on disk.  Whichever runs last writes the table as it is then.
-pub fn persist_mounts() {
+///
+/// Returns why the settings file could not be written, if it could not.
+pub fn persist_mounts() -> Option<String> {
     static PERSIST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = PERSIST.lock().unwrap_or_else(|e| e.into_inner());
-    crate::config::update_config_value("cpm_mounts", &current_mounts_value());
+    crate::config::update_config_values_reporting(&[("cpm_mounts", &current_mounts_value())]).1
 }
 
 /// Extensions the mount pickers offer.

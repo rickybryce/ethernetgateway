@@ -282,9 +282,10 @@ fn parse_form(form: &std::collections::HashMap<String, String>, finished: bool) 
         }
         plan.rom = rom;
     }
-    // `disks` is `n=NAME` pairs, `;`-separated: n is the drive under the
-    // emulator (1-15, B: to P:) and the slot under a boot.
-    for pair in get("disks").split(';').filter(|p| !p.is_empty()) {
+    // `disks` is `n=NAME` pairs with `/` between them, the one character no
+    // image name can hold: n is the drive under the emulator (1-15, B: to P:)
+    // and the slot under a boot.
+    for pair in get("disks").split('/').filter(|p| !p.is_empty()) {
         let (n, name) = pair.split_once('=').ok_or("a disk was sent without its drive")?;
         let n: u8 = n.parse().map_err(|_| "a drive number did not parse".to_string())?;
         if !(1..crate::cpm::NUM_DRIVES).contains(&n) || !crate::cpm::image::is_safe_image_name(name) {
@@ -475,10 +476,14 @@ pub(super) const SCRIPT: &str = r#"<script>
   }
   // The rows as chosen.  Whether they may be is the gateway's question
   // (`/cpm-wizard/check`), asked when Next leaves the step.
-  function readRows(attr) {
-    var out = {};
+  // `once`: leaving by Back, where nothing has checked them, a disk chosen
+  // twice is kept once -- the steps before would refuse the plan for it.
+  function readRows(attr, once) {
+    var out = {}, seen = [];
     box.querySelectorAll('select[data-' + attr + ']').forEach(function(s) {
-      if (s.value) out[s.dataset[attr]] = s.value;
+      if (!s.value || (once && seen.indexOf(s.value) >= 0)) return;
+      seen.push(s.value);
+      out[s.dataset[attr]] = s.value;
     });
     return out;
   }
@@ -626,7 +631,7 @@ pub(super) const SCRIPT: &str = r#"<script>
       body += '&boot=' + encodeURIComponent(plan.boot || '') + '&machine=' + encodeURIComponent(plan.machine) +
         '&rom=' + encodeURIComponent(plan.rom);
     }
-    return body + '&disks=' + encodeURIComponent(Object.keys(plan.disks).map(function(k) { return k + '=' + plan.disks[k]; }).join(';'));
+    return body + '&disks=' + encodeURIComponent(Object.keys(plan.disks).map(function(k) { return k + '=' + plan.disks[k]; }).join('/'));
   }
   // Busy holds every control, the step's choices included: a pick changed
   // while its answer is out would be shown and then not be the one applied.
@@ -720,7 +725,14 @@ pub(super) const SCRIPT: &str = r#"<script>
     Promise.resolve(view()).then(function(to) { if (to) advance(to); })
       .catch(function() { say('The gateway did not answer.'); });
   });
-  back.addEventListener('click', function() { if (trail.length && !busy) go(trail.pop()); });
+  back.addEventListener('click', function() {
+    if (!trail.length || busy) return;
+    // The rows chosen so far go into the plan, as a choice does on the other
+    // two surfaces: they were empty again on the way back.
+    if (step === 'drives') plan.disks = readRows('drive', true);
+    if (step === 'extra') plan.disks = readRows('slot', true);
+    go(trail.pop());
+  });
   document.querySelectorAll('button.more[data-target="cpm-wizard"]').forEach(function(b) {
     b.addEventListener('click', function() {
       box.innerHTML = '<p class="sub">Reading the disk images…</p>';
@@ -750,10 +762,10 @@ mod tests {
     /// refuse is refused before anything is written.
     #[test]
     fn test_the_apply_form_is_checked() {
-        let ok = plan_from_form(&form(&[("runs", "emulator"), ("cpu", "8080"), ("disks", "2=GAMES.DSK;1=TOOLS.DSK")]))
+        let ok = plan_from_form(&form(&[("runs", "emulator"), ("cpu", "8080"), ("disks", "2=GAMES;1.DSK/1=TOOLS.DSK")]))
             .unwrap();
         assert_eq!(ok.runs, Runs::Emulator);
-        assert_eq!(ok.disks, vec![(1, "TOOLS.DSK".into()), (2, "GAMES.DSK".into())]);
+        assert_eq!(ok.disks, vec![(1, "TOOLS.DSK".into()), (2, "GAMES;1.DSK".into())]);
         let boot = plan_from_form(&form(&[
             ("runs", "boot"),
             ("boot", "DISK03.DSK"),
@@ -772,7 +784,7 @@ mod tests {
             vec![("runs", "emulator"), ("cpu", "z80"), ("disks", "0=A.DSK")],
             vec![("runs", "emulator"), ("cpu", "z80"), ("disks", "16=A.DSK")],
             vec![("runs", "emulator"), ("cpu", "z80"), ("disks", "1=../x.dsk")],
-            vec![("runs", "emulator"), ("cpu", "z80"), ("disks", "1=A.DSK;2=A.DSK")],
+            vec![("runs", "emulator"), ("cpu", "z80"), ("disks", "1=A.DSK/2=A.DSK")],
         ] {
             assert!(plan_from_form(&form(&bad)).is_err(), "{bad:?} was accepted");
         }
@@ -932,7 +944,8 @@ mod tests {
                 assert!(rest.starts_with("disks = readRows("), "the page sets plan.{field} itself");
             }
         }
-        assert_eq!(writes, 2, "positive control: the drives and the slots");
+        assert_eq!(writes, 4, "the drives and the slots, on Next and on Back");
+        assert!(SCRIPT.contains(".join('/'))"), "the pairs are not joined as `plan_from_form` splits them");
         for (i, _) in SCRIPT.match_indices("plan = ") {
             let at = &SCRIPT[i..];
             assert!(at.starts_with("plan = j.plan;") || at.starts_with("plan = null,"), "the page builds a plan of its own");
@@ -954,10 +967,6 @@ mod tests {
             let f = &SCRIPT[SCRIPT.find(name).unwrap_or_else(|| panic!("{name}"))..];
             f[..f.find("\n  }\n").expect("its end")].to_string()
         };
-        let line = |start: &str| {
-            let f = &SCRIPT[SCRIPT.find(start).unwrap_or_else(|| panic!("{start}"))..];
-            f[..f.find('\n').unwrap()].to_string()
-        };
         assert_eq!(SCRIPT.matches("fetch(").count(), 1, "a request that does not go through request()");
         let req = body("function request(");
         assert!(req.contains("fetch("), "positive control: request is where the fetch is");
@@ -967,7 +976,9 @@ mod tests {
         let next = &SCRIPT[SCRIPT.find("next.addEventListener(").expect("Next")..];
         let next = &next[..next.find("\n  });").expect("its end")];
         assert!(next.contains("if (!view || busy) return;"), "Next runs while a request is out");
-        assert!(line("back.addEventListener(").contains("!busy"), "Back runs while a request is out");
+        let back = &SCRIPT[SCRIPT.find("back.addEventListener(").expect("Back")..];
+        let back = &back[..back.find("\n  });").expect("its end")];
+        assert!(back.contains("if (!trail.length || busy) return;"), "Back runs while a request is out");
         let open = &SCRIPT[SCRIPT.find("button.more[data-target=\"cpm-wizard\"]").expect("the opener")..];
         let open = &open[..open.find("\n    });").expect("its end")];
         assert!(open.contains("opened++"), "reopening does not start a generation");

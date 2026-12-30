@@ -7837,19 +7837,37 @@ mod tests {
         assert!(!is_authorized_now(&req_with_auth(Some("Basic bm9zZXBhcmF0b3I="))));
     }
 
+    /// **The login decision itself**: the right name with the right password,
+    /// and no other combination.  Every test above is a header that cannot be
+    /// read, so letting the name alone in turned none of them red.
     #[test]
-    fn test_is_authorized_accepts_lowercase_scheme() {
-        // RFC 7235 says the scheme name is case-insensitive.  Some
-        // ancient clients send "basic " in lowercase; accept both.
-        // Both should fail since the credentials don't match the
-        // default config, but they shouldn't short-circuit on the
-        // scheme parse.
-        let req = req_with_auth(Some("basic dXNlcjpwYXNz")); // user:pass
-        // We don't know the test runtime's config username/password —
-        // the global CONFIG is loaded from the cwd.  Just verify the
-        // parse didn't short-circuit; behavior beyond that is covered
-        // by the smoke test.
-        let _ = is_authorized_now(&req);
+    fn test_is_authorized_takes_only_the_right_pair() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        struct Restore(Option<Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                config::swap_config_for_test(self.0.take());
+            }
+        }
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        // Hashed, as it is stored, and in the clear, as an old file has it.
+        for stored in [crate::credential::hash_for_test("s3cret"), "s3cret".to_string()] {
+            let _restore = Restore(config::swap_config_for_test(Some(Config {
+                username: "operator".into(),
+                password: stored,
+                ..Config::default()
+            })));
+            for (header, ok) in [
+                ("Basic b3BlcmF0b3I6czNjcmV0", true),      // operator:s3cret
+                ("Basic b3BlcmF0b3I6d3Jvbmc=", false),     // operator:wrong
+                ("Basic c29tZW9uZTpzM2NyZXQ=", false),     // someone:s3cret
+                ("Basic c29tZW9uZTp3cm9uZw==", false),     // someone:wrong
+                ("basic b3BlcmF0b3I6czNjcmV0", true),      // the scheme in lower case (RFC 7235)
+                ("basic b3BlcmF0b3I6d3Jvbmc=", false),
+            ] {
+                assert_eq!(rt.block_on(is_authorized(&req_with_auth(Some(header)))), ok, "{header}");
+            }
+        }
     }
 
     fn empty_form() -> HashMap<String, String> {

@@ -822,8 +822,13 @@ impl TelnetSession {
                     .iter()
                     .flat_map(|n| crate::aichat::wrap_line(&crate::aichat::display_for_terminal(n), w))
                     .collect();
-                for l in lines.iter().take(space) {
+                let shown = if lines.len() > space { space - 1 } else { lines.len() };
+                for l in &lines[..shown] {
                     self.send_line(&format!("  {}", self.dim(l))).await?;
+                }
+                if lines.len() > shown {
+                    let more = format!("...and {} more lines", lines.len() - shown);
+                    self.send_line(&format!("  {}", self.dim(&more))).await?;
                 }
                 // Only once saved: after "Not saved" it would send the
                 // operator to boot the configuration they came to replace.
@@ -1094,34 +1099,63 @@ mod tests {
         }
     }
 
-    /// Every entry in the listing is on some page, once.
+    /// Every entry in the listing is on some page, once -- read off the pages
+    /// as drawn, first to last.
     #[test]
     fn test_the_listing_pages_show_every_file() {
-        let d = worst_disk();
-        for w in [wizard::TEXT_WIDTH, 76] {
-            let grid = grid_rows(&d.listing(), w);
-            let text = grid.join(" ");
-            for f in d.listing() {
-                let name = f.split("  ").next().unwrap();
-                assert!(text.contains(name), "{name} is on no page at width {w}");
+        for term in TERMS {
+            let page_line = |s: &[String]| -> usize {
+                let l = s.iter().find(|r| r.contains("1/")).expect("the page line");
+                l.rsplit('/').next().unwrap().trim().parse().unwrap()
+            };
+            let first = screens(term, b"q", async |t| t.wiz_listing(&worst_disk()).await.unwrap());
+            let pages = page_line(&first[0]);
+            assert!(pages > 2, "{term:?}: not enough pages to prove anything");
+            let mut keys = vec![b'n'; pages - 1];
+            keys.push(b'q');
+            let s = screens(term, &keys, async |t| t.wiz_listing(&worst_disk()).await.unwrap());
+            assert_eq!(s.len(), pages, "{term:?}");
+            let text = s.concat().join(" ").to_ascii_lowercase();
+            for i in 0..345 {
+                let name = format!("file{i:04}.com");
+                assert_eq!(text.matches(&name).count(), 1, "{term:?}: {name}");
             }
-            assert!(grid.iter().all(|r| r.chars().count() <= w));
         }
     }
 
-    /// A picker over many disks pages, and each page fits.
+    /// A picker over many disks pages, each page fits, and the number typed
+    /// is the disk beside it -- on the first page and on a later one.
     #[test]
     fn test_a_long_disk_picker_fits() {
         let many: Vec<DiskFacts> = (0..40)
             .map(|i| DiskFacts { name: format!("DISK{i:02}-WITH-A-LONG-NAME.DSK"), ..worst_disk() })
             .collect();
         for term in TERMS {
-            let refs: Vec<DiskFacts> = many.clone();
-            let s = screens(term, b"nnnpq", async move |t| {
-                let r: Vec<&DiskFacts> = refs.iter().collect();
-                t.wiz_pick_from("BOOT DISK", wizard::BOOT_DISK_HELP, &r).await.unwrap();
-            });
-            fits(term, "picker", &s);
+            let pick = |keys: &[u8]| {
+                let picked = std::cell::Cell::new(None);
+                let r: Vec<&DiskFacts> = many.iter().collect();
+                let s = screens(term, keys, async |t| {
+                    picked.set(t.wiz_pick_from("BOOT DISK", wizard::BOOT_DISK_HELP, &r).await.unwrap());
+                });
+                fits(term, "picker", &s);
+                (picked.get(), s)
+            };
+            // To the last page by its own count, one back, and out.
+            let (_, first) = pick(b"q");
+            let line = first[0].iter().find(|r| r.contains("1/")).expect("the page line");
+            let pages: usize = line.rsplit('/').next().unwrap().trim().parse().unwrap();
+            assert!(pages > 2, "{term:?}: {pages} pages");
+            let (none, s) = pick(&[vec![b'n'; pages - 1], b"pq".to_vec()].concat());
+            assert_eq!((none, s.len()), (None, pages + 1), "{term:?}");
+            // Every disk is on a page, beside its own number.
+            let rows: Vec<String> = s.concat().iter().map(|r| r.trim().to_ascii_lowercase()).collect();
+            for i in 0..40 {
+                let want = format!("{} disk{i:02}", i + 1);
+                assert!(rows.iter().any(|r| r.starts_with(&want)), "{term:?}: no row {want:?}");
+            }
+            assert_eq!(pick(b"2\r").0, Some(1), "{term:?}");
+            assert_eq!(pick(b"nn37\r").0, Some(36), "{term:?}");
+            assert_eq!(pick(b"41\rq").0, None, "{term:?}: there is no disk 41");
         }
     }
 
@@ -1157,6 +1191,10 @@ mod tests {
             assert!(
                 s[0].iter().any(|r| r.to_ascii_lowercase().contains("main menu")),
                 "{term:?}: the K instruction is missing"
+            );
+            assert!(
+                s[0].iter().any(|r| r.to_ascii_lowercase().contains("more lines")),
+                "{term:?}: the notes were cut without a word"
             );
         }
     }

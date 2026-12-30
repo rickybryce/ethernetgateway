@@ -22,8 +22,7 @@
 //! **Polled-only.**  Every profile is a *polled* UART: the guest reads the
 //! status register to learn when a byte is ready / the transmitter is free
 //! (`ModemPort::port_in`).  The emulator never raises a serial interrupt in
-//! any Z80 interrupt mode (nothing in the core asserts `/INT`; the iz80 core
-//! only implements IM 1 anyway).  So the choice of family (SIO / ACIA / 88-SIO)
+//! any Z80 interrupt mode (nothing in this program asserts `/INT`).  So the choice of family (SIO / ACIA / 88-SIO)
 //! only selects port addresses and status-bit layout — none of them provide
 //! interrupt-driven serial.  Polled comms software works on any profile;
 //! interrupt-driven serial software receives no interrupt and stalls.  (A Z180

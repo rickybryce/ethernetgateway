@@ -633,8 +633,8 @@ async fn test_relay_kermit_refused_when_gate_is_off() {
     .await;
     let _ = server.await;
     assert!(
-        matches!(result, Ok(Err(_))) || result.is_err(),
-        "a refused relay must not accept a transfer"
+        matches!(result, Ok(Err(_))),
+        "a refused relay must end the transfer, not leave it to time out: {result:?}"
     );
     assert!(
         !env.dir.join("NOPE.TXT").exists(),
@@ -974,33 +974,33 @@ async fn test_a_busy_port_on_a_slave_is_reported_as_busy() {
 /// reported to the master must be a *variable*, because a named variant is by
 /// definition not the outcome that occurred.
 ///
-/// `Ok(())` is exempt: "the device answered" is the one outcome that is the
-/// same fact every time.
+/// `Ok(())` is right in one place only, where the device did answer: so the
+/// sends are counted by kind, and each `Err(o)` has to sit in an `Err(o) =>`
+/// arm.  Three endpoints answer calls, and two of them can fail to.
 #[test]
 fn test_a_slave_reports_the_outcome_it_got() {
     let src = include_str!("../serial.rs");
     let mut failures = Vec::new();
-    let mut calls = 0usize;
-    for (i, line) in src.lines().enumerate() {
+    let (mut answered, mut failed) = (0, 0);
+    let lines: Vec<&str> = src.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
         if t.starts_with("//") || !t.contains("send_peer_answer(") {
             continue;
         }
-        calls += 1;
         let arg = t
             .rsplit_once("&mut stream, ")
             .map(|(_, a)| a)
-            .unwrap_or("")
-            .trim_end_matches([')', ';', ' ']);
-        if arg != "Ok(())" && arg.contains("PeerCallOutcome::") {
-            failures.push(format!("serial.rs:{} passes a fixed {arg}", i + 1));
+            .unwrap_or("");
+        // The match arm it is in: the nearest one above.
+        let arm = lines[..i].iter().rev().map(|l| l.trim_start()).find(|l| l.contains(" => {")).unwrap_or("");
+        match arg {
+            a if a.starts_with("Ok(())") && !arm.starts_with("Err(") => answered += 1,
+            a if a.starts_with("Err(o)") && arm.starts_with("Err(o) =>") => failed += 1,
+            _ => failures.push(format!("serial.rs:{} sends {arg:?} in the arm {arm:?}", i + 1)),
         }
     }
-    assert!(
-        calls >= 3,
-        "the scan found only {calls} send_peer_answer call sites -- it has \
-         stopped finding them, so it is checking nothing"
-    );
+    assert_eq!((answered, failed), (3, 2), "the sends changed: check each says what happened");
     assert!(
         failures.is_empty(),
         "a slave must send the outcome it actually got, not a constant: {failures:?}"
@@ -1293,7 +1293,9 @@ fn test_slave_link_summary_names_every_port_and_its_mode() {
     set_slave_link(1, SlaveLinkState::Bridging);
     logger::init();
     log_slave_link_summary("10.1.2.3", 2223);
-    let joined = logger::snapshot(64).join("\n");
+    // The whole ring: the suite shares it, and a test beside this one can
+    // write more than a few lines in between.
+    let joined = logger::snapshot(2000).join("\n");
     assert!(joined.contains("Slave link to master 10.1.2.3:2223"), "{joined}");
     assert!(joined.contains("Port A"), "port A missing: {joined}");
     assert!(joined.contains("Port B"), "port B missing: {joined}");

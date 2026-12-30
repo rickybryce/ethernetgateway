@@ -1550,7 +1550,7 @@ CROMEMCO_DSDD_SKEW   (32 sectors: an interleave of 4 within each side)
                     formats here are the same size, so the size names the format outright; what
                     inspection then decides is whether the file really holds that filesystem. The
                     whole directory is read and checked &mdash; every allocation block, no block
-                    claimed twice, every record count matching the blocks it claims &mdash; and an
+                    claimed twice, the last record of every entry in a block it claims &mdash; and an
                     image that passes mounts read-write just the same.
                 </p>
                 <p>

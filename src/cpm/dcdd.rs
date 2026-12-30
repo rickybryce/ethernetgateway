@@ -3,10 +3,9 @@
 //! Enough of the controller for a disk image to boot its own operating system,
 //! so the guest's BIOS does the sector translation and the filesystem work
 //! instead of us. That is the whole point: the layout knowledge is already on
-//! the disk, in code that works, and reverse-engineering it has a poor record
-//! here — the Altair 88-DCDD *filesystem* is still unsupported after six ruled
-//! out hypotheses (see `image::format`). A controller sidesteps all of it, and
-//! reaches the disks that hold Altair DOS, Disk BASIC or Time Sharing BASIC
+//! the disk, in code that works. (The Altair 88-DCDD *filesystem* was worked out
+//! later, by booting a disk and watching it: `altair8` in `image::format`.) A
+//! controller sidesteps all of it, and reaches the disks that hold Altair DOS, Disk BASIC or Time Sharing BASIC
 //! rather than CP/M at all.
 //!
 //! # The register interface

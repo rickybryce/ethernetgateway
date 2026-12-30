@@ -8050,6 +8050,25 @@ mod tests {
         assert_eq!(decoded as u32, s);
     }
 
+    /// The characters sent, not only that our own decoder reads them back:
+    /// high bits first (Kermit Protocol Manual, 6th ed., section 6.3), so a
+    /// type 2 check is bits 6-11 then 0-5, and a type 3 is 12-15, 6-11, 0-5.
+    /// With both halves swapped every round trip here still passes, and no
+    /// other Kermit can talk to us.
+    #[test]
+    fn test_the_check_characters_are_in_the_manuals_order() {
+        // The manual's own examples: a result of 154321 octal is "C1" and "-C1".
+        assert_eq!(chk3_encode(0o154321), (b'-', b'C', b'1'));
+        let sum = |n: usize| vec![0xFF; n / 255].into_iter().chain([(n % 255) as u8]).collect::<Vec<u8>>();
+        assert_eq!(chk2(&sum(0o154321)), (b'C', b'1'));
+        // "ABC" sums to 0xC6: 3 and 6.
+        assert_eq!(chk2(b"ABC"), (b'#', b'&'));
+        assert_eq!(block_check(b'2', b"ABC"), b"#&");
+        // The CRC of "123456789" is 0x2189: 2, 6 and 9.
+        assert_eq!(chk3_encode(0x2189), (b'"', b'&', b')'));
+        assert_eq!(block_check(b'3', b"123456789"), b"\"&)");
+    }
+
     #[test]
     fn test_kermit_crc16_known_vector() {
         // Per CRC catalogue: CRC-16/KERMIT(b"123456789") == 0x2189.
@@ -11071,7 +11090,7 @@ mod tests {
             // fresh line instead of overwriting our content).
             let trimmed = body.trim();
             assert!(
-                trimmed.parse::<u64>().is_ok() || trimmed == "unknown",
+                trimmed.parse::<u64>().is_ok() || (!cfg!(unix) && trimmed == "unknown"),
                 "SPACE response must be numeric or 'unknown', got: {:?}",
                 body
             );
@@ -11094,7 +11113,7 @@ mod tests {
             assert!(!body.is_empty(), "G U SPACE response must not be empty");
             let trimmed = body.trim();
             assert!(
-                trimmed.parse::<u64>().is_ok() || trimmed == "unknown",
+                trimmed.parse::<u64>().is_ok() || (!cfg!(unix) && trimmed == "unknown"),
                 "G U SPACE response must be numeric or 'unknown', got: {:?}",
                 body
             );
@@ -13111,7 +13130,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_round_trip_simple() {
-        init_test_config();
+        let _guard = ConfigTestGuard::acquire().await;
         let received = round_trip(vec![("hello.txt".into(), b"Hello, Kermit!".to_vec())])
             .await
             .unwrap();
@@ -13122,7 +13141,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_round_trip_empty_file() {
-        init_test_config();
+        let _guard = ConfigTestGuard::acquire().await;
         let received = round_trip(vec![("empty.bin".into(), Vec::new())])
             .await
             .unwrap();
@@ -13132,7 +13151,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_round_trip_all_byte_values() {
-        init_test_config();
+        let _guard = ConfigTestGuard::acquire().await;
         let payload: Vec<u8> = (0u16..=255).map(|v| v as u8).collect();
         let received = round_trip(vec![("bytes.bin".into(), payload.clone())])
             .await
@@ -13142,7 +13161,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_round_trip_multiple_files() {
-        init_test_config();
+        let _guard = ConfigTestGuard::acquire().await;
         let files = vec![
             ("a.txt".into(), b"alpha".to_vec()),
             ("b.txt".into(), b"beta".to_vec()),
@@ -13158,7 +13177,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_round_trip_4kb() {
-        init_test_config();
+        let _guard = ConfigTestGuard::acquire().await;
         let payload: Vec<u8> = (0..4096).map(|i| (i * 7 + 3) as u8).collect();
         let received = round_trip(vec![("blob.bin".into(), payload.clone())])
             .await
@@ -15173,21 +15192,123 @@ mod tests {
         }
     }
 
+    /// What the sender puts on the wire before it hears about any of its data:
+    /// the payload length of each D packet up to the first silence.  `caps` is
+    /// what the receiver offers; `overrides` are our own settings.
+    async fn data_sent_before_an_ack(overrides: &[(&str, &str)], caps: Capabilities) -> Vec<usize> {
+        let _guard = ConfigTestGuard::acquire().await;
+        for (k, v) in overrides {
+            config::update_config_value(k, v);
+        }
+        let (ours, theirs) = duplex(1 << 20);
+        let sending = tokio::spawn(async move {
+            let (mut rd, mut wr) = split(ours);
+            // Nothing the repeat prefix could shorten.
+            let data: Vec<u8> = (0..20_000u32).map(|i| b'a' + (i % 23) as u8).collect();
+            let files = [KermitSendFile { name: "f.bin", data: &data, modtime: None, mode: None }];
+            let _ = kermit_send(&mut rd, &mut wr, &files, false, false, false).await;
+        });
+        let (mut rd, mut wr) = split(theirs);
+        let mut state = ReadState::default();
+        let mut sent = Vec::new();
+        loop {
+            // The wait after the last D packet: long enough that a sender with
+            // more to send has sent it, short of its own retransmission.
+            let ms = if sent.is_empty() { 20_000 } else { 700 };
+            let soon = tokio::time::Instant::now() + tokio::time::Duration::from_millis(ms);
+            let Ok(p) = read_packet(&mut rd, false, false, b'1', CR, false, &mut state, Some(soon)).await else {
+                break;
+            };
+            match p.kind {
+                TYPE_DATA => sent.push(p.payload.len()),
+                TYPE_EOF => {}
+                kind => {
+                    let data = if kind == TYPE_SEND_INIT { build_send_init_payload(&caps) } else { Vec::new() };
+                    let ack = build_packet(TYPE_ACK, p.seq, &data, b'1', 0, 0, CR);
+                    raw_write_bytes(&mut wr, &ack, false).await.unwrap();
+                }
+            }
+        }
+        sending.abort();
+        sent
+    }
+
+    /// **The window, streaming and packet-length settings change what is
+    /// sent.**  The round trips above compare the file alone, which plain
+    /// stop-and-wait delivers just as well: with each of these settings
+    /// ignored, every one of them passed.
     #[tokio::test]
-    async fn test_streaming_negotiation_off_when_only_one_side() {
-        // If only one side advertises streaming, intersection should
-        // turn it off (both sides must agree per Capabilities rule).
-        // We can't directly test the wire here — that's
-        // intersect_capabilities territory — but we can at least
-        // verify a round-trip where ours is on and we run normally.
-        // A second test below covers the intersection unit-level.
-        let received = round_trip_with_overrides(
-            &[("kermit_streaming", "false")],
-            vec![("nostream.txt".into(), b"abc".to_vec())],
-        )
-        .await
-        .unwrap();
-        assert_eq!(received[0].data, b"abc");
+    async fn test_the_sender_uses_what_was_negotiated() {
+        let peer = |window: u8, streaming: bool| Capabilities {
+            window,
+            streaming,
+            long_packets: true,
+            maxl: 4096,
+            ..Capabilities::default()
+        };
+        const WINDOWS: (&str, &str) = ("kermit_sliding_windows", "true");
+        const SHORT: (&str, &str) = ("kermit_long_packets", "false");
+        let sent = |o: &'static [(&'static str, &'static str)], c| data_sent_before_an_ack(o, c);
+        // One at a time unless both sides have windows; then the smaller.
+        assert_eq!(sent(&[SHORT], peer(8, false)).await.len(), 1, "windows are off here");
+        assert_eq!(sent(&[SHORT, WINDOWS, ("kermit_window_size", "4")], peer(8, false)).await.len(), 4);
+        assert_eq!(sent(&[SHORT, WINDOWS, ("kermit_window_size", "8")], peer(3, false)).await.len(), 3);
+        assert_eq!(sent(&[SHORT, WINDOWS, ("kermit_window_size", "8")], peer(1, false)).await.len(), 1);
+        // Streaming: the whole file, if both sides have it.
+        let all = sent(&[SHORT, ("kermit_streaming", "true")], peer(1, true)).await;
+        assert!(all.len() > 100, "streaming stopped after {} packets", all.len());
+        assert!(all.iter().all(|n| *n <= 94), "a long packet with long packets off: {all:?}");
+        assert_eq!(sent(&[SHORT, ("kermit_streaming", "true")], peer(1, false)).await.len(), 1, "only we stream");
+        assert_eq!(sent(&[SHORT], peer(1, true)).await.len(), 1, "only the peer streams");
+        // Long packets, as long as the setting says.
+        let long = sent(&[("kermit_max_packet_length", "1000")], peer(1, false)).await;
+        assert!(long.len() == 1 && (900..=1000).contains(&long[0]), "{long:?}");
+    }
+
+    /// Every Kermit setting reaches what we offer.
+    #[tokio::test]
+    async fn test_every_kermit_setting_reaches_the_offer() {
+        let _guard = ConfigTestGuard::acquire().await;
+        struct Restore(Option<config::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                config::swap_config_for_test(self.0.take());
+            }
+        }
+        let _restore = Restore(config::swap_config_for_test(None));
+        let offer = |set: &dyn Fn(&mut config::Config)| -> Capabilities {
+            let mut c = config::Config::default();
+            set(&mut c);
+            config::swap_config_for_test(Some(c));
+            config_capabilities()
+        };
+        type Set = fn(&mut config::Config, bool);
+        type Get = fn(&Capabilities) -> bool;
+        let switches: [(&str, Set, Get); 6] = [
+            ("long packets", |c, on| c.kermit_long_packets = on, |o| o.long_packets),
+            ("streaming", |c, on| c.kermit_streaming = on, |o| o.streaming),
+            ("attributes", |c, on| c.kermit_attribute_packets = on, |o| o.attribute_packets),
+            ("repeat", |c, on| c.kermit_repeat_compression = on, |o| o.rept.is_some()),
+            ("resume", |c, on| c.kermit_resume_partial = on, |o| o.resend),
+            ("locking shifts", |c, on| c.kermit_locking_shifts = on, |o| o.locking_shifts),
+        ];
+        for (name, set, get) in switches {
+            for on in [true, false] {
+                assert_eq!(get(&offer(&|c| set(c, on))), on, "{name}");
+            }
+        }
+        for (windows, size, want) in [(true, 7, 7), (false, 7, 1), (true, 0, 1), (true, 200, MAX_WINDOW_SIZE)] {
+            let o = offer(&|c| (c.kermit_sliding_windows, c.kermit_window_size) = (windows, size));
+            assert_eq!(o.window, want, "windows {windows}, size {size}");
+        }
+        assert_eq!(offer(&|c| c.kermit_max_packet_length = 1234).maxl, 1234);
+        for (set, chkt) in [(1, b'1'), (2, b'2'), (3, b'3')] {
+            assert_eq!(offer(&|c| c.kermit_block_check_type = set).chkt, chkt);
+        }
+        for (set, asked, refused) in [("on", true, false), ("off", false, true), ("auto", false, false)] {
+            let o = offer(&|c| c.kermit_8bit_quote = set.into());
+            assert_eq!((o.qbin.is_some(), o.qbin_refused), (asked, refused), "8-bit quoting {set}");
+        }
     }
 
     #[test]

@@ -653,7 +653,7 @@ pub fn directory_is_consistent(dir: &[u8], format: &Format) -> Result<(), &'stat
         } else {
             e[16..32].iter().map(|&b| b as u16).collect()
         };
-        let used: Vec<u16> = nums.into_iter().filter(|&b| b != 0).collect();
+        let used: Vec<u16> = nums.iter().copied().filter(|&b| b != 0).collect();
         for b in &used {
             if *b > params.max_block {
                 return Err("an allocation block off the end of the disk");
@@ -667,8 +667,17 @@ pub fn directory_is_consistent(dir: &[u8], format: &Format) -> Result<(), &'stat
         }
         // An extent's record count cannot need more blocks than it claims.
         // The other direction is deliberately not checked -- see the doc above.
+        //
+        // Unless it is a sparse extent: a record written at random with a gap
+        // before it leaves the slots of the gap empty, in CP/M 2.2 as in our
+        // own `write_record`, and only the slot holding the last record has to
+        // be claimed.  Counting blocks alone turned a disk read-only for having
+        // held such a file.  With an EXM the count is of the entry's last
+        // logical extent, so that record sits `EX & EXM` extents further on.
         let need = (e[15] as u32).div_ceil(per_block) as usize;
-        if need > used.len() {
+        let last = (e[12] as u32 & params.exm) * 128 + (e[15] as u32).saturating_sub(1);
+        let last_claimed = nums.get((last / per_block) as usize).is_some_and(|&b| b != 0);
+        if need > used.len() && !last_claimed {
             return Err("an extent claiming fewer blocks than its records need");
         }
         live += 1;
@@ -984,6 +993,37 @@ mod tests {
             .unwrap_or_else(|e| panic!("{what}: should still identify, got {e:?}"));
             assert_eq!(id.confidence, Confidence::Sniffed, "{what} must not be trusted");
             assert!(id.force_read_only(), "{what} must stay read-only");
+        }
+    }
+
+    /// A file written at random with a gap has empty slots before the block of
+    /// its last record.  That is how CP/M writes it, and how `write_record`
+    /// does: the disk must stay writable.  With the last record's own slot
+    /// empty it is still refused.
+    #[test]
+    fn test_a_sparse_extent_is_consistent() {
+        for token in ["ibm3740", "altair8", "altairhd"] {
+            let fmt = by_token(token).unwrap();
+            let params = Params::derive(fmt);
+            let width = if params.wide_blocks { 2 } else { 1 };
+            let with = |ex: u8, record: u32| {
+                let mut dir = consistent_dir(fmt);
+                let block = dir[16..16 + width].to_vec();
+                dir[16..32].fill(0);
+                dir[12] = ex;
+                dir[15] = (record % 128 + 1) as u8;
+                let slot = ((ex as u32 & params.exm) * 128 + record % 128) / params.records_per_block;
+                let at = 16 + slot as usize * width;
+                dir[at..at + width].copy_from_slice(&block);
+                dir
+            };
+            for ex in 0..=params.exm as u8 {
+                assert_eq!(directory_is_consistent(&with(ex, 100), fmt), Ok(()), "{token} extent {ex}");
+            }
+            // One block, and not the one the last record is in.
+            let mut hole = with(0, 0);
+            hole[15] = 101;
+            assert!(directory_is_consistent(&hole, fmt).is_err(), "{token}: the last record has no block");
         }
     }
 

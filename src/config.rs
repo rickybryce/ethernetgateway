@@ -5483,16 +5483,21 @@ pub fn load_dialup_mappings() -> Vec<DialupEntry> {
 /// default mapping exactly as before.
 pub fn try_load_dialup_mappings() -> Result<Vec<DialupEntry>, std::io::Error> {
     if !Path::new(DIALUP_FILE).exists() {
-        let defaults = vec![DialupEntry {
-            number: "1234567".into(),
-            host: "telnetbible.com".into(),
-            port: 6400,
-        }];
+        let defaults = default_dialup_mappings();
         let _ = save_dialup_mappings(&defaults);
         glog!("Created default dialup mapping: {}", DIALUP_FILE);
         return Ok(defaults);
     }
     dialup_entries_from_read(std::fs::read_to_string(DIALUP_FILE))
+}
+
+/// What a new gateway's `dialup.conf` holds.
+fn default_dialup_mappings() -> Vec<DialupEntry> {
+    vec![DialupEntry {
+        number: "1234567".into(),
+        host: "telnetbible.com".into(),
+        port: 6400,
+    }]
 }
 
 /// Decision half of [`try_load_dialup_mappings`], split out so the failure
@@ -5635,12 +5640,19 @@ pub fn normalize_phone_number(s: &str) -> String {
 /// Look up a phone number in the dialup mappings.
 /// Returns the host:port string if found, or None.
 pub fn lookup_dialup_number(number: &str) -> Option<String> {
+    if normalize_phone_number(number).is_empty() {
+        return None;
+    }
+    lookup_in(&load_dialup_mappings(), number)
+}
+
+/// [`lookup_dialup_number`] in a list already read.
+fn lookup_in(entries: &[DialupEntry], number: &str) -> Option<String> {
     let normalized = normalize_phone_number(number);
     if normalized.is_empty() {
         return None;
     }
-    let entries = load_dialup_mappings();
-    for entry in &entries {
+    for entry in entries {
         if normalize_phone_number(&entry.number) == normalized {
             return Some(format!("{}:{}", entry.host, entry.port));
         }
@@ -7314,7 +7326,7 @@ mod tests {
             gateway_petscii_translate: false,
             gateway_term_width: 40,
             gateway_term_height: 25,
-            enable_console: true,
+            enable_console: false,
             setup_wizard_completed: true,
             security_enabled: true,
             disable_ip_safety: true,
@@ -7322,7 +7334,7 @@ mod tests {
             password: "secret".into(),
             transfer_dir: "myfiles".into(),
             gui_window_geometry: "100,120,1280,900".into(),
-            gui_zoom: "auto".into(),
+            gui_zoom: "1.5".into(),
             max_sessions: 5,
             // Neither is the default, so the roundtrip proves both keys are
             // written and read back rather than defaulting at both ends.
@@ -7385,13 +7397,13 @@ mod tests {
             punter_hangup_on_failure: true,
             web_enabled: true,
             web_port: 9090,
-            cpm_emu_enabled: true,
+            cpm_emu_enabled: false,
             cpm_screen_input: false,
-            cpm_joystick: false,
+            cpm_joystick: true,
             cpm_boot_speed: "unlimited".to_string(),
             disable_gateway_connections: true,
             cpm_emu_max_minstr: 500,
-            cpm_emu_uart: "rc2014_1b".to_string(),
+            cpm_emu_uart: "off".to_string(),
             cpm_emu_modem: CpmModemProfile {
                 echo: false,
                 verbose: false,
@@ -7459,8 +7471,8 @@ mod tests {
                 drive_carrier: false,
             },
             ssh_enabled: true,
-            ssh_port: 2222,
-            ssh_gateway_auth: "password".into(),
+            ssh_port: 2022,
+            ssh_gateway_auth: "key".into(),
             gateway_role: "slave".into(),
             master_accept_relays: true,
             allow_relay_kermit: true,
@@ -7468,130 +7480,27 @@ mod tests {
             slave_master_port: 2200,
             slave_master_username: "relay-user".into(),
             slave_master_password: "relay-pass".into(),
-            relay_transport: "ssh".into(),
+            relay_transport: "raw".into(),
         };
         write_config_file(path.to_str().unwrap(), &original).unwrap();
         let loaded = read_config_file(path.to_str().unwrap());
 
-        assert_eq!(loaded.telnet_enabled, original.telnet_enabled);
-        assert_eq!(loaded.telnet_port, original.telnet_port);
-        assert_eq!(
-            loaded.telnet_gateway_negotiate,
-            original.telnet_gateway_negotiate
-        );
-        assert_eq!(loaded.telnet_gateway_raw, original.telnet_gateway_raw);
-        assert_eq!(loaded.telnet_gateway_cr_nul, original.telnet_gateway_cr_nul);
-        assert_eq!(loaded.gateway_debug, original.gateway_debug);
-        assert_eq!(loaded.gateway_term_width, original.gateway_term_width);
-        assert_eq!(loaded.gateway_term_height, original.gateway_term_height);
-        assert_eq!(loaded.enable_console, original.enable_console);
-        assert_eq!(
-            loaded.setup_wizard_completed,
-            original.setup_wizard_completed
-        );
-        assert_eq!(loaded.security_enabled, original.security_enabled);
-        assert_eq!(loaded.username, original.username);
-        assert_eq!(loaded.password, original.password);
-        assert_eq!(loaded.transfer_dir, original.transfer_dir);
-        assert_eq!(loaded.max_sessions, original.max_sessions);
-        assert_eq!(loaded.idle_timeout_secs, original.idle_timeout_secs);
-        assert_eq!(loaded.groq_api_key, original.groq_api_key);
-        assert_eq!(loaded.browser_homepage, original.browser_homepage);
-        assert_eq!(loaded.weather_location, original.weather_location);
-        assert_eq!(loaded.weather_units, original.weather_units);
-        assert_eq!(loaded.verbose, original.verbose);
-        assert_eq!(loaded.xmodem_negotiation_timeout, original.xmodem_negotiation_timeout);
-        assert_eq!(loaded.xmodem_block_timeout, original.xmodem_block_timeout);
-        assert_eq!(loaded.xmodem_max_retries, original.xmodem_max_retries);
-        assert_eq!(
-            loaded.xmodem_negotiation_retry_interval,
-            original.xmodem_negotiation_retry_interval
-        );
-        assert_eq!(loaded.zmodem_negotiation_timeout, original.zmodem_negotiation_timeout);
-        assert_eq!(loaded.zmodem_frame_timeout, original.zmodem_frame_timeout);
-        assert_eq!(loaded.zmodem_max_retries, original.zmodem_max_retries);
-        assert_eq!(
-            loaded.zmodem_negotiation_retry_interval,
-            original.zmodem_negotiation_retry_interval
-        );
-        assert_eq!(
-            loaded.kermit_negotiation_timeout,
-            original.kermit_negotiation_timeout
-        );
-        assert_eq!(loaded.kermit_packet_timeout, original.kermit_packet_timeout);
-        assert_eq!(loaded.kermit_max_retries, original.kermit_max_retries);
-        assert_eq!(
-            loaded.kermit_max_packet_length,
-            original.kermit_max_packet_length
-        );
-        assert_eq!(loaded.kermit_window_size, original.kermit_window_size);
-        assert_eq!(
-            loaded.kermit_block_check_type,
-            original.kermit_block_check_type
-        );
-        assert_eq!(loaded.kermit_long_packets, original.kermit_long_packets);
-        assert_eq!(
-            loaded.kermit_sliding_windows,
-            original.kermit_sliding_windows
-        );
-        assert_eq!(loaded.kermit_streaming, original.kermit_streaming);
-        assert_eq!(
-            loaded.kermit_attribute_packets,
-            original.kermit_attribute_packets
-        );
-        assert_eq!(
-            loaded.kermit_repeat_compression,
-            original.kermit_repeat_compression
-        );
-        assert_eq!(loaded.kermit_8bit_quote, original.kermit_8bit_quote);
-        assert_eq!(
-            loaded.kermit_resume_partial,
-            original.kermit_resume_partial
-        );
-        assert_eq!(
-            loaded.kermit_resume_max_age_hours,
-            original.kermit_resume_max_age_hours
-        );
-        assert_eq!(
-            loaded.kermit_locking_shifts,
-            original.kermit_locking_shifts
-        );
-        assert_eq!(
-            loaded.kermit_wait_for_receiver,
-            original.kermit_wait_for_receiver
-        );
-        assert_eq!(loaded.allow_atdt_kermit, original.allow_atdt_kermit);
-        assert_eq!(loaded.allow_peer_dial, original.allow_peer_dial);
-        assert_eq!(loaded.kermit_server_enabled, original.kermit_server_enabled);
-        assert_eq!(loaded.kermit_server_port, original.kermit_server_port);
-        assert_eq!(loaded.ftp_enabled, original.ftp_enabled);
-        assert_eq!(loaded.ftp_port, original.ftp_port);
-        assert_eq!(loaded.ftp_passive_ports, original.ftp_passive_ports);
-        assert_eq!(loaded.addons_enabled, original.addons_enabled);
-        assert_eq!(loaded.addon_display, original.addon_display);
-        assert_eq!(loaded.addons_disabled, original.addons_disabled);
-        assert_eq!(loaded.punter_block_size, original.punter_block_size);
-        assert_eq!(loaded.punter_negotiation_timeout, original.punter_negotiation_timeout);
-        assert_eq!(loaded.punter_block_timeout, original.punter_block_timeout);
-        assert_eq!(loaded.punter_max_retries, original.punter_max_retries);
-        assert_eq!(loaded.punter_max_bad_rounds, original.punter_max_bad_rounds);
-        assert_eq!(
-            loaded.punter_negotiation_retry_interval,
-            original.punter_negotiation_retry_interval
-        );
-        assert_eq!(loaded.punter_hangup_on_failure, original.punter_hangup_on_failure);
-        assert_eq!(loaded.serial_a, original.serial_a);
-        assert_eq!(loaded.serial_b, original.serial_b);
-        assert_eq!(loaded.ssh_enabled, original.ssh_enabled);
-        assert_eq!(loaded.ssh_port, original.ssh_port);
-        assert_eq!(loaded.ssh_gateway_auth, original.ssh_gateway_auth);
-        assert_eq!(loaded.gateway_role, original.gateway_role);
-        assert_eq!(loaded.master_accept_relays, original.master_accept_relays);
-        assert_eq!(loaded.slave_master_host, original.slave_master_host);
-        assert_eq!(loaded.slave_master_port, original.slave_master_port);
-        assert_eq!(loaded.slave_master_username, original.slave_master_username);
-        assert_eq!(loaded.slave_master_password, original.slave_master_password);
-        assert_eq!(loaded.relay_transport, original.relay_transport);
+        // Every field, so a key the reader forgot cannot hide.
+        let lines = |c: &Config| -> Vec<String> { format!("{c:#?}").lines().map(str::to_string).collect() };
+        let (got, want, default) = (lines(&loaded), lines(&original), lines(&Config::default()));
+        let lost: Vec<_> = want.iter().zip(&got).filter(|(w, g)| w != g).collect();
+        assert!(loaded == original, "written and not read back: {lost:?}");
+        // And every one set away from its default: a key never read comes
+        // back as the default, and would pass above.  Top-level settings
+        // only; the ports' and the modem's own fields are below them.
+        let same: Vec<&String> = want
+            .iter()
+            .filter(|l| l.starts_with("    ") && !l.starts_with("     ") && l.ends_with(','))
+            // A password shows only that it is set; the comparison above is
+            // of the text itself, and "relay-pass" and the like are not defaults.
+            .filter(|l| !l.trim_start().starts_with(['}', ']']) && !l.contains("<set>") && default.contains(l))
+            .collect();
+        assert!(same.is_empty(), "still at the default, so this proves nothing about them: {same:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10002,28 +9911,21 @@ mod tests {
     }
 
     /// A dialup host containing a newline must not corrupt the line-based
-    /// framing: `save_dialup_mappings` sanitizes number/host the same way
-    /// `write_config_file` sanitizes values, keeping each entry on one line
-    /// and parsing back cleanly.
+    /// framing: each entry stays on one line and parses back cleanly.
     #[test]
     fn test_dialup_host_sanitized_keeps_framing() {
-        let nasty = "evil\nhost";
-        // Reconstruct the exact line save_dialup_mappings builds.
-        let line = format!(
-            "{} = {}:{}\n",
-            sanitize_value("5551234"),
-            sanitize_value(nasty),
-            23u16
-        );
-        assert!(
-            !line.trim_end_matches('\n').contains('\n'),
-            "sanitized entry must stay on a single line"
-        );
-        let parsed = parse_dialup_mappings(&line);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].number, "5551234");
-        assert_eq!(parsed[0].host, "evilhost");
-        assert_eq!(parsed[0].port, 23);
+        let dir = std::env::temp_dir().join(format!("egw_dialup_framing_{}", std::process::id()));
+        let file = dir.join("dialup.conf");
+        let entries = [
+            DialupEntry { number: "5551234".into(), host: "evil\nhost".into(), port: 23 },
+            DialupEntry { number: "5555678".into(), host: "next.host".into(), port: 24 },
+        ];
+        write_dialup_file(file.to_str().unwrap(), &entries).unwrap();
+        let parsed = dialup_entries_from_read(std::fs::read_to_string(&file)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!((parsed[0].host.as_str(), parsed[0].port), ("evilhost", 23));
+        assert_eq!(parsed[1], entries[1]);
     }
 
     // ─── Dialup mapping tests ─────────────────────────────
@@ -10130,32 +10032,6 @@ mod tests {
     }
 
     #[test]
-    fn test_dialup_save_load_roundtrip() {
-        let dir = std::env::temp_dir().join("xmodem_test_dialup_rt");
-        let _ = std::fs::create_dir_all(&dir);
-        let file = dir.join("dialup_rt.conf");
-        let path = file.to_str().unwrap();
-
-        let entries = vec![
-            DialupEntry { number: "5551234".into(), host: "bbs.example.com".into(), port: 23 },
-            DialupEntry { number: "8675309".into(), host: "retro.host".into(), port: 2323 },
-        ];
-
-        // Write manually to the temp file
-        let mut content = String::new();
-        for e in &entries {
-            content.push_str(&format!("{} = {}:{}\n", e.number, e.host, e.port));
-        }
-        std::fs::write(path, &content).unwrap();
-
-        // Parse it back
-        let loaded = parse_dialup_mappings(&std::fs::read_to_string(path).unwrap());
-        assert_eq!(loaded, entries);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn test_parse_dialup_mappings_whitespace_tolerance() {
         let content = "  5551234  =  bbs.example.com:23  \n";
         let entries = parse_dialup_mappings(content);
@@ -10235,48 +10111,32 @@ mod tests {
 
     // ─── lookup matching ──────────────────────────────────
 
+    /// Written by the product, read back by it, and looked up as a caller
+    /// dials: however the number is punctuated, on either side.
     #[test]
-    fn test_lookup_dialup_normalized_matching() {
-        // "555-5555" should match an entry stored as "5555555"
-        let content = "5555555 = bbs.example.com:23\n";
-        let entries = parse_dialup_mappings(content);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            normalize_phone_number("555-5555"),
-            normalize_phone_number(&entries[0].number)
-        );
-    }
-
-    #[test]
-    fn test_lookup_dialup_formatted_entry_matches_plain() {
-        // Entry stored as "555-1234" should match input "5551234"
-        let content = "555-1234 = bbs.example.com:23\n";
-        let entries = parse_dialup_mappings(content);
-        assert_eq!(entries.len(), 1);
-        assert_eq!(
-            normalize_phone_number("5551234"),
-            normalize_phone_number(&entries[0].number)
-        );
-    }
-
-    #[test]
-    fn test_lookup_empty_normalized_returns_none() {
-        // A number with no digits should never match anything
-        let normalized = normalize_phone_number("---");
-        assert!(normalized.is_empty());
-    }
-
-    #[test]
-    fn test_default_dialup_entry() {
-        // The default starter entry should be 1234567 -> telnetbible.com:6400
-        let default = DialupEntry {
-            number: "1234567".into(),
-            host: "telnetbible.com".into(),
-            port: 6400,
-        };
-        assert_eq!(default.number, "1234567");
-        assert_eq!(default.host, "telnetbible.com");
-        assert_eq!(default.port, 6400);
+    fn test_a_dialled_number_finds_its_entry() {
+        let dir = std::env::temp_dir().join(format!("egw_dialup_lookup_{}", std::process::id()));
+        let file = dir.join("dialup.conf");
+        let entries = [
+            DialupEntry { number: "555-1234".into(), host: "bbs.example.com".into(), port: 23 },
+            DialupEntry { number: "8675309".into(), host: "retro.host".into(), port: 2323 },
+        ];
+        write_dialup_file(file.to_str().unwrap(), &entries).unwrap();
+        let read = dialup_entries_from_read(std::fs::read_to_string(&file)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(read, entries);
+        for (dialled, found) in [
+            ("5551234", Some("bbs.example.com:23")),
+            ("(555) 1234", Some("bbs.example.com:23")),
+            ("867-5309", Some("retro.host:2323")),
+            ("555123", None),
+            ("---", None),
+            ("", None),
+        ] {
+            assert_eq!(lookup_in(&read, dialled).as_deref(), found, "{dialled:?}");
+        }
+        // A new gateway's one entry.
+        assert_eq!(lookup_in(&default_dialup_mappings(), "123-4567").as_deref(), Some("telnetbible.com:6400"));
     }
 
     // ─── Dual-port migration & round-trip ──────────────────

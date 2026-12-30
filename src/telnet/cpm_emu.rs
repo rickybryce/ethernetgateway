@@ -195,6 +195,13 @@ const CPM_LAST_DRIVE: u8 = b'P';
 /// The emulator's sign-on line.
 pub(in crate::telnet) const CPM_BANNER: &str = "CP/M 2.2 (iz80).  Type HELP.";
 
+/// The trust warning, in halves that fit a C64: on the emulator's banner, and
+/// on its settings screen.
+pub(in crate::telnet) const TRUST_BANNER: [&str; 2] =
+    ["WARNING: Be sure you trust the CP/M", "files you run in the emulator."];
+pub(in crate::telnet) const TRUST_SETTINGS: [&str; 2] =
+    ["Be sure you trust the CP/M files", "you run in the emulator."];
+
 /// An extra line, drawn only when `cpm_cpu` selects the 8080.
 ///
 /// A line of its own rather than a re-worded banner: 40 PETSCII columns cannot
@@ -901,12 +908,12 @@ impl TelnetSession {
         // terminal rather than branching on width.
         self.send_line(&format!(
             "  {}",
-            self.amber("WARNING: Be sure you trust the CP/M")
+            self.amber(TRUST_BANNER[0])
         ))
         .await?;
         self.send_line(&format!(
             "  {}",
-            self.amber("files you run in the emulator.")
+            self.amber(TRUST_BANNER[1])
         ))
         .await?;
         self.send_line(&format!("  {}", self.dim(CPM_BANNER))).await?;

@@ -65,6 +65,21 @@ pub fn ensure_cpm_tree(transfer_dir: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Whether a text file was written by this module: it starts with `header`,
+/// or is empty -- what a full disk left of one before [`put_text`].
+fn is_ours(existing: &str, header: &str) -> bool {
+    existing.is_empty() || existing.starts_with(header)
+}
+
+/// Write one of our text files whole or not at all.  A plain write empties
+/// the file first, so on a full disk the reader was left with nothing.
+fn put_text(path: &Path, text: &str) -> std::io::Result<()> {
+    static NTH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nth = NTH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("t{}-{nth}", std::process::id()));
+    crate::durable::replace(&tmp, path, text.as_bytes(), false)
+}
+
 /// Put `readme.txt` in the ROMs folder, refreshing a stale copy of ours.
 ///
 /// Same rule as the images readme, including why it may be overwritten: it is
@@ -74,8 +89,8 @@ fn write_roms_readme(roms: &Path) {
     let path = roms.join("readme.txt");
     let current = roms_readme();
     match std::fs::read_to_string(&path) {
-        Ok(existing) if existing != current && existing.starts_with(ROMS_README_HEADER) => {
-            if let Err(e) = std::fs::write(&path, &current) {
+        Ok(existing) if existing != current && is_ours(&existing, ROMS_README_HEADER) => {
+            if let Err(e) = put_text(&path, &current) {
                 crate::glog!("CP/M: could not refresh {}: {}", path.display(), e);
             }
         }
@@ -84,7 +99,7 @@ fn write_roms_readme(roms: &Path) {
         // the operator's own notes in another character set.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
         Err(_) => {
-            if let Err(e) = std::fs::write(&path, &current) {
+            if let Err(e) = put_text(&path, &current) {
                 crate::glog!("CP/M: could not write {}: {}", path.display(), e);
             }
         }
@@ -191,8 +206,8 @@ fn write_images_readme(images: &Path) {
         // A file that no longer starts with our header is the operator's, not
         // ours, and is never touched — which is the case
         // [`test_never_overwrites_existing_content`] is really about.
-        Ok(existing) if existing != current && existing.starts_with(README_HEADER) => {
-            if let Err(e) = std::fs::write(&path, &current) {
+        Ok(existing) if existing != current && is_ours(&existing, README_HEADER) => {
+            if let Err(e) = put_text(&path, &current) {
                 crate::glog!("CP/M: could not refresh {}: {}", path.display(), e);
             } else {
                 crate::glog!("CP/M: refreshed {} for this version", path.display());
@@ -204,7 +219,7 @@ fn write_images_readme(images: &Path) {
         // the operator's own notes in another character set.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
         Err(_) => {
-            if let Err(e) = std::fs::write(&path, &current) {
+            if let Err(e) = put_text(&path, &current) {
                 crate::glog!("CP/M: could not write {}: {}", path.display(), e);
             }
         }
@@ -321,8 +336,8 @@ READ-WRITE just the same.  No two formats here are the same size, so the
 size names the format outright; what inspection actually decides is whether
 the file really holds that filesystem.  The whole directory is read and
 checked -- every allocation block inside the disk, no block claimed by two
-files, every record count backed by the blocks it needs.  Random bytes under
-the wrong geometry fail that immediately.
+files, the last record of every directory entry in a block that entry
+claims.  Random bytes under the wrong geometry fail that immediately.
 
 An image that does NOT check out still mounts, but READ-ONLY, and says what
 was wrong with it.  That is the honest answer for a file which is the right
@@ -530,19 +545,22 @@ and is still worth fetching by hand:
 
   z80pack - Udo Munk
     https://github.com/udo-munk/z80pack
-    The IMSAI 8080 disk library is in  imsaisim/disks/library  and is the
-    best starting point: about twenty 8\" single-density disks holding
-    CP/M 1.3 through 3.0, MP/M, IMDOS, BASICs, comms tools and demos.
-    All are 256,256 bytes; the CP/M ones are the ibm3740 layout this
-    gateway reads, and the rest (UCSD p-System) boot but do not mount.
+    To boot: altairsim/disks/library, cpmsim/disks/library and
+    cromemcosim/disks/library.  Most of those disks boot here.
+    To mount only: imsaisim/disks/library, about twenty 8\"
+    single-density disks holding CP/M 1.3 through 3.0, IMDOS, BASICs,
+    comms tools and demos.  They do not boot: they need an IMSAI disk
+    controller that is not emulated here.  The CP/M ones are the ibm3740
+    layout this gateway reads; the UCSD p-System ones are not CP/M.
 
   Altair 8800 Simulator - David Hansel            (in the download)
     https://github.com/dhansel/Altair8800
     The  disks  folder holds the MITS Altair, Tarbell and Cromemco
-    collections.  All of them boot, and all but the BASIC and DOS ones
-    mount: the DISKnn floppies are altair8, TDISKnn are ibm3740, and
-    the three CDISKnn are Cromemco - single density, and the two
-    double-density formats added by measuring the disks themselves.
+    collections.  Nearly all of them boot (repodisks.txt says which),
+    and all but the BASIC and DOS ones mount: the DISKnn floppies are
+    altair8, TDISKnn are ibm3740, and the three CDISKnn are Cromemco -
+    single density, and the two double-density formats added by
+    measuring the disks themselves.
 
   Altair-Duino-Disks - J.P. McNeely               (in the download)
     https://github.com/jpmcneely/AltairDuino-Disks
@@ -645,8 +663,8 @@ fn write_repo_disks(images: &Path) {
     let path = images.join("repodisks.txt");
     let current = repo_disks();
     match std::fs::read_to_string(&path) {
-        Ok(existing) if existing != current && existing.starts_with(REPODISKS_HEADER) => {
-            if let Err(e) = std::fs::write(&path, current) {
+        Ok(existing) if existing != current && is_ours(&existing, REPODISKS_HEADER) => {
+            if let Err(e) = put_text(&path, current) {
                 crate::glog!("CP/M: could not refresh {}: {}", path.display(), e);
             } else {
                 crate::glog!("CP/M: refreshed {} for this version", path.display());
@@ -657,7 +675,7 @@ fn write_repo_disks(images: &Path) {
         // the operator's own notes in another character set.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {}
         Err(_) => {
-            if let Err(e) = std::fs::write(&path, current) {
+            if let Err(e) = put_text(&path, current) {
                 crate::glog!("CP/M: could not write {}: {}", path.display(), e);
             }
         }
@@ -1538,6 +1556,40 @@ mod tests {
         }
         assert!(cpm_dir(&t).join(IMAGES_DIR).is_dir());
         assert!(cpm_dir(&t).join(IMAGES_DIR).join("readme.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An empty readme is what a full disk left of ours, and nobody's notes:
+    /// it is written again.  And a write that cannot finish leaves the old
+    /// text, with no temporary file beside it.
+    #[test]
+    fn test_an_empty_readme_is_written_again() {
+        let dir = temp("emptyreadme");
+        let t = dir.to_string_lossy().to_string();
+        ensure_cpm_tree(&t).unwrap();
+        let images = cpm_dir(&t).join(IMAGES_DIR);
+        let files = [
+            images.join("readme.txt"),
+            images.join("repodisks.txt"),
+            cpm_dir(&t).join(super::super::rom::ROMS_DIR).join("readme.txt"),
+        ];
+        for f in &files {
+            std::fs::write(f, b"").unwrap();
+        }
+        ensure_cpm_tree(&t).unwrap();
+        for f in &files {
+            assert!(std::fs::metadata(f).unwrap().len() > 100, "{} stayed empty", f.display());
+        }
+        for d in [&images, &cpm_dir(&t).join(super::super::rom::ROMS_DIR)] {
+            for e in std::fs::read_dir(d).unwrap() {
+                let name = e.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(name.ends_with(".txt"), "left behind: {name}");
+            }
+        }
+        // The three writers all go through it.
+        let src = include_str!("layout.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("\nmod tests {").expect("the tests")];
+        assert!(!code.contains("std::fs::write(&path"), "a plain write empties the file first");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -334,7 +334,9 @@ impl TelnetSession {
             // The model beside the key, because they are the two halves of "why
             // is AI Chat not answering": Groq retires models, and the one this
             // program shipped with before 0.9.5 now returns `model_not_found`.
-            let w = if self.terminal_type == TerminalType::Petscii { 24 } else { 60 };
+            // 23 on a Commodore: with the 16-column label that is 39, and a row
+            // of 40 wraps there and takes a second line (`separator`).
+            let w = if self.terminal_type == TerminalType::Petscii { 23 } else { 60 };
             self.send_line(&format!(
                 "  AI model:     {}",
                 self.amber(&truncate_to_width(&cfg.ai_model, w))
@@ -347,17 +349,15 @@ impl TelnetSession {
             .await?;
             // Truncate the location to what fits on one line — a saved value
             // can be up to 60 chars, which on a 40-col PETSCII screen would
-            // wrap and push this exactly-22-row menu past the budget (the
+            // wrap and push this full 22-row menu past the budget (the
             // prompt would scroll off a C64).  Width leaves room for the
             // "  Weather:      " prefix and the " [units]" suffix.
             let loc_display = if cfg.weather_location.is_empty() {
                 self.dim("(not set)")
             } else {
-                // 15 on a Commodore, not 16: the label column widened by one
-                // when "AI API key" became "Groq API key", and this row was
-                // already at exactly 40 with the longest units word.  Pinned by
-                // `test_weather_row_fits_petscii`.
-                let max_loc = if self.terminal_type == TerminalType::Petscii { 15 } else { 48 };
+                // 14 on a Commodore: 39 columns with the longest units word.
+                // Drawn by `test_the_settings_screens_fit_a_c64_drawn`.
+                let max_loc = if self.terminal_type == TerminalType::Petscii { 14 } else { 48 };
                 self.amber(&truncate_to_width(&cfg.weather_location, max_loc))
             };
             // Show the units alongside the location so this menu mirrors the
@@ -369,9 +369,8 @@ impl TelnetSession {
             ))
             .await?;
 
-            // Verbose + GUI share one status row, and Gateway-debug + CP/M
-            // share the next, so the added CP/M emulator status keeps this
-            // menu inside the 22-row PETSCII budget.
+            // Three switches on one status row: this menu is exactly at the
+            // 22-row PETSCII budget.
             let verbose_status = if cfg.verbose {
                 self.green("ON")
             } else {
@@ -382,12 +381,6 @@ impl TelnetSession {
             } else {
                 self.dim("off")
             };
-            self.send_line(&format!(
-                "  Verbose: {}   GUI: {}",
-                verbose_status, gui_status
-            ))
-            .await?;
-
             let gw_dbg_status = if cfg.gateway_debug {
                 self.green("ON")
             } else {
@@ -399,7 +392,11 @@ impl TelnetSession {
             // nowhere — the operator who sees `CP/M: ON` here and wants it off
             // has been told where to look by nothing at all.  Its own screen
             // shows it, one level up.
-            self.send_line(&format!("  Gw dbg: {}", gw_dbg_status)).await?;
+            self.send_line(&format!(
+                "  Verbose: {}  GUI: {}  Gw dbg: {}",
+                verbose_status, gui_status, gw_dbg_status
+            ))
+            .await?;
             self.send_line("").await?;
 
             self.send_line(&format!(
@@ -446,12 +443,9 @@ impl TelnetSession {
             // area, not a general setting, and this screen was at exactly its
             // 22-row budget while the CP/M entry was the one still growing.
             //
-            // L shares this row with R: the menu was at exactly 22 rows (see
-            // test_other_settings_menu_row_count), so the log-file entry had to
-            // pair with an existing item rather than add a line.  It keeps the
-            // pairing — losing CP/M bought one row back, and spending it to
-            // un-pair two entries that read fine together would leave the
-            // screen full again for no gain.
+            // L shares this row with R: the menu is at exactly 22 rows (drawn
+            // by `test_the_settings_screens_fit_a_c64_drawn`), so a new entry
+            // has to pair with an existing one rather than add a line.
             self.send_line(&format!(
                 "  {}  Log file         {}  Restart server",
                 self.cyan("L"),
@@ -771,10 +765,10 @@ impl TelnetSession {
             // a PETSCII screen is 40.
             self.send_line(&format!(
                 "  {}",
-                self.amber("Be sure you trust the CP/M files")
+                self.amber(crate::telnet::cpm_emu::TRUST_SETTINGS[0])
             ))
             .await?;
-            self.send_line(&format!("  {}", self.amber("you run in the emulator.")))
+            self.send_line(&format!("  {}", self.amber(crate::telnet::cpm_emu::TRUST_SETTINGS[1])))
                 .await?;
             self.send_line("").await?;
 
@@ -2284,12 +2278,14 @@ impl TelnetSession {
             .await?;
             self.send_line("").await?;
 
+            // What is left of the row after "  Username: ".
+            let value_room = if self.terminal_type == TerminalType::Petscii { 27 } else { 66 };
             // One credential pair now covers telnet, SSH, and the web
             // UI; the earlier per-protocol user/pass lines collapsed
             // into a single Username / Password display.
             self.send_line(&format!(
                 "  Username: {}",
-                self.amber(&cfg.username)
+                self.amber(&crate::webbrowser::truncate_to_width(&cfg.username, value_room))
             ))
             .await?;
             self.send_line(&format!(
@@ -2675,49 +2671,49 @@ impl TelnetSession {
             // CONFIGURATION menu — see render_server_address_block / §4.7.)
 
             self.send_line(&format!(
-                "  {}  Toggle telnet    {}  Set telnet port",
+                "  {}  Toggle telnet   {}  Set telnet port",
                 self.cyan("T"),
                 self.cyan("P")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Toggle SSH       {}  Set SSH port",
+                "  {}  Toggle SSH      {}  Set SSH port",
                 self.cyan("S"),
                 self.cyan("O")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Toggle Kermit    {}  Set Kermit port",
+                "  {}  Toggle Kermit   {}  Set Kermit port",
                 self.cyan("K"),
                 self.cyan("J")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Toggle Web       {}  Set Web port",
+                "  {}  Toggle Web      {}  Set Web port",
                 self.cyan("W"),
                 self.cyan("B")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Toggle FTP       {}  Set FTP port",
+                "  {}  Toggle FTP      {}  Set FTP port",
                 self.cyan("X"),
                 self.cyan("Y")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  IP safety        {}  Restart server",
+                "  {}  IP safety       {}  Restart server",
                 self.cyan("I"),
                 self.cyan("R")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Session cap      {}  Idle timeout",
+                "  {}  Session cap     {}  Idle timeout",
                 self.cyan("C"),
                 self.cyan("D")
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Master/Slave     {}  Test ports",
+                "  {}  Master/Slave    {}  Test ports",
                 self.cyan("M"),
                 self.cyan("F")
             ))
@@ -3011,7 +3007,7 @@ impl TelnetSession {
                 // while the SSH server is off — no slave can reach it.  The
                 // qualifier rides on this same row rather than taking one of its
                 // own: this screen sits at 21 of its 22 PETSCII rows (see
-                // test_master_slave_menu_row_count), and attaching the caveat to
+                // `test_the_settings_screens_fit_a_c64_drawn`), and attaching the caveat to
                 // the field it applies to reads better than a separate line.
                 let accept_disp = if !cfg.master_accept_relays {
                     self.red("Disabled")
@@ -3051,19 +3047,20 @@ impl TelnetSession {
             // Master host/user/pass point this gateway at its master, so they
             // apply to a SLAVE only; grey them out in the other roles.
             if is_slave {
+                // What is left of the row after "  Master: ".
+                let value_room = if self.terminal_type == TerminalType::Petscii { 29 } else { 68 };
                 let host_disp = if cfg.slave_master_host.is_empty() {
                     self.dim("(not set)")
                 } else {
-                    self.amber(&format!(
-                        "{}:{}",
-                        cfg.slave_master_host, cfg.slave_master_port
-                    ))
+                    let port = format!(":{}", cfg.slave_master_port);
+                    let host = crate::webbrowser::truncate_to_width(&cfg.slave_master_host, value_room - port.len());
+                    self.amber(&format!("{host}{port}"))
                 };
                 self.send_line(&format!("  Master: {}", host_disp)).await?;
                 let user_disp = if cfg.slave_master_username.is_empty() {
                     self.dim("(not set)")
                 } else {
-                    self.amber(&cfg.slave_master_username)
+                    self.amber(&crate::webbrowser::truncate_to_width(&cfg.slave_master_username, value_room))
                 };
                 self.send_line(&format!("  User:   {}", user_disp)).await?;
                 // **An empty password is the goal, not a fault.**  A slave
@@ -4811,7 +4808,7 @@ impl TelnetSession {
         self.xmodem_family_settings(
             "YMODEM SETTINGS",
             "gateway/config/xfer/ymodem",
-            "XMODEM family (shared)",
+            "XMODEM family, shared",
         )
         .await
     }
@@ -5617,7 +5614,7 @@ impl TelnetSession {
             ))
             .await?;
             self.send_line(&format!(
-                "  {}  Resume max age   {}  Toggle ATDT KERMIT",
+                "  {}  Resume max age   {}  ATDT KERMIT",
                 self.cyan("D"),
                 self.cyan("K"),
             ))

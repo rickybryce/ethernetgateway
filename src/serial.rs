@@ -1384,7 +1384,8 @@ pub(crate) fn set_bridge_active_for_test(id: SerialPortId, on: bool) {
 /// without this mutex two tests could interleave their reads/writes of the
 /// shared statics and observe each other's setup/teardown.  Acquire it at the
 /// top of every such test, in this module or outside it, as a `let _g = ...;`
-/// binding.
+/// binding -- and before `CONFIG_TEST_LOCK`, in a test that needs both: two
+/// tests taking them in opposite orders stop the whole run.
 #[cfg(test)]
 pub(crate) fn lock_global_state() -> std::sync::MutexGuard<'static, ()> {
     static GLOBAL_STATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -9161,14 +9162,32 @@ mod tests {
         assert_eq!(format!("{:03}", val), "255");
     }
 
+    /// ATZ puts back what AT&W saved for this port, S-registers included.
     #[test]
     fn test_atz_resets_s_regs() {
-        // ATZ produces ResetStored; process_at_command loads from config.
-        let mut echo = false;
-        let mut verbose = false;
-        let mut quiet = true;
-        let results = parse_full("ATZ", &mut echo, &mut verbose, &mut quiet);
-        assert_eq!(results, vec![AtResult::ResetStored]);
+        let _g = lock_global_state();
+        let _cfg = config::CONFIG_TEST_LOCK.blocking_lock();
+        struct Restore(Option<config::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                config::swap_config_for_test(self.0.take());
+            }
+        }
+        let id = SerialPortId::A;
+        let mut cfg = config::Config::default();
+        cfg.port_mut(id).s_regs = "1,0,43,13,10,8,2,33,2,6,14,95,50".into();
+        cfg.port_mut(id).x_code = 2;
+        let saved = parse_s_regs(&cfg.port(id).s_regs);
+        let _restore = Restore(config::swap_config_for_test(Some(cfg)));
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut state, written) = mock_modem_state(id, rt.handle().clone());
+        process_at_command(&mut state, "ATS7=99S0=5X0");
+        assert_eq!((state.s_regs[7], state.s_regs[0], state.x_code), (99, 5, 0), "positive control");
+        written.lock().unwrap().clear();
+        process_at_command(&mut state, "ATZ");
+        assert_eq!(state.s_regs, saved);
+        assert_eq!(state.x_code, 2);
+        assert_eq!(&*written.lock().unwrap(), b"\r\nOK\r\n");
     }
 
     #[test]
@@ -10239,49 +10258,38 @@ mod tests {
         );
     }
 
-    /// `request_console_bridge` rejects with a clear error when the
-    /// slot is already occupied (single-user invariant).  Uses the
-    /// same async runtime entry point as production callers and
-    /// performs the check via the public API rather than poking
-    /// internals — this is the regression test that protects against
-    /// a future "let me clear and reset" regression that would clobber
-    /// an in-flight bridge.
+    /// `request_console_bridge` refuses while another request is waiting on
+    /// the port, and leaves that request where it is.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // a test serializer, held for the whole test
     async fn test_request_console_bridge_rejects_when_slot_occupied() {
         let _g = lock_global_state();
+        let _cfg = config::CONFIG_TEST_LOCK.lock().await;
         let id = SerialPortId::A;
-        // Drain any leftover state from earlier tests.
         let _ = take_console_request(id);
         BRIDGE_ACTIVE[id.index()].store(false, Ordering::SeqCst);
-
-        // Plant a sender into the slot so the next request sees it
-        // as occupied.  We use a real oneshot channel because the
-        // production code flows through the same drop semantics.
-        let (tx, _rx) = tokio::sync::oneshot::channel();
-        {
-            let mut slot = CONSOLE_REQUEST[id.index()].lock().unwrap();
-            *slot = Some(tx);
+        struct Restore(Option<config::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                config::swap_config_for_test(self.0.take());
+                let _ = take_console_request(SerialPortId::A);
+            }
         }
-
-        // Build a minimum-viable cfg so the eligibility check passes
-        // and we exercise the slot-occupied branch.  We can't easily
-        // override the global config singleton from a unit test, so
-        // we exercise check_console_bridge_eligible directly and the
-        // slot logic in isolation — together they cover every reject
-        // path of request_console_bridge without relying on test
-        // ordering.
         let cfg = cfg_with_serial(id, true, "console", "/dev/ttyUSB0");
-        assert!(check_console_bridge_eligible(&cfg, id).is_ok());
+        let _restore = Restore(config::swap_config_for_test(Some(cfg)));
 
-        // Confirm the slot really is occupied.
-        let occupied = {
-            let slot = CONSOLE_REQUEST[id.index()].lock().unwrap();
-            slot.is_some()
-        };
-        assert!(occupied, "test setup failure: slot should be occupied");
-
-        // Drain the slot to leave global state clean for siblings.
-        let _ = take_console_request(id);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        *CONSOLE_REQUEST[id.index()].lock().unwrap() = Some(tx);
+        let got = tokio::time::timeout(Duration::from_secs(2), request_console_bridge(id))
+            .await
+            .expect("it queued instead of refusing");
+        let e = got.expect_err("a second caller was let in");
+        assert!(e.contains("Another session is already using Port A"), "{e}");
+        assert!(CONSOLE_REQUEST[id.index()].lock().unwrap().is_some(), "the first request was dropped");
+        assert!(
+            matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)),
+            "the first caller's request was replaced"
+        );
     }
 
     /// `check_bridge_request_admissible` rejects with the single-user
@@ -10581,17 +10589,22 @@ mod tests {
         assert_eq!(parse("ATD  ", &mut echo), vec![AtResult::Error]);
     }
 
+    /// `ATQ1` silences the result codes, its own `OK` and an `ERROR`
+    /// included, and `ATQ0` brings them back.
     #[test]
     fn test_quiet_mode_suppresses_results() {
-        let mut echo = true;
-        let mut verbose = true;
-        let mut quiet = false;
-        // Enable quiet mode
-        let results = parse_full("ATQ1", &mut echo, &mut verbose, &mut quiet);
-        assert_eq!(results, vec![AtResult::Ok]);
-        assert!(quiet);
-        // In quiet mode, send_result returns early without writing.
-        // We verify the flag is set, which gates the output.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        process_at_command(&mut state, "AT");
+        assert_eq!(&*written.lock().unwrap(), b"\r\nOK\r\n", "positive control");
+        written.lock().unwrap().clear();
+        for cmd in ["ATQ1", "AT", "ATNONSENSE"] {
+            process_at_command(&mut state, cmd);
+            assert!(state.quiet);
+            assert!(written.lock().unwrap().is_empty(), "{cmd} answered in quiet mode");
+        }
+        process_at_command(&mut state, "ATQ0");
+        assert_eq!(&*written.lock().unwrap(), b"\r\nOK\r\n");
     }
 
     #[test]
@@ -10642,17 +10655,14 @@ mod tests {
         assert_eq!(parse("atdl", &mut echo), vec![AtResult::Redial]);
     }
 
+    /// `ATDL` with nothing dialled yet answers `ERROR`, and dials nothing.
     #[test]
     fn test_atdl_empty_last_dial_returns_error() {
-        // ATDL with no prior dial should produce Redial in parse,
-        // but process_at_command sends ERROR when last_dial is empty.
-        // We verify the parse result; the empty-string check is in
-        // process_at_command at runtime.
-        let mut echo = true;
-        assert_eq!(parse("ATDL", &mut echo), vec![AtResult::Redial]);
-        // Verify the guard logic: an empty string is falsy
-        let last_dial = String::new();
-        assert!(last_dial.is_empty(), "empty last_dial should trigger ERROR path");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (mut state, written) = mock_modem_state(SerialPortId::A, rt.handle().clone());
+        process_at_command(&mut state, "ATDL");
+        assert_eq!(&*written.lock().unwrap(), b"\r\nERROR\r\n");
+        assert!(state.active_connection.is_none());
     }
 
     #[test]

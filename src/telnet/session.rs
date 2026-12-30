@@ -1018,7 +1018,7 @@ impl TelnetSession {
             let remaining = (MAX_AUTH_ATTEMPTS - attempt).min(left_for_ip);
             if remaining > 0 {
                 self.send_line(&format!(
-                    "  {} ({} {} remaining)",
+                    "  {} ({} {} left)",
                     self.red("Login incorrect."),
                     remaining,
                     if remaining == 1 {

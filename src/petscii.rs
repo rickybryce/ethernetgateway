@@ -129,7 +129,7 @@ const FG_BRIGHT: [u8; 8] = [
 /// swallow every byte that followed it for ever, so the parser gives up and
 /// resumes ordinary output — the same reasoning, and the same number, as the
 /// `ANSI_STRIP_CSI_LEN_CAP` this module replaces.
-const CSI_PARAM_CAP: usize = 64;
+pub(crate) const CSI_PARAM_CAP: usize = 64;
 
 /// How many bytes an unterminated string sequence (`OSC`, `DCS`, `APC`, …) may
 /// swallow before the parser gives up on it.

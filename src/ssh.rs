@@ -253,8 +253,10 @@ fn atomic_write_private_key(path: &str, contents: &[u8]) -> std::io::Result<()> 
 /// outright; we only warn, because the gateway's threat model is a trusted
 /// LAN/operator and refusing would strand an existing deployment that still
 /// works.  No-op off Unix (file modes don't apply).
+///
+/// Returns whether it warned.
 #[cfg(unix)]
-fn warn_if_key_perms_insecure(path: &str) {
+fn warn_if_key_perms_insecure(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
     if let Ok(meta) = std::fs::metadata(path) {
         let mode = meta.permissions().mode();
@@ -264,13 +266,21 @@ fn warn_if_key_perms_insecure(path: &str) {
                 path,
                 mode & 0o777
             );
+            return true;
         }
     }
+    false
 }
 #[cfg(not(unix))]
-fn warn_if_key_perms_insecure(_path: &str) {}
+fn warn_if_key_perms_insecure(_path: &str) -> bool {
+    false
+}
 
 fn load_or_generate_host_key() -> Result<russh::keys::PrivateKey, String> {
+    load_or_generate_host_key_at(SSH_HOST_KEY_FILE)
+}
+
+fn load_or_generate_host_key_at(file: &str) -> Result<russh::keys::PrivateKey, String> {
     use russh::keys::ssh_key::LineEnding;
 
     // Try to load existing key.  If the file exists but won't parse, REFUSE
@@ -282,11 +292,11 @@ fn load_or_generate_host_key() -> Result<russh::keys::PrivateKey, String> {
     // reason.  The caller logs this and simply doesn't start the SSH server,
     // leaving the file untouched for the operator to fix or remove.  Only a
     // *missing* file falls through to generation below.
-    if std::path::Path::new(SSH_HOST_KEY_FILE).exists() {
-        warn_if_key_perms_insecure(SSH_HOST_KEY_FILE);
-        match russh::keys::load_secret_key(SSH_HOST_KEY_FILE, None) {
+    if std::path::Path::new(file).exists() {
+        warn_if_key_perms_insecure(file);
+        match russh::keys::load_secret_key(file, None) {
             Ok(key) => {
-                glog!("SSH server: loaded host key from {}", SSH_HOST_KEY_FILE);
+                glog!("SSH server: loaded host key from {}", file);
                 return Ok(key);
             }
             Err(e) => {
@@ -294,7 +304,7 @@ fn load_or_generate_host_key() -> Result<russh::keys::PrivateKey, String> {
                     "host key {} exists but could not be read: {}. \
                      Refusing to overwrite it with a new key (that would change \
                      the server identity). Remove or restore the file, then restart.",
-                    SSH_HOST_KEY_FILE, e
+                    file, e
                 ));
             }
         }
@@ -311,7 +321,7 @@ fn load_or_generate_host_key() -> Result<russh::keys::PrivateKey, String> {
     let pem = key
         .to_openssh(LineEnding::LF)
         .map_err(|e| format!("key encoding failed: {}", e))?;
-    if let Err(e) = atomic_write_private_key(SSH_HOST_KEY_FILE, pem.as_bytes()) {
+    if let Err(e) = atomic_write_private_key(file, pem.as_bytes()) {
         // Deliberately serve anyway with this in-memory key rather than
         // refusing to start (unlike the parse-failure path above, which
         // aborts to preserve an *existing* identity): a first boot on a
@@ -324,12 +334,12 @@ fn load_or_generate_host_key() -> Result<russh::keys::PrivateKey, String> {
             "SSH server: WARNING: could not save host key to {} ({}); serving with a \
              temporary key that will NOT persist — clients will see the host key change \
              on the next restart until the working directory is writable",
-            SSH_HOST_KEY_FILE, e
+            file, e
         );
     } else {
         glog!(
             "SSH server: generated new host key, saved to {}",
-            SSH_HOST_KEY_FILE
+            file
         );
     }
 
@@ -532,15 +542,15 @@ pub(crate) fn key_is_authorized(
 pub(crate) fn load_or_generate_client_key() -> Result<russh::keys::PrivateKey, String> {
     static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
-    load_or_generate_client_key_locked()
+    load_or_generate_client_key_at(GATEWAY_CLIENT_KEY_FILE)
 }
 
-fn load_or_generate_client_key_locked() -> Result<russh::keys::PrivateKey, String> {
+fn load_or_generate_client_key_at(file: &str) -> Result<russh::keys::PrivateKey, String> {
     use russh::keys::ssh_key::LineEnding;
 
-    if std::path::Path::new(GATEWAY_CLIENT_KEY_FILE).exists() {
-        warn_if_key_perms_insecure(GATEWAY_CLIENT_KEY_FILE);
-        match russh::keys::load_secret_key(GATEWAY_CLIENT_KEY_FILE, None) {
+    if std::path::Path::new(file).exists() {
+        warn_if_key_perms_insecure(file);
+        match russh::keys::load_secret_key(file, None) {
             Ok(key) => {
                 return Ok(key);
             }
@@ -559,7 +569,7 @@ fn load_or_generate_client_key_locked() -> Result<russh::keys::PrivateKey, Strin
                         "SSH gateway: {} exists but could not be read: {}. Using an \
                          ephemeral client key this session and leaving the file in \
                          place; pubkey auth will fail until it is fixed or removed.",
-                        GATEWAY_CLIENT_KEY_FILE, e
+                        file, e
                     );
                 });
             }
@@ -580,16 +590,16 @@ fn load_or_generate_client_key_locked() -> Result<russh::keys::PrivateKey, Strin
     let pem = key
         .to_openssh(LineEnding::LF)
         .map_err(|e| format!("client key encoding failed: {}", e))?;
-    if let Err(e) = atomic_write_private_key(GATEWAY_CLIENT_KEY_FILE, pem.as_bytes()) {
+    if let Err(e) = atomic_write_private_key(file, pem.as_bytes()) {
         glog!(
             "SSH gateway: warning: could not save client key to {}: {}",
-            GATEWAY_CLIENT_KEY_FILE, e,
+            file, e,
         );
         *EPHEMERAL_CLIENT_KEY.lock().unwrap_or_else(|e| e.into_inner()) = Some(key.clone());
     } else {
         glog!(
             "SSH gateway: generated new client key, saved to {}",
-            GATEWAY_CLIENT_KEY_FILE,
+            file,
         );
     }
 
@@ -621,17 +631,19 @@ fn ephemeral_client_key(announce: impl FnOnce()) -> Result<russh::keys::PrivateK
 /// (`<algorithm> <base64>`), suitable for pasting into a remote's
 /// `~/.ssh/authorized_keys`.  Generates the keypair on first call.
 pub(crate) fn client_public_key_openssh() -> Result<String, String> {
-    let key = load_or_generate_client_key()?;
-    let public = key.public_key();
+    Ok(public_key_line(load_or_generate_client_key()?.public_key()))
+}
+
+fn public_key_line(public: &russh::keys::PublicKey) -> String {
     let line = public.to_string();
     // `PublicKey::to_string` produces `<algo> <b64> [comment]`.  We
     // return just `<algo> <b64>` so operators don't paste a stray
     // comment they didn't provide.
     let parts: Vec<&str> = line.splitn(3, ' ').collect();
     if parts.len() >= 2 {
-        Ok(format!("{} {}", parts[0], parts[1]))
+        format!("{} {}", parts[0], parts[1])
     } else {
-        Ok(line)
+        line
     }
 }
 
@@ -2464,12 +2476,11 @@ mod tests {
         );
     }
 
-    // The key-permission warning is a warn-only helper; verify it runs without
-    // panicking for a secure (0600) mode, an insecure (0644) mode, and a
-    // nonexistent path. Unix-only (file modes don't apply elsewhere).
+    // The key-permission warning: given for a key others can read, and only
+    // then. Unix-only (file modes don't apply elsewhere).
     #[cfg(unix)]
     #[test]
-    fn test_warn_if_key_perms_insecure_no_panic() {
+    fn test_a_key_others_can_read_is_warned_about() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!("egw_ssh_perm_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -2477,67 +2488,67 @@ mod tests {
         let secure = dir.join("secure_key");
         std::fs::write(&secure, b"x").unwrap();
         std::fs::set_permissions(&secure, std::fs::Permissions::from_mode(0o600)).unwrap();
-        warn_if_key_perms_insecure(secure.to_str().unwrap()); // no warning, no panic
+        assert!(!warn_if_key_perms_insecure(secure.to_str().unwrap()));
 
         let insecure = dir.join("insecure_key");
         std::fs::write(&insecure, b"x").unwrap();
         std::fs::set_permissions(&insecure, std::fs::Permissions::from_mode(0o644)).unwrap();
-        warn_if_key_perms_insecure(insecure.to_str().unwrap()); // warns, no panic
+        assert!(warn_if_key_perms_insecure(insecure.to_str().unwrap()));
+        std::fs::set_permissions(&insecure, std::fs::Permissions::from_mode(0o640)).unwrap();
+        assert!(warn_if_key_perms_insecure(insecure.to_str().unwrap()), "readable by its group");
 
         // Nonexistent path: metadata() fails, helper silently returns.
-        warn_if_key_perms_insecure(dir.join("missing").to_str().unwrap());
+        assert!(!warn_if_key_perms_insecure(dir.join("missing").to_str().unwrap()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// **The key loaders themselves**, on a path of the test's own: a new key
+    /// is an Ed25519 key only its owner can read, the next start loads that
+    /// same key, and the public half shown to the operator is `<algo> <b64>`
+    /// alone.  Generating a key here with the library, as these tests used to,
+    /// said nothing about the files this program writes.
     #[test]
-    fn test_generate_host_key() {
-        // Verify key generation doesn't panic and produces an Ed25519 key.
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .expect("Ed25519 key generation should succeed");
-        assert_eq!(key.algorithm(), russh::keys::Algorithm::Ed25519);
+    fn test_a_new_key_is_private_and_loaded_again() {
+        type Load = fn(&str) -> Result<russh::keys::PrivateKey, String>;
+        let loaders: [(&str, Load); 2] =
+            [("host", load_or_generate_host_key_at), ("client", load_or_generate_client_key_at)];
+        let dir = std::env::temp_dir().join(format!("egw_ssh_keys_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (name, load) in loaders {
+            // In a folder that is not there yet: made, like the file.
+            let path = dir.join(name).join("key");
+            let file = path.to_str().unwrap();
+            let key = load(file).unwrap();
+            assert_eq!(key.algorithm(), russh::keys::Algorithm::Ed25519);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name}: the private key is mode {mode:o}");
+            }
+            let again = load(file).unwrap();
+            assert_eq!(again.public_key(), key.public_key(), "{name}: a second start made another key");
+            let shown = public_key_line(key.public_key());
+            assert!(shown.starts_with("ssh-ed25519 "), "{shown}");
+            assert_eq!(shown.split(' ').count(), 2, "a comment was left on: {shown}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A host key that will not parse is refused and left as it is: a new one
+    /// in its place would change the server's identity for every client.
     #[test]
-    fn test_key_roundtrip() {
-        use russh::keys::ssh_key::LineEnding;
-
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap();
-
-        let pem = key.to_openssh(LineEnding::LF).unwrap();
-        let decoded =
-            russh::keys::decode_secret_key(&pem, None).expect("should decode generated key");
-        assert_eq!(decoded.algorithm(), russh::keys::Algorithm::Ed25519);
-    }
-
-    #[test]
-    fn test_key_save_and_load() {
-        use russh::keys::ssh_key::LineEnding;
-
-        let dir = std::env::temp_dir().join("xmodem_test_ssh_key");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("test_host_key");
-
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap();
-
-        let pem = key.to_openssh(LineEnding::LF).unwrap();
-        std::fs::write(&path, pem.as_bytes()).unwrap();
-
-        let loaded = russh::keys::load_secret_key(&path, None)
-            .expect("should load saved key");
-        assert_eq!(loaded.algorithm(), russh::keys::Algorithm::Ed25519);
-
+    fn test_an_unreadable_host_key_is_never_replaced() {
+        let dir = std::env::temp_dir().join(format!("egw_ssh_badkey_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("host_key");
+        for bad in [&b"not a key at all\n"[..], b""] {
+            std::fs::write(&path, bad).unwrap();
+            let e = load_or_generate_host_key_at(path.to_str().unwrap()).expect_err("a bad key was accepted");
+            assert!(e.contains("Refusing to overwrite"), "{e}");
+            assert_eq!(std::fs::read(&path).unwrap(), bad, "the file was changed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2549,89 +2560,6 @@ mod tests {
             GATEWAY_CLIENT_KEY_FILE,
             format!("{}/ethernet_gateway_ssh_key", crate::config::DATA_DIR)
         );
-    }
-
-    /// The generator is expected to produce an Ed25519 keypair whose
-    /// OpenSSH PEM can be round-tripped through `load_secret_key`.
-    /// This test exercises the pure generate→encode→decode path so it
-    /// doesn't touch `GATEWAY_CLIENT_KEY_FILE` on disk.
-    #[test]
-    fn test_client_key_generation_shape() {
-        use russh::keys::ssh_key::LineEnding;
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .expect("Ed25519 generation should succeed");
-        assert_eq!(key.algorithm(), russh::keys::Algorithm::Ed25519);
-        let pem = key.to_openssh(LineEnding::LF).unwrap();
-        let decoded = russh::keys::decode_secret_key(&pem, None)
-            .expect("generated key should round-trip through OpenSSH PEM");
-        assert_eq!(decoded.algorithm(), russh::keys::Algorithm::Ed25519);
-    }
-
-    /// `client_public_key_openssh` should emit exactly `<algo> <b64>`
-    /// with no trailing comment.  Tested via a synthesized key.
-    #[test]
-    fn test_client_public_key_openssh_format() {
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap();
-        let line = key.public_key().to_string();
-        let parts: Vec<&str> = line.splitn(3, ' ').collect();
-        assert!(
-            parts.len() >= 2,
-            "public key string should be at least `<algo> <b64>`"
-        );
-        let trimmed = if parts.len() >= 2 {
-            format!("{} {}", parts[0], parts[1])
-        } else {
-            line.clone()
-        };
-        // Should start with the Ed25519 algorithm name.
-        assert!(
-            trimmed.starts_with("ssh-ed25519 "),
-            "expected ssh-ed25519 prefix, got {:?}",
-            trimmed,
-        );
-        // Should not contain a third space-separated field (comment).
-        assert_eq!(trimmed.split(' ').count(), 2);
-    }
-
-    /// Full `load_or_generate_client_key` loop: generate, save (via
-    /// temp file path), reload, verify algorithm and on Unix the mode.
-    /// We do NOT use `GATEWAY_CLIENT_KEY_FILE` itself because other
-    /// tests and the running binary may share the CWD.
-    #[test]
-    fn test_client_key_persists_with_restrictive_mode() {
-        use russh::keys::ssh_key::LineEnding;
-        let dir = std::env::temp_dir().join("xmodem_test_gateway_client_key");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("client_key");
-        let key = russh::keys::PrivateKey::random(
-            &mut rand::rng(),
-            russh::keys::Algorithm::Ed25519,
-        )
-        .unwrap();
-        let pem = key.to_openssh(LineEnding::LF).unwrap();
-        std::fs::write(&path, pem.as_bytes()).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                &path,
-                std::fs::Permissions::from_mode(0o600),
-            )
-            .unwrap();
-            let meta = std::fs::metadata(&path).unwrap();
-            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        }
-        let loaded = russh::keys::load_secret_key(&path, None)
-            .expect("should load client key back");
-        assert_eq!(loaded.algorithm(), russh::keys::Algorithm::Ed25519);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // ─── Session-slot accounting (claim on successful auth) ───
@@ -4147,6 +4075,29 @@ mod tests {
             0,
             "a panicking holder must still release its slot"
         );
+    }
+
+    /// **Every slot a task holds is held by name.**  `let _ = SlotGuard(..)`
+    /// drops the guard on the spot and gives the slot back while the session
+    /// runs, so the session limit would not hold.  The two tasks need a live
+    /// `russh::server::Session`, so their text is read.
+    #[test]
+    fn test_the_slot_guards_live_as_long_as_their_tasks() {
+        let src = include_str!("ssh.rs").replace("\r\n", "\n");
+        let code = &src[..src.find("\n#[cfg(test)]\nmod ").expect("the tests")];
+        let made: Vec<&str> = code
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.contains("SlotGuard(") && !l.starts_with("//") && !l.starts_with("struct "))
+            .collect();
+        assert_eq!(made, ["let _slot = SlotGuard(store_count);", "let _slot = SlotGuard(session_count);"]);
+        for guard in made {
+            // First in its task, so nothing can return before it is held.
+            let at = code.find(guard).unwrap();
+            let task = code[..at].rfind("tokio::spawn(async move {\n").expect("its task");
+            let before = &code[task + "tokio::spawn(async move {\n".len()..at];
+            assert!(before.lines().all(|l| l.trim().is_empty() || l.trim().starts_with("//")), "{guard}: {before}");
+        }
     }
 
     /// Pins the **accepted** M-11 accounting so it can't drift unnoticed: a

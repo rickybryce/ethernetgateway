@@ -905,11 +905,21 @@ Persistent Routes:
     /// container with no default route, an unsupported platform), but it must
     /// not panic, and it must not block the caller.
     #[test]
-    fn test_detect_is_harmless_and_returns_sorted_unique() {
+    fn test_detect_finds_the_router_and_returns_sorted_unique() {
         let found = detect();
         let mut sorted = found.clone();
         sorted.sort();
         sorted.dedup();
         assert_eq!(found, sorted, "detect() must return sorted, deduped output");
+        // Where the kernel lists an IPv4 default route through a router, it
+        // is found: an empty answer would pass everything above.
+        #[cfg(target_os = "linux")]
+        if let Ok(table) = std::fs::read_to_string("/proc/net/route") {
+            let default = table.lines().skip(1).any(|l| {
+                let f: Vec<&str> = l.split_whitespace().collect();
+                f.get(1) == Some(&"00000000") && f.get(2).is_some_and(|g| *g != "00000000")
+            });
+            assert!(!default || found.iter().any(|a| a.is_ipv4()), "no router found in:\n{table}");
+        }
     }
 }

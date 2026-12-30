@@ -170,6 +170,9 @@ pub(super) struct Wizard {
     /// How this slave logs into its master as the wizard opened -- the box
     /// above starts empty whatever is stored, so this is what says why.
     master_password_state: crate::relay::MasterPasswordState,
+    /// The master host and port the wizard opened with: the state above is
+    /// about that master and no other.
+    master_opened: (String, String),
 }
 
 /// "34 disks (42 MB) from …" — what the sample-disk offer costs, said before
@@ -259,6 +262,7 @@ impl Wizard {
             // only when something was typed.
             master_password: String::new(),
             master_password_state: crate::relay::master_password_state(&cfg.slave_master_password),
+            master_opened: (cfg.slave_master_host.clone(), cfg.slave_master_port.to_string()),
         }
     }
 
@@ -1342,6 +1346,12 @@ impl Wizard {
         }
     }
 
+    /// The host or port names another master than the wizard opened with.
+    fn new_master(&self) -> bool {
+        (self.master_host.trim(), self.master_port.trim())
+            != (self.master_opened.0.trim(), self.master_opened.1.trim())
+    }
+
     fn draw_slave_master(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         body(
             ui,
@@ -1367,6 +1377,7 @@ impl Wizard {
             singleline_with_menu(ui, &mut self.master_username, false, Some(180.0));
         });
         let mask = !self.show_passwords;
+        let new_master = self.new_master();
         ui.horizontal(|ui| {
             ui.label("Master password:");
             // The editor's Pass-box placeholder, for the editor's reason: a
@@ -1376,10 +1387,10 @@ impl Wizard {
                 &mut self.master_password,
                 mask,
                 Some(180.0),
-                self.master_password_state.label(),
+                if new_master { "" } else { self.master_password_state.label() },
             );
         });
-        if let Some(why) = master_password_note(self.master_password_state) {
+        if let Some(why) = master_password_note(self.master_password_state, new_master) {
             indent(ui, why);
         }
         ui.checkbox(&mut self.show_passwords, "Show the password I'm typing");
@@ -1712,9 +1723,18 @@ impl From<&crate::config::SerialPortConfig> for SerialDraft {
 
 /// What a blank Master password box means, when it does not mean "none":
 /// `None` when nothing is stored, where blank really is blank.
-fn master_password_note(state: crate::relay::MasterPasswordState) -> Option<&'static str> {
+///
+/// `new_master`: the wizard now names another master, which has neither this
+/// slave's key nor necessarily the password already set.
+fn master_password_note(state: crate::relay::MasterPasswordState, new_master: bool) -> Option<&'static str> {
     use crate::relay::MasterPasswordState as S;
     match state {
+        S::Stored | S::Entered if new_master => {
+            Some("This is a different master. Enter its password unless it is the one already set.")
+        }
+        S::UsingKey if new_master => {
+            Some("This is a different master: enter its password. It is needed once, to give it this slave's key.")
+        }
         S::Stored | S::Entered => Some("A password is already set. Leave this blank to keep it."),
         S::UsingKey => Some("Not needed: this slave already logs in to the master with its key."),
         S::Missing => None,
@@ -2002,8 +2022,8 @@ mod tests {
         // holds the password the editor's `cfg` has blanked.
         let slave = &code[code.find("fn draw_slave_master(").expect("draw_slave_master")..];
         let slave = &slave[..slave.find("\n    fn ").expect("a following fn")];
-        assert!(slave.contains("self.master_password_state.label(),"), "the box lost its placeholder");
-        assert!(slave.contains("master_password_note(self.master_password_state)"), "the note is gone");
+        assert!(slave.contains("self.master_password_state.label() }"), "the box lost its placeholder");
+        assert!(slave.contains("master_password_note(self.master_password_state, new_master)"), "the note is gone");
         let gui = include_str!("../gui.rs");
         assert!(gui.contains("self.wizard = Some(wizard::Wizard::new(&self.last_synced_cfg));"));
         assert!(!gui.contains("wizard::Wizard::new(&self.cfg)"), "a re-run built from the blanked cfg");
@@ -2580,15 +2600,41 @@ mod tests {
             crate::relay::MasterPasswordState::Missing,
             "a stored master password must not read as missing"
         );
-        assert!(master_password_note(w.master_password_state).is_some());
+        assert!(master_password_note(w.master_password_state, w.new_master()).is_some());
         let none = Wizard::new(&Config { gateway_role: "slave".into(), ..Config::default() });
         if !crate::relay::relay_authenticated_by_key() {
             assert_eq!(none.master_password_state, crate::relay::MasterPasswordState::Missing);
-            assert_eq!(master_password_note(none.master_password_state), None);
+            assert_eq!(master_password_note(none.master_password_state, false), None);
         }
         assert_eq!(w.telnet_port, "9999");
         assert!(!w.cpm_dialout);
         assert_eq!(w.role, "slave");
+    }
+
+    /// "Not needed: this slave already logs in with its key" is about the
+    /// master the wizard opened with.  Said about a new one, the password was
+    /// left out and the ports never registered.
+    #[test]
+    fn test_another_master_needs_its_password() {
+        use crate::relay::MasterPasswordState as S;
+        let mut w = Wizard::new(&Config {
+            gateway_role: "slave".into(),
+            slave_master_host: "10.0.0.1".into(),
+            ..Config::default()
+        });
+        assert!(!w.new_master());
+        w.master_host = " 10.0.0.1 ".into();
+        assert!(!w.new_master(), "spaces are not another master");
+        w.master_host = "10.0.0.2".into();
+        assert!(w.new_master());
+        w.master_host = "10.0.0.1".into();
+        w.master_port = "2323".into();
+        assert!(w.new_master(), "another port is another gateway");
+        for state in [S::UsingKey, S::Stored, S::Entered] {
+            let same = master_password_note(state, false).unwrap();
+            let other = master_password_note(state, true).unwrap();
+            assert!(!same.contains("different master") && other.contains("different master"), "{state:?}");
+        }
     }
 
     /// **The add-ons box names what the repository offers now.**  The

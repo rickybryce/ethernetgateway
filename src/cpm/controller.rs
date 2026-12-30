@@ -27,13 +27,10 @@
 //! to "copy these bytes out of, or into, that image" — which is the same job
 //! for every board there will ever be.
 //!
-//! # What is deliberately *not* here
+//! # Cold-starting a disk
 //!
-//! Cold-starting a disk. The 88-DCDD bootstrap is the sequence a PROM would
-//! run, and the hard disk's is a different sequence entirely; folding both
-//! behind one method before the second one has been written would be inventing
-//! an abstraction from a single example. [`crate::cpm::boot`] stays as it is
-//! until there is a second bootstrap to generalise against.
+//! Each board's boot PROM runs its own sequence, so a controller also says how
+//! its disks are started ([`ColdStart`], [`Controller::cold_start`]).
 
 /// What a controller needs the machine to do with the medium.
 ///

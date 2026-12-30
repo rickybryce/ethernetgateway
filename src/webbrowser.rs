@@ -356,10 +356,30 @@ fn embedded_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
 }
 
 /// True when the operator has opted out of IP-safety (the same flag that
-/// opens the inbound listeners to any address) or we're in an in-crate
-/// test that fetches from a loopback fixture server.
+/// opens the inbound listeners to any address).
+///
+/// The tests fetch from servers on loopback, so in a test it is also true --
+/// unless that test asked for the real rule ([`GUARD_AFTER`]).
 fn internal_fetch_allowed() -> bool {
-    cfg!(test) || crate::config::get_config().disable_ip_safety
+    #[cfg(test)]
+    match GUARD_AFTER.get() {
+        None => return true,
+        Some(0) => {}
+        Some(n) => {
+            GUARD_AFTER.set(Some(n - 1));
+            return true;
+        }
+    }
+    crate::config::get_config().disable_ip_safety
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many more addresses this thread lets through before the
+    /// internal-address rule applies as it does in the product: 0 for all of
+    /// them, 1 to let a loopback server answer and hold what it redirects to
+    /// to the rule.  `None`, the default, is no rule at all.
+    static GUARD_AFTER: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
 /// Classify a URL host that is an IP literal.  `url::Url::host_str()`
@@ -2907,6 +2927,43 @@ pub(crate) struct Bookmark {
     pub url: String,
 }
 
+#[cfg(not(test))]
+fn bookmarks_file() -> String {
+    BOOKMARKS_FILE.to_string()
+}
+
+/// The tests' own bookmarks file, as `config_file_path` has one: the real
+/// path is relative, and changing the whole test process's directory to move
+/// it made other tests that use a relative path fail now and then.
+#[cfg(test)]
+fn bookmarks_file() -> String {
+    let name = std::path::Path::new(BOOKMARKS_FILE).file_name().unwrap();
+    let dir = std::env::temp_dir().join(format!("egw_bookmarks_{}", std::process::id()));
+    dir.join(name).to_string_lossy().into_owned()
+}
+
+/// The tests' bookmarks file for one test at a time, empty at the start and
+/// gone at the end.
+#[cfg(test)]
+pub(crate) struct BookmarksForTest(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl BookmarksForTest {
+    pub(crate) fn new() -> Self {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(bookmarks_file());
+        BookmarksForTest(held)
+    }
+}
+
+#[cfg(test)]
+impl Drop for BookmarksForTest {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(bookmarks_file());
+    }
+}
+
 /// Load bookmarks from the bookmarks file, for showing. Returns an empty list
 /// on any error; a change goes through [`read_bookmarks`], which does not.
 pub(crate) fn load_bookmarks() -> Vec<Bookmark> {
@@ -2918,7 +2975,7 @@ pub(crate) fn load_bookmarks() -> Vec<Bookmark> {
 /// edit) is an error, because a change rewrites the whole file: read as empty,
 /// the next bookmark added replaced every one there with itself.
 fn read_bookmarks() -> std::io::Result<Vec<Bookmark>> {
-    let content = match std::fs::read_to_string(BOOKMARKS_FILE) {
+    let content = match std::fs::read_to_string(bookmarks_file()) {
         Ok(c) => c,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => {
@@ -2959,7 +3016,8 @@ fn save_bookmarks(bookmarks: &[Bookmark]) -> bool {
     // is how the missing directory was found), and an operator can remove the
     // folder while the gateway is running.  The parent of the path we are about
     // to write, never a constant -- see `config::ensure_parent_dir`.
-    crate::config::ensure_parent_dir(BOOKMARKS_FILE);
+    let file = bookmarks_file();
+    crate::config::ensure_parent_dir(&file);
     let content: String = bookmarks
         .iter()
         .map(|b| {
@@ -2974,8 +3032,8 @@ fn save_bookmarks(bookmarks: &[Bookmark]) -> bool {
     // temporary file, so one could rename the other's half-written copy.
     static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = format!("{}.{}.{}.tmp", BOOKMARKS_FILE, std::process::id(), n);
-    let (tmp, dst) = (std::path::Path::new(&tmp), std::path::Path::new(BOOKMARKS_FILE));
+    let tmp = format!("{}.{}.{}.tmp", file, std::process::id(), n);
+    let (tmp, dst) = (std::path::Path::new(&tmp), std::path::Path::new(&file));
     if let Err(e) = crate::durable::replace(tmp, dst, content.as_bytes(), false) {
         glog!("Warning: could not save bookmarks: {}", e);
         return false;
@@ -3233,8 +3291,12 @@ pub(crate) fn fetch_gopher(url: &str, width: usize) -> Result<WebPage, String> {
 }
 
 /// Send a Gopher+ `+ASK` form's answers (and a `ChooseF` file); the reply
-/// drawn, and its bytes for an `AskF` to save.
-pub(crate) fn submit_gopher_ask(form: &WebForm, file: Option<&[u8]>, width: usize) -> Result<(WebPage, Vec<u8>), String> {
+/// drawn, and its bytes for an `AskF` to save (`None`: not all of it came).
+pub(crate) fn submit_gopher_ask(
+    form: &WebForm,
+    file: Option<&[u8]>,
+    width: usize,
+) -> Result<(WebPage, Option<Vec<u8>>), String> {
     let (mut page, raw) = gopher::submit_ask(form, file, width)?;
     page.sanitize();
     Ok((page, raw))
@@ -4721,17 +4783,10 @@ mod tests {
 
     // ─── Bookmarks ──────────────────────────────────────────
 
-    /// Bookmark tests use set_current_dir which is process-global, so they
-    /// must be combined into a single test to avoid races with parallel tests.
     #[test]
     fn test_bookmarks() {
-        let dir = std::env::temp_dir().join("xmodem_test_bookmarks_all");
-        let _ = std::fs::create_dir_all(&dir);
-        let saved_dir = std::env::current_dir().unwrap();
-        std::env::set_current_dir(&dir).unwrap();
-
-        // Clean slate
-        let _ = std::fs::remove_file(BOOKMARKS_FILE);
+        let _marks = BookmarksForTest::new();
+        let file = bookmarks_file();
 
         // Round trip
         assert!(load_bookmarks().is_empty());
@@ -4754,7 +4809,7 @@ mod tests {
         assert_eq!(load_bookmarks().len(), 1, "a different bookmark was deleted");
 
         // Title sanitization
-        let _ = std::fs::remove_file(BOOKMARKS_FILE);
+        let _ = std::fs::remove_file(&file);
         assert_eq!(add_bookmark("https://sanitize.com", "Title\nWith\nNewlines"), BookmarkAdd::Added);
         let bm3 = load_bookmarks();
         assert_eq!(bm3.len(), 1);
@@ -4763,14 +4818,14 @@ mod tests {
         // A file that cannot be read as text (a hand edit in another
         // encoding) is not rewritten: read as empty, the next add replaced
         // every bookmark in it with itself.
-        std::fs::write(BOOKMARKS_FILE, b"https://kept.test Caf\xe9\n").unwrap();
+        std::fs::write(&file, b"https://kept.test Caf\xe9\n").unwrap();
         assert_eq!(add_bookmark("https://new.test", "New"), BookmarkAdd::Failed, "an unreadable file was rewritten");
         assert!(!remove_bookmark("https://kept.test"));
-        assert_eq!(std::fs::read(BOOKMARKS_FILE).unwrap(), b"https://kept.test Caf\xe9\n");
+        assert_eq!(std::fs::read(&file).unwrap(), b"https://kept.test Caf\xe9\n");
 
         // Sessions bookmarking at once: every one is kept.  Without the lock
         // each read-add-write could overwrite another's entry.
-        let _ = std::fs::remove_file(BOOKMARKS_FILE);
+        let _ = std::fs::remove_file(&file);
         let threads: Vec<_> = (0..8)
             .map(|t| std::thread::spawn(move || {
                 for i in 0..5 {
@@ -4784,14 +4839,11 @@ mod tests {
         assert_eq!(load_bookmarks().len(), 40, "a concurrent bookmark was lost");
 
         // Capacity test
-        let _ = std::fs::remove_file(BOOKMARKS_FILE);
+        let _ = std::fs::remove_file(&file);
         for i in 0..MAX_BOOKMARKS {
             assert_eq!(add_bookmark(&format!("https://site{}.com", i), &format!("Site {}", i)), BookmarkAdd::Added);
         }
         assert_eq!(add_bookmark("https://overflow.com", "Overflow"), BookmarkAdd::Full);
-
-        let _ = std::fs::remove_dir_all(&dir);
-        std::env::set_current_dir(&saved_dir).unwrap();
     }
 
     #[test]
@@ -5362,6 +5414,78 @@ mod tests {
             stream.write_all(&raw).unwrap();
         });
         format!("http://127.0.0.1:{}/", port)
+    }
+
+    /// **The internal-address rule at every door**: an address asked for, one
+    /// a page redirects to, a form's action, what a posted form is answered
+    /// with, and a gopher server.  It was off in every test build, so
+    /// removing any of the checks turned nothing red.  What a refusal must
+    /// not do is connect, so each refused server counts its callers.
+    #[test]
+    fn test_the_browser_refuses_internal_addresses() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let _lock = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        struct Restore(Option<crate::config::Config>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                GUARD_AFTER.set(None);
+                crate::config::swap_config_for_test(self.0.take());
+            }
+        }
+        let cfg = |off: bool| crate::config::Config { disable_ip_safety: off, ..Default::default() };
+        let _restore = Restore(crate::config::swap_config_for_test(Some(cfg(false))));
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let inside = || -> u16 {
+            let hits = hits.clone();
+            spawn_oneshot_server(move |mut s| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let _ = read_request_blob(&s);
+                let _ = s.write_all(http_200("text/plain", "the router's page").as_bytes());
+            })
+        };
+        let refused = |what: &str, r: Result<WebPage, String>| {
+            let e = r.err().unwrap_or_else(|| panic!("{what}: fetched"));
+            assert!(e.contains("internal address"), "{what}: {e}");
+        };
+        let form = |method: &str, action: String| WebForm {
+            action,
+            method: method.into(),
+            label: "F".into(),
+            fields: Vec::new(),
+        };
+        let redirect = |to: u16| {
+            serve_raw(
+                format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{to}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .into_bytes(),
+            )
+        };
+
+        GUARD_AFTER.set(Some(0));
+        refused("an address", fetch_and_render(&format!("http://127.0.0.1:{}/", inside()), 72));
+        refused("a name for it", fetch_and_render(&format!("http://localhost:{}/", inside()), 72));
+        refused("gopher", fetch_gopher(&format!("gopher://127.0.0.1:{}/0/x", inside()), 72));
+        for method in ["get", "post"] {
+            let to = format!("http://127.0.0.1:{}/s", inside());
+            refused(method, submit_form("http://example.test/", &form(method, to), 72));
+        }
+        assert!(gopher::check_dial("192.168.1.1".parse().unwrap(), "menu.test").is_err(), "the telnet hand-off");
+        // The first server is let through, as a public one would be; where it
+        // sends the browser is not.
+        let url = redirect(inside());
+        GUARD_AFTER.set(Some(1));
+        refused("a redirect", fetch_and_render(&url, 72));
+        let action = redirect(inside());
+        GUARD_AFTER.set(Some(1));
+        refused("a form's answer", submit_form("http://example.test/", &form("post", action), 72));
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "a refused address was connected to");
+
+        // The operator's switch turns the rule off.
+        crate::config::swap_config_for_test(Some(cfg(true)));
+        GUARD_AFTER.set(Some(0));
+        let page = fetch_and_render(&format!("http://127.0.0.1:{}/", inside()), 72).unwrap();
+        assert!(page.lines.join(" ").contains("router"), "{:?}", page.lines);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     fn response(status: &str, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {

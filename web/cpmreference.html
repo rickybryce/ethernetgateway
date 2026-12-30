@@ -998,7 +998,7 @@ altairhd_cobol.dsk</code></pre>
                     size, so the size names the format outright and the only real question is
                     whether the file holds that filesystem at all. The whole directory is read and
                     checked: every allocation block inside the disk, no block claimed by two
-                    files, every record count matching the blocks it claims.
+                    files, the last record of every entry in a block it claims.
                 </p>
                 <p>
                     An image that does <em>not</em> check out still mounts, but

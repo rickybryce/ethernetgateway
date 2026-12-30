@@ -650,6 +650,80 @@ fn saving_path(path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(tmp)
 }
 
+/// Booted sessions whose disks may still have to be written: counted by
+/// [`UnsavedBoot`], waited for by [`wait_for_boot_saves`].
+static UNSAVED_BOOTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One booted session, from before its guest first runs until its disks are
+/// written back.  Dropped however the session ends, so the count cannot leak.
+struct UnsavedBoot(());
+
+impl UnsavedBoot {
+    fn new() -> Self {
+        UNSAVED_BOOTS.fetch_add(1, Ordering::SeqCst);
+        UnsavedBoot(())
+    }
+}
+
+impl Drop for UnsavedBoot {
+    fn drop(&mut self) {
+        UNSAVED_BOOTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// How long a stop or restart waits for booted disks to be written.  Only a
+/// stop with a disk booted waits at all, and only as long as the writing takes;
+/// this bounds a folder that hangs.  Room for several disks on a slow SD card.
+pub(crate) const BOOT_SAVE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Wait until every booted session has written its disks back, at most
+/// `limit`.  `false` if one had not finished by then.
+///
+/// The gateway's stop calls this before it drops the runtime, which drops
+/// every session where it stands: nothing else waited for these writes, so a
+/// disk that took longer than the half second given to the goodbye lost the
+/// whole visit's changes without a word.
+pub(crate) async fn wait_for_boot_saves(limit: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut said = false;
+    loop {
+        let left = UNSAVED_BOOTS.load(Ordering::SeqCst);
+        if left == 0 {
+            return true;
+        }
+        if !said {
+            glog!("Waiting for {} booted CP/M session(s) to save their disks...", left);
+            said = true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            glog!("CP/M boot: {} session(s) had not saved in time; their changes may be lost.", left);
+            return false;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// `write`, given up on when the gateway stops.  `None` is a stop.
+///
+/// A caller that has stopped reading holds a write for up to the idle timeout,
+/// and the loop that does the writing is the one that would notice the stop --
+/// so the disks it was holding were never saved.
+async fn write_unless_stopping(
+    shutdown: &AtomicBool,
+    write: impl std::future::Future<Output = std::io::Result<()>>,
+) -> Option<std::io::Result<()>> {
+    let stopping = async {
+        while !shutdown.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        r = write => Some(r),
+        _ = stopping => None,
+    }
+}
+
 async fn save_image_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     // The file itself, not a link to it.  `rename` replaces a symlink rather
     // than following it, so an image linked in from another disk kept its old
@@ -1297,6 +1371,8 @@ impl TelnetSession {
 
         // Free to answer only while the machine runs: the pump takes calls.
         modem.set_answering(true);
+        // From here until the disks are written, a stop waits for this session.
+        let unsaved = UnsavedBoot::new();
         let result = self.cpm_boot_run(&mut cpu, &mut machine, &mut modem, erase, &screen).await;
         modem.set_answering(false);
 
@@ -1351,6 +1427,7 @@ impl TelnetSession {
         drop(busy);
         drop(remounts);
         drop(disks);
+        drop(unsaved);
         // The call and the screen with them: no machine is left to answer the
         // one or paint the other, and a caller would hold a silent line until
         // the key was pressed.
@@ -1653,14 +1730,20 @@ impl TelnetSession {
                     // PETSCII swaps the two cases, so an untranslated banner
                     // arrives as graphics characters. Folding the letters is
                     // the least we can do and leaves everything else untouched.
-                    if is_petscii {
-                        let folded: Vec<u8> =
-                            out.iter().map(|&b| ascii_to_petscii_byte(b)).collect();
-                        self.send_raw(&folded).await?;
+                    let out: Vec<u8> = if is_petscii {
+                        out.iter().map(|&b| ascii_to_petscii_byte(b)).collect()
                     } else {
+                        out
+                    };
+                    let shutdown = self.shutdown.clone();
+                    let write = async {
                         self.send_raw(&out).await?;
+                        self.flush().await
+                    };
+                    match write_unless_stopping(&shutdown, write).await {
+                        Some(r) => r?,
+                        None => return Ok(()),
                     }
-                    self.flush().await?;
                     printed = true;
                 }
 
@@ -2214,6 +2297,75 @@ mod tests {
         assert!(!run[gate + gate_text.len()..nap].contains('}'), "the governor gate does not enclose the nap");
         assert!(!run.contains(".rebase("), "the pump rebases the governor again");
         assert_eq!(run.matches("idle_nap(").count(), 1, "a second, ungated nap");
+    }
+
+    /// **A stop waits for a booted disk to be written, and not for ever.**
+    /// Nothing waited before: the runtime was dropped half a second after the
+    /// goodbye, and a save still going was dropped with it.
+    #[tokio::test]
+    async fn test_a_stop_waits_for_booted_disks() {
+        // Other tests may boot disks at the same time, so this measures its own.
+        let boot = UnsavedBoot::new();
+        assert!(!wait_for_boot_saves(std::time::Duration::from_millis(60)).await, "it did not wait for this one");
+        let saving = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(boot);
+        });
+        let started = std::time::Instant::now();
+        assert!(wait_for_boot_saves(std::time::Duration::from_secs(10)).await, "the save finished and it still waited");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(250), "it did not wait for the save");
+        saving.await.unwrap();
+    }
+
+    /// **A caller that has stopped reading does not hold the disks past a
+    /// stop.**  The write is parked in a full pipe, as it is behind a suspended
+    /// telnet window; the stop must end it.
+    #[tokio::test]
+    async fn test_a_stop_ends_a_write_nobody_reads() {
+        use tokio::io::AsyncWriteExt;
+        let (mut near, _far) = tokio::io::duplex(16);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let flag = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let ended = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            write_unless_stopping(&shutdown, near.write_all(&[b'x'; 64])),
+        )
+        .await
+        .expect("the write outlived the stop");
+        assert!(ended.is_none(), "a stop is not a finished write");
+        // And a write that is read finishes, stop or no stop.
+        let (mut near, _far) = tokio::io::duplex(128);
+        let done = write_unless_stopping(&shutdown, near.write_all(b"ok")).await;
+        assert!(matches!(done, Some(Ok(()))), "a write that could finish was dropped");
+    }
+
+    /// **The session counts as unsaved from before its guest runs until every
+    /// disk is written**, and the pump's own write is the one a stop can end.
+    /// Read from the source, since nothing here drives a whole boot.
+    #[test]
+    fn test_the_boot_session_is_counted_until_its_disks_are_saved() {
+        let src = include_str!("cpm_boot_ui.rs").replace("\r\n", "\n");
+        let src = &src[..src.find("#[cfg(test)]\nmod tests").expect("the test module")];
+        let body = |sig: &str| {
+            let at = src.find(sig).expect("the function");
+            let end = at + 1 + src[at + 1..].find("\n    }\n").expect("fn end");
+            &src[at..end]
+        };
+        let session = body("async fn cpm_boot_session(");
+        let at = |what: &str| session.find(what).unwrap_or_else(|| panic!("{what} is gone"));
+        let counted = at("let unsaved = UnsavedBoot::new();");
+        assert!(counted < at("self.cpm_boot_run("), "counted too late");
+        assert!(at("save_image_atomically(") < at("drop(unsaved);"), "let go before the disks were written");
+        let run = body("async fn cpm_boot_run_inner(");
+        assert_eq!(run.matches("send_raw(").count(), 1, "a second write a stop cannot end");
+        assert!(run.contains("write_unless_stopping(&shutdown, write)"), "the pump's write ignores a stop");
+        let main = include_str!("../main.rs").replace("\r\n", "\n");
+        let wait = main.find("telnet::wait_for_boot_saves(telnet::BOOT_SAVE_WAIT).await;").expect("the stop does not wait");
+        assert!(wait < main.find("            drop(runtime);\n").expect("the runtime's end"), "it waits after dropping the sessions");
     }
 
     /// **A screen knows whether its joystick board is fitted from the moment

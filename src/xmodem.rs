@@ -2703,16 +2703,28 @@ mod tests {
         assert_eq!(&received[..original.len()], original);
     }
 
+    /// The sender cuts a name to 100 bytes, which leaves room for the size and
+    /// the times behind it in the 128-byte block 0: read off the block sent.
     #[tokio::test]
-    async fn test_ymodem_round_trip_long_filename_truncated_to_100() {
-        // The sender truncates filenames to 100 bytes to leave room
-        // for the size/metadata trailer inside the 128-byte block 0.
-        // A 150-char filename should still round-trip the data OK —
-        // the receiver discards the header, so truncation doesn't
-        // affect file contents.
-        let long_name: String = "a".repeat(150);
+    async fn test_ymodem_block_zero_cuts_the_name_to_100() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (sender, mut wire) = tokio::io::duplex(16384);
+        let sending = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(sender);
+            let hdr = YmodemHeader { filename: "a".repeat(150), size: 31, modtime: Some(0o1234), mode: Some(0o644) };
+            let _ = xmodem_send(&mut r, &mut w, &[b'x'; 31], false, false, false, true, Some(hdr)).await;
+        });
+        wire.write_all(&[CRC_REQUEST]).await.unwrap();
+        let mut block = [0u8; 3 + XMODEM_BLOCK_SIZE + 2];
+        tokio::time::timeout(std::time::Duration::from_secs(20), wire.read_exact(&mut block)).await.unwrap().unwrap();
+        sending.abort();
+        assert_eq!(block[..3], [SOH, 0, 0xFF]);
+        let mut fields = block[3..3 + XMODEM_BLOCK_SIZE].split(|&b| b == 0);
+        assert_eq!(fields.next().unwrap(), "a".repeat(100).as_bytes());
+        assert_eq!(fields.next().unwrap(), b"31 1234 644 0", "the fields behind the name");
+        // And a long name does not touch the data.
         let original = b"payload-for-long-filename-test";
-        let received = ymodem_round_trip(&long_name, original).await;
+        let received = ymodem_round_trip(&"a".repeat(150), original).await;
         assert_eq!(&received[..original.len()], original);
     }
 
@@ -5116,7 +5128,7 @@ mod tests {
 
     #[test]
     fn test_transfer_timeout_is_reasonable() {
-        let cfg = config::get_config();
+        let cfg = config::Config::default();
         assert!(
             cfg.xmodem_negotiation_timeout >= 30,
             "too short — user needs time to start sender"
@@ -5126,13 +5138,13 @@ mod tests {
 
     #[test]
     fn test_block_timeout_less_than_negotiation_timeout() {
-        let cfg = config::get_config();
+        let cfg = config::Config::default();
         assert!(cfg.xmodem_block_timeout < cfg.xmodem_negotiation_timeout);
     }
 
     #[test]
     fn test_max_retries_is_reasonable() {
-        let cfg = config::get_config();
+        let cfg = config::Config::default();
         assert!(cfg.xmodem_max_retries >= 3, "too few retries");
         assert!(cfg.xmodem_max_retries <= 50, "excessive retries");
     }

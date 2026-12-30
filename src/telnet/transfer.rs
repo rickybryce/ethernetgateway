@@ -875,6 +875,13 @@ impl TelnetSession {
         }
     }
 
+    /// One file's outcome.  Phrased to fit 34 columns with margin -- see
+    /// `draw_transfer_note` and the width test.  " in " cost two characters
+    /// the byte count needed.
+    pub(in crate::telnet) fn bytes_note(verb: &str, bytes: usize, elapsed: std::time::Duration) -> String {
+        format!("{verb} {bytes} bytes, {:.1}s", elapsed.as_secs_f64())
+    }
+
     /// The menu's one-line record of an upload that ran to the save step.
     ///
     /// **One function for both upload paths** -- the Upload menu and the
@@ -894,7 +901,7 @@ impl TelnetSession {
             let bytes = saved.first().map(|(_, n)| *n).unwrap_or(0);
             return TransferNote {
                 ok: true,
-                text: format!("Rcvd {} bytes, {:.1}s", bytes, elapsed.as_secs_f64()),
+                text: Self::bytes_note("Rcvd", bytes, elapsed),
             };
         }
         TransferNote {
@@ -2106,10 +2113,7 @@ impl TelnetSession {
                 .await?;
                 self.last_transfer_note = Some(TransferNote {
                     ok: true,
-                    // Phrased to fit 34 columns with margin -- see
-                    // `draw_transfer_note` and the width test.  " in " cost
-                    // two characters the byte count needed.
-                    text: format!("Sent {} bytes, {:.1}s", data.len(), elapsed.as_secs_f64()),
+                    text: Self::bytes_note("Sent", data.len(), elapsed),
                 });
             }
             Err(e) => {

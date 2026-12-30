@@ -6238,17 +6238,15 @@ mod tests {
         );
     }
 
-    // ─── Upload-save integration ────────────────────────────
+    // ─── A skip answer ──────────────────────────────────────
     //
-    // End-to-end test that replays a real lrzsz batch capture through
-    // `zmodem_receive` with a production-shaped decide callback, then
-    // applies the same first-file-to-user-name / rest-to-sender-name
-    // save pattern telnet.rs uses.  The closest thing to a full
-    // TelnetSession integration test without the menu-scripting
-    // scaffolding — catches bugs in the glue between `zmodem_receive`,
-    // the decide callback, and the filesystem save loop.
+    // Replays a real lrzsz batch capture through `zmodem_receive` with a
+    // callback that takes the first file and declines the second.  What is
+    // tested is the receiver: it asks once per file, delivers the one taken
+    // and only that one.  Which files to decline, and where one is saved, is
+    // the upload screen's business and is tested there.
     #[tokio::test]
-    async fn test_upload_save_integration_batch() {
+    async fn test_a_skip_answer_is_honoured_in_a_real_batch() {
         // Use the checked-in 2-file lrzsz batch capture: file_a and
         // file_b.  We pretend the user entered "user_picked.bin" as
         // the first-file destination (so file_a lands under that

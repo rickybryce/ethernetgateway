@@ -185,8 +185,9 @@ pub(crate) fn spawn_watch(timeout_ms: u64) {
 /// that was about to succeed.
 ///
 /// The `u64` is the server cycle (see `State::cycle`), so a caller can tell the
-/// same words about a *new* attempt from the ones it has already shown.
-pub(crate) fn aggregate_warning() -> Option<(u64, Vec<String>)> {
+/// same words about a *new* attempt from the ones it has already shown.  The
+/// `bool` is [`held_elsewhere`].
+pub(crate) fn aggregate_warning() -> Option<(u64, Vec<String>, bool)> {
     let guard = state().lock().unwrap_or_else(|e| e.into_inner());
     // Asked under the same lock as the roster it is about: a separate
     // `any_pending()` call would answer about a state this one no longer sees.
@@ -198,7 +199,14 @@ pub(crate) fn aggregate_warning() -> Option<(u64, Vec<String>)> {
         .iter()
         .map(|(name, (port, st))| (*name, *port, *st))
         .collect();
-    Some((guard.cycle, summarize(&entries)))
+    Some((guard.cycle, summarize(&entries), held_elsewhere(&entries)))
+}
+
+/// Nothing bound, and a port was in use: another program is answering the
+/// callers.  With any listener of ours up, this process is the serving copy.
+fn held_elsewhere(entries: &[(&str, u16, Status)]) -> bool {
+    entries.iter().all(|(_, _, st)| matches!(st, Status::Failed { .. }))
+        && entries.iter().any(|(_, _, st)| matches!(st, Status::Failed { in_use: true }))
 }
 
 /// Decide what to say about a set of listener outcomes.  Pure, so the wording
@@ -386,7 +394,8 @@ mod tests {
         bound("telnet");
         assert!(aggregate_warning().is_none(), "one listener still pending");
         failed("ssh", &io::Error::from(io::ErrorKind::AddrInUse));
-        let (cycle, lines) = aggregate_warning().expect("both have reported");
+        let (cycle, lines, elsewhere) = aggregate_warning().expect("both have reported");
+        assert!(!elsewhere, "telnet is up here: this is the serving copy");
         // A partial failure is worth saying, and is not the total-failure text.
         let all = lines.join("\n");
         assert!(!all.is_empty(), "a failed listener must be reported");
@@ -401,13 +410,13 @@ mod tests {
         expect("ssh", 2222);
         bound("telnet");
         failed("ssh", &io::Error::from(io::ErrorKind::AddrInUse));
-        let (cycle2, lines2) = aggregate_warning().expect("reported again");
+        let (cycle2, lines2, _) = aggregate_warning().expect("reported again");
         assert_eq!(lines2, lines, "the same failure produces the same words");
         assert_ne!(cycle2, cycle, "...but a different cycle, or a dismissal sticks");
 
         reset();
         // Nothing configured: an answer, and an empty one.
-        assert_eq!(aggregate_warning().map(|(_, l)| l.len()), Some(0));
+        assert_eq!(aggregate_warning().map(|(_, l, _)| l.len()), Some(0));
     }
 
     use super::*;
@@ -497,6 +506,16 @@ mod tests {
         assert!(text.contains("NONE of the 2"), "{text}");
         assert!(!text.contains("another copy"), "{text}");
         assert!(!text.contains("pkill"), "{text}");
+    }
+
+    /// The desktop adds "this window edits another configuration" on this
+    /// answer, which is false while any listener of this process is up.
+    #[test]
+    fn test_only_a_total_failure_on_a_used_port_is_held_elsewhere() {
+        assert!(held_elsewhere(&[("telnet", 2323, IN_USE), ("SSH", 22, DENIED)]));
+        assert!(!held_elsewhere(&[("telnet", 2323, Status::Bound), ("web", 8080, IN_USE)]));
+        assert!(!held_elsewhere(&[("telnet", 23, DENIED), ("SSH", 22, DENIED)]));
+        assert!(!held_elsewhere(&[]));
     }
 
     #[test]

@@ -73,6 +73,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Add-ons:** keys an add-on does not read no longer keep a processor busy
   after it closed its input, and an update that was cut off between its two
   renames is put back instead of deleted.
+- **Booted disks:** stopping or restarting the gateway waits until the disk
+  someone has booted is saved. Changes could be lost.
+- **CP/M setup wizard:** the web page and the desktop say so when the settings
+  file could not be written, instead of "Saved", and a mounted disk left out of
+  the plan no longer comes back.
+- **Setup wizard:** a slave given another master is told that it needs a
+  password.
+- **Desktop:** the window opens at the right size with a fixed zoom on Windows
+  and macOS. An add-on that quits at once is not reported as opened, and the
+  port warning no longer blames another copy of the gateway without reason. A
+  restart from elsewhere says that unsaved changes in the window are dropped.
+- **Disk images:** an image that is recognised by its contents is not made
+  read-only because a file on it has a gap.
+- **Gopher:** a reply that was cut short is no longer saved as complete.
+- **Plain ASCII terminals:** longer escape sequences from a remote host no
+  longer leave a letter on the screen.
+- **C64 screens:** Other Settings fits its 22 rows, and no settings line is so
+  long that it wraps.
+- **EGT80:** an upload from a slow machine uses checksums when the receiver
+  gave up on CRC while the program was still getting ready. A transfer on a
+  port that stopped taking characters ends at once, and a name that cannot be
+  used is reported as such.
 
 ### Security
 

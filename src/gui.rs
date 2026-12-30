@@ -19,6 +19,9 @@ mod cpm_wizard;
 
 // ── Retro amber-on-dark color palette (telnetbible.com inspired) ──
 
+/// The logo's size on screen: the picture's own, so it is drawn 1:1.
+const LOGO_SIZE: (f32, f32) = (366.0, 183.0);
+
 // Sampled from the logo's own border rather than chosen: 640 of its edge
 // pixels and all four corners are exactly this, and the old #000510 sat one
 // step brighter and bluer -- close enough to look deliberate and far enough to
@@ -162,9 +165,12 @@ pub fn run(
                 // Never restore the frame under a panel -- see
                 // `clamped_window_position`, where the title bar goes missing.
                 let (x, y) = clamped_window_position((x, y), work_area_origin());
-                viewport
-                    .with_position([x as f32, y as f32])
-                    .with_inner_size([w as f32, h as f32])
+                let viewport = viewport.with_inner_size([w as f32, h as f32]);
+                if on_some_screen((x, y), screen_bounds()) {
+                    viewport.with_position([x as f32, y as f32])
+                } else {
+                    viewport
+                }
             }
             None => viewport.with_inner_size([WINDOW_DEFAULT_W, WINDOW_DEFAULT_H]),
         };
@@ -665,6 +671,53 @@ fn clamped_window_position(saved: (i32, i32), work_origin: Option<(i32, i32)>) -
     (saved.0.max(wx), saved.1.max(wy))
 }
 
+/// The rectangle all the monitors make together, as `(x, y, width, height)`;
+/// `None` where we cannot ask before the window exists.
+#[cfg(windows)]
+fn screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: reads four numbers; no pointers, no preconditions.
+    let (x, y, w, h) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    (w > 0 && h > 0).then_some((x, y, w, h))
+}
+
+#[cfg(not(windows))]
+fn screen_bounds() -> Option<(i32, i32, i32, i32)> {
+    None
+}
+
+/// Whether enough of a window at `pos` would show to drag it back: a position
+/// saved with a monitor that has since gone opens the window out of reach.
+fn on_some_screen(pos: (i32, i32), bounds: Option<(i32, i32, i32, i32)>) -> bool {
+    /// How much of the title bar must be on the screen.
+    const GRAB: i32 = 80;
+    let Some((x, y, w, h)) = bounds else { return true };
+    // The left edge may be a little off: Windows keeps an invisible border
+    // there, so a window against the edge reports a small negative x.
+    (x - GRAB..=x + w - GRAB).contains(&pos.0) && (y - GRAB / 4..=y + h - GRAB).contains(&pos.1)
+}
+
+/// The window's place and size as [`run`] restores them.
+///
+/// **In the monitor's own units, not egui's.**  egui reports points, which
+/// shrink as Display scale grows, but the saved numbers are read back before
+/// any scale is set.  Saved as points, a pinned scale moved and resized the
+/// window a little more at every start (Windows and macOS; on X11 `run` pins
+/// the monitor's scale too, and the factor here is 1).
+fn native_geometry(pos: egui::Pos2, size: egui::Vec2, zoom: f32) -> (i32, i32, i32, i32) {
+    let native = |v: f32| (v * zoom).round() as i32;
+    (native(pos.x), native(pos.y), native(size.x), native(size.y))
+}
+
 fn apply_theme(ctx: &egui::Context) {
     // Set absolute font sizes (avoids compounding if theme is re-applied)
     let mut style = (*ctx.global_style()).clone();
@@ -864,8 +917,14 @@ pub(crate) fn serial_ports_tooltip(ports: &[crate::serial::DetectedPort]) -> Str
 /// `open_screen_after_restart` for the one thing that has to survive more).
 struct AfterRestart {
     cpm_wizard_next: bool,
+    /// Edits in the closing window that nobody had saved.
+    edits_lost: bool,
     fetch: Option<std::sync::mpsc::Receiver<String>>,
 }
+
+/// Said in the log as the window closes, and by the next window's banner.
+const EDITS_LOST: &str = "The gateway was restarted from somewhere else (the web page, telnet or a \
+                          signal) before they were saved. Enter them again.";
 
 static AFTER_RESTART: std::sync::Mutex<Option<AfterRestart>> = std::sync::Mutex::new(None);
 
@@ -896,6 +955,11 @@ struct App {
     /// `track_window_title` only sends a command when the words change.
     last_title: Option<String>,
     geom_changed_at: f64,
+    /// This window set the display scale, so "Auto" has something to undo.
+    zoom_pinned: bool,
+    /// The window before this one closed for a restart asked for elsewhere,
+    /// with changes nobody had saved.  Shown until dismissed.
+    edits_were_lost: bool,
     saved_geom: Option<(i32, i32, i32, i32)>,
     // String buffers for numeric fields so the user can type freely
     telnet_port_buf: String,
@@ -1035,6 +1099,8 @@ struct App {
     bind_warning: (u64, Vec<String>),
     bind_warning_dismissed: (u64, Vec<String>),
     bind_warning_checked_at: Option<std::time::Instant>,
+    /// With `bind_warning`: another program answers our ports (`bindwatch`).
+    bind_held_elsewhere: bool,
     /// The absolute data directory, resolved once — a draw path must not make
     /// filesystem calls, and this cannot change while the process runs.
     data_dir: String,
@@ -1054,6 +1120,12 @@ struct App {
     addons_installed: Vec<crate::addons::AddOn>,
     /// The last Open's or Check's outcome, shown under the list.
     addons_status: String,
+    /// A window just started: its name, when, and how it ends.  Reported as
+    /// opened only once it has lasted `addons::gui::SETTLE`.
+    addons_opening: Option<(String, std::time::Instant, crate::addons::gui::Opened)>,
+    /// Numbers the last `sync_numeric_fields` lowered to their limit: the
+    /// box's name, what was typed, and what the box shows now.
+    numbers_lowered: Vec<(&'static str, String, String)>,
     /// A check or install running on its own thread; its one message
     /// replaces `addons_status` when it arrives.
     addons_job: Option<std::sync::mpsc::Receiver<String>>,
@@ -1105,7 +1177,10 @@ struct App {
     /// "CP/M runs:" list on a cold cache would freeze it.  Warmed on a plain
     /// thread the first time the CP/M controls are drawn, which is the moment
     /// the operator is most likely to be about to open it.
-    cpm_boot_cache_warmed: bool,
+    ///
+    /// Holds what it was warmed for -- folder, CPU, machine, the answers' own
+    /// key -- and is cleared when a download brings new images.
+    cpm_boot_cache_warmed: Option<(String, String, String)>,
     /// Cache behind [`App::cpm_boot_label`]: `(label, the setting it was
     /// resolved from, when)`, and `None` until the first frame asks.
     ///
@@ -1456,6 +1531,11 @@ impl App {
                 )
             },
             elevation_dismissed: false,
+            zoom_pinned: false,
+            edits_were_lost: false,
+            addons_opening: None,
+            numbers_lowered: Vec::new(),
+            bind_held_elsewhere: false,
             bind_warning: (0, Vec::new()),
             bind_warning_dismissed: (0, Vec::new()),
             data_dir: config::data_dir_display(),
@@ -1479,7 +1559,7 @@ impl App {
             cpm_boot_slot_note: None,
             cpm_boot_slot_name: String::new(),
             cpm_slot_labels_from: (Vec::new(), false, String::new(), String::new()),
-            cpm_boot_cache_warmed: false,
+            cpm_boot_cache_warmed: None,
             cpm_boot_label_cache: None,
             cpm_mount_notice: String::new(),
             cpm_new_format: String::new(),
@@ -1521,6 +1601,23 @@ impl App {
     }
 
     fn sync_numeric_fields(&mut self) {
+        let typed: Vec<(&'static str, String)> =
+            self.number_boxes(&self.cfg).into_iter().map(|(name, typed, _)| (name, typed.clone())).collect();
+        self.copy_number_boxes();
+        let lowered: Vec<(&'static str, String, String)> = self
+            .number_boxes(&self.cfg)
+            .into_iter()
+            .zip(typed)
+            .filter(|((_, now, _), (_, typed))| *now != typed)
+            .map(|((name, now, _), (_, typed))| (name, typed, now.clone()))
+            .collect();
+        // Added to, not replaced: a save syncs twice (the port check first),
+        // and the second time there is nothing left to lower.
+        self.numbers_lowered.extend(lowered);
+    }
+
+    /// Every number box into `cfg`; one above its limit is rewritten to it.
+    fn copy_number_boxes(&mut self) {
         if let Ok(v) = self.telnet_port_buf.parse::<u16>() && v >= 1 { self.cfg.telnet_port = v; }
         if let Ok(v) = self.ssh_port_buf.parse::<u16>() && v >= 1 { self.cfg.ssh_port = v; }
         if let Ok(v) = self.kermit_server_port_buf.parse::<u16>() && v >= 1 { self.cfg.kermit_server_port = v; }
@@ -1566,6 +1663,7 @@ impl App {
         self.cfg.clamp_transfer_limits();
         let c = &self.cfg;
         for (buf, now) in [
+            (&mut self.idle_timeout_buf, c.idle_timeout_secs),
             (&mut self.negotiation_timeout_buf, c.xmodem_negotiation_timeout),
             (&mut self.block_timeout_buf, c.xmodem_block_timeout),
             (&mut self.max_retries_buf, c.xmodem_max_retries as u64),
@@ -1666,8 +1764,9 @@ impl App {
         self.bind_warning_checked_at = Some(std::time::Instant::now());
         // `None` means at least one listener has not reported yet: keep the
         // previous answer rather than flashing a warning at a bind in flight.
-        if let Some(report) = crate::bindwatch::aggregate_warning() {
-            self.bind_warning = report;
+        if let Some((cycle, lines, elsewhere)) = crate::bindwatch::aggregate_warning() {
+            self.bind_warning = (cycle, lines);
+            self.bind_held_elsewhere = elsewhere;
         }
     }
 
@@ -1814,7 +1913,7 @@ impl App {
                     self.cfg.kermit_server_enabled = false;
                     self.last_synced_cfg.kermit_server_enabled = false;
                     config::update_config_value("kermit_server_enabled", "false");
-                    logger::log("Kermit server disabled.".into());
+                    logger::log("Kermit server set to off. It changes at the next restart.".into());
                 }
             }
             labeled_port_field(ui, "Kermit", &mut self.kermit_server_port_buf, PORT_W);
@@ -2025,6 +2124,7 @@ impl App {
     fn open_addons_popup(&mut self) {
         self.addons_installed = crate::addons::discover();
         self.addons_status.clear();
+        self.addons_opening = None;
         self.addons_popup_open = true;
     }
 
@@ -2093,7 +2193,26 @@ impl App {
         }
         if let Some(i) = launch {
             let a = self.addons_installed[i].clone();
-            self.addons_status = desktop_open_addon(&a);
+            match desktop_open_addon(&a) {
+                Ok(opened) => {
+                    self.addons_status = format!("Opening {}...", a.manifest.name);
+                    self.addons_opening = Some((a.manifest.name.clone(), std::time::Instant::now(), opened));
+                }
+                Err(why) => {
+                    self.addons_status = why;
+                    self.addons_opening = None;
+                }
+            }
+        }
+        if let Some((name, since, opened)) = &self.addons_opening {
+            let closed = opened.done.borrow().clone();
+            match addon_open_result(name, since.elapsed(), closed.as_ref()) {
+                Some(said) => {
+                    self.addons_status = said;
+                    self.addons_opening = None;
+                }
+                None => ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)),
+            }
         }
         ui.add_space(4.0);
         // Check and install off this thread: the network can take a while,
@@ -2253,6 +2372,7 @@ impl App {
                 Ok(msg) => {
                     self.cpm_fetch_note = msg;
                     self.cpm_fetch = None;
+                    self.cpm_boot_cache_warmed = None;
                     // Not over choices made while it ran and not applied yet.
                     if self.cpm_mount_draft == cpm_mounted_names() {
                         self.cpm_mount_reload_draft();
@@ -2293,7 +2413,8 @@ impl App {
             ))
             .clicked()
         {
-            self.start_cpm_fetch(ui.ctx());
+            let dir = self.cfg.transfer_dir.clone();
+            self.start_cpm_fetch(ui.ctx(), &dir);
         }
     }
 
@@ -2306,11 +2427,11 @@ impl App {
     /// over which disks are fetched or what the result says.
     ///
     /// `false` when the slot is taken and nothing was started.
-    fn start_cpm_fetch(&mut self, ctx: &egui::Context) -> bool {
+    fn start_cpm_fetch(&mut self, ctx: &egui::Context, transfer_dir: &str) -> bool {
         if self.cpm_fetch.is_some() {
             return false;
         }
-        let base = crate::cpm::layout::cpm_dir(&self.cfg.transfer_dir);
+        let base = crate::cpm::layout::cpm_dir(transfer_dir);
         let (tx, rx) = std::sync::mpsc::channel();
         self.cpm_fetch = Some(rx);
         self.cpm_fetch_note = String::new();
@@ -2397,15 +2518,6 @@ impl App {
 
     fn draw_cpm_mounts(&mut self, ui: &mut egui::Ui) {
         let base = crate::cpm::layout::cpm_dir(&self.cfg.transfer_dir);
-        // What will actually run, not what the key says: a `cpm_boot_image`
-        // naming a disk that is no longer in the images folder falls back to
-        // the emulator, and these rows describe the machine that starts.
-        // Resolved once for the whole window — one `stat` beside the folder
-        // listing on the next line, not one per row.
-        let naming =
-            crate::cpm::boot::boot_target(&self.cfg.transfer_dir, &self.cfg.cpm_boot_image)
-                .slot_naming();
-        let booting = naming == crate::cpm::boot::SlotNaming::Boards;
         // The same `MountContext` the telnet and web screens use.  Under a
         // booted disk it decides both what a slot is called and which images can
         // reach the guest at all -- the board is chosen by the image's size, so
@@ -2415,6 +2527,11 @@ impl App {
             &self.cfg.cpm_boot_image,
             &self.cfg.cpm_boot_machine,
         );
+        // What will actually run, not what the key says: a `cpm_boot_image`
+        // naming a disk that is no longer in the images folder falls back to
+        // the emulator, and these rows describe the machine that starts.
+        let naming = &ctx.naming;
+        let booting = *naming == crate::cpm::boot::SlotNaming::Boards;
         let img_dir = crate::cpm::image::images_dir(&base);
         // Only files we could read, and only hidden when a disk is booting: an
         // unreadable file is not "on the wrong board", and with the emulator
@@ -2471,9 +2588,7 @@ impl App {
             self.cpm_slot_labels_from = labels_key;
         }
         // Slot 0's occupant, from the same context as the slot names so the two
-        // cannot disagree.  Cached alongside the labels because it comes from
-        // the same key -- and because `boot_slot_note` resolves the boot target,
-        // which reads the disk, and a draw path must not do that per frame.
+        // cannot disagree.
         self.cpm_boot_slot_note = ctx.boot_slot_note();
         self.cpm_boot_slot_name =
             ctx.boot_disk_name().map(str::to_string).unwrap_or_else(|| "(booted disk)".to_string());
@@ -2615,7 +2730,7 @@ impl App {
                                 });
                         });
                         if let Some(m) = mounted {
-                            if crate::cpm::boot::mount_refuses_writes(&naming, m) {
+                            if crate::cpm::boot::mount_refuses_writes(naming, m) {
                                 // The stored reason is our BDOS's; under a
                                 // booted disk the only cause left is the host.
                                 ui.label(
@@ -3039,7 +3154,9 @@ impl App {
                 .clicked()
                 && self.cpm_wizard.is_none()
             {
-                self.cpm_wizard = Some(cpm_wizard::CpmWizard::new(&self.cfg.transfer_dir));
+                // The saved folder, not an unsaved edit of it: the wizard saves
+                // only the CP/M keys, and the boot looks where the gateway does.
+                self.cpm_wizard = Some(cpm_wizard::CpmWizard::new(&config::get_config().transfer_dir));
             }
             let n = crate::cpm::image::registry::all()
                 .iter()
@@ -3119,10 +3236,16 @@ impl App {
         // Warm the bootability answers off the frame thread, once.  The list
         // below is drawn inside a combo closure that runs on this thread, and
         // its first draw on a cold cache would otherwise read every image in the
-        // folder to find out which of them boot.
-        if !self.cpm_boot_cache_warmed {
-            self.cpm_boot_cache_warmed = true;
-            let dir = self.cfg.transfer_dir.clone();
+        // folder to find out which of them boot.  The CPU and machine are the
+        // saved ones: `boot_choices` reads those, not this window's edits.
+        let warm_for = (
+            self.cfg.transfer_dir.clone(),
+            self.last_synced_cfg.cpm_cpu.clone(),
+            self.last_synced_cfg.cpm_boot_machine.clone(),
+        );
+        if self.cpm_boot_cache_warmed.as_ref() != Some(&warm_for) {
+            let dir = warm_for.0.clone();
+            self.cpm_boot_cache_warmed = Some(warm_for);
             std::thread::spawn(move || {
                 let base = crate::cpm::layout::cpm_dir(&dir);
                 let _ = crate::cpm::boot::boot_choices(&base);
@@ -4603,13 +4726,11 @@ impl App {
             // Judged trimmed, so stored trimmed -- as the wizard always did.
             out.username = out.username.trim().to_string();
         }
-        out.slave_master_password = master_password_for_save(
-            &out.slave_master_password,
-            &config::get_config().slave_master_password,
-        );
+        out.slave_master_password = config::get_config().slave_master_password;
         // Only what was edited here goes over the settings as they stand now:
         // saving this window's whole copy put back every change made meanwhile
         // from telnet, the web page or `AT&W`.
+        let before = config::get_config();
         let result = config::save_edits(&out, &self.last_synced_cfg);
         // Two listeners on one port: refused by the writer, under the config
         // lock, before anything is written.  Nothing was stored, so nothing
@@ -4618,16 +4739,29 @@ impl App {
         if let Err(e @ config::SaveError::PortClash(_)) = result {
             return Err(e);
         }
+        hold_master_password(&self.cfg.slave_master_password);
         // A number out of range was never copied into `cfg`.  Say so; the box
         // goes back to the stored value below.  Not for a box nobody touched:
         // it differs when the setting was changed elsewhere meanwhile.
+        let lowered = std::mem::take(&mut self.numbers_lowered);
         let shown = self.number_boxes(&self.last_synced_cfg);
-        for ((name, typed, kept), (_, _, drawn)) in self.number_boxes(&config::get_config()).into_iter().zip(shown) {
+        let was = self.number_boxes(&before);
+        let now = config::get_config();
+        for (((name, in_box, kept), (_, _, drawn)), (_, _, was)) in
+            self.number_boxes(&now).into_iter().zip(shown).zip(was)
+        {
+            // What was typed, if the box has been lowered to its limit since.
+            let typed = lowered
+                .iter()
+                .rev()
+                .find(|(n, _, to)| *n == name && to == in_box)
+                .map_or(in_box, |(_, typed, _)| typed);
             if *typed == drawn {
                 continue;
             }
             if typed.trim().parse::<u64>().ok() != kept.parse().ok() {
-                logger::log(format!("{name}: {typed:?} is not allowed; still {kept}."));
+                let still = if kept == was { "still" } else { "set to" };
+                logger::log(format!("{name}: {typed:?} is not allowed; {still} {kept}."));
             }
         }
         // The whole editor is drawn again from what was stored -- re-read,
@@ -5063,8 +5197,18 @@ impl App {
     /// opened after a setup nobody had finished.
     fn hand_over_for_restart(&mut self) {
         let cpm_wizard_next = std::mem::take(&mut self.wizard_cpm_pending) && !self.server_restart_prompt;
+        // This window's own Save and Restart has saved them, so what is left
+        // is a restart somebody asked for elsewhere.
+        let edits_lost = self.has_unsaved_edits();
+        if edits_lost {
+            logger::log(format!("Changes in the desktop window were not saved. {EDITS_LOST}"));
+        }
+        if self.wizard.is_some() {
+            logger::log("The setup wizard was open and not finished: nothing entered in it was saved.".into());
+        }
         stash_after_restart(AfterRestart {
             cpm_wizard_next,
+            edits_lost,
             fetch: self.cpm_fetch.take(),
         });
     }
@@ -5072,6 +5216,7 @@ impl App {
     /// Take up what the window before the restart left (see `AfterRestart`).
     fn adopt_after_restart(&mut self, after: AfterRestart) {
         self.wizard_cpm_pending = after.cpm_wizard_next;
+        self.edits_were_lost = after.edits_lost;
         if self.cpm_fetch.is_none() {
             self.cpm_fetch = after.fetch;
         }
@@ -5096,7 +5241,7 @@ impl App {
         }
         self.wizard_cpm_pending = false;
         if self.cpm_wizard.is_none() {
-            self.cpm_wizard = Some(cpm_wizard::CpmWizard::new(&self.cfg.transfer_dir));
+            self.cpm_wizard = Some(cpm_wizard::CpmWizard::new(&config::get_config().transfer_dir));
         }
     }
 
@@ -5104,7 +5249,7 @@ impl App {
     /// ahead.
     fn start_wizard_fetch_if_pending(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.wizard_fetch_pending) {
-            if self.start_cpm_fetch(ctx) {
+            if self.start_cpm_fetch(ctx, &config::get_config().transfer_dir) {
                 logger::log("CP/M sample disks: downloading…".into());
             } else {
                 logger::log("CP/M sample disks: another CP/M download is running, so none was started.".into());
@@ -5244,12 +5389,7 @@ impl App {
         let (Some(pos), Some(size)) = (pos, size) else {
             return;
         };
-        let geom = (
-            pos.x.round() as i32,
-            pos.y.round() as i32,
-            size.x.round() as i32,
-            size.y.round() as i32,
-        );
+        let geom = native_geometry(pos, size, ctx.zoom_factor());
         // Ignore bogus / minimized rects.
         if geom.2 < 320 || geom.3 < 240 {
             return;
@@ -5948,26 +6088,28 @@ fn serial_restart_summary(changed: &[crate::config::SerialPortId]) -> String {
     }
 }
 
-/// What a save must write for `slave_master_password`, given what is in the
-/// editor's box and what is stored.
+/// Take a typed master password, once the save it came with was accepted.
 ///
-/// **The answer is never the box.**  The master's password is needed for
+/// **The box is never what is saved.**  The master's password is needed for
 /// exactly one login -- the one that enrols this slave's key -- so writing it
 /// down would put on disk the very thing the feature exists to remove.  A
 /// typed value is the operator answering "which password?", so it goes to the
 /// in-memory holder and the relay tries it within seconds; whatever is
 /// *stored* (a hand-edited file, or an install that predates key auth) is
-/// carried forward untouched, for the relay to erase once the key works.
+/// carried forward untouched, for the relay to erase once the key works.  An
+/// untouched box is empty, and means "leave it alone".
+///
+/// After the save, not before: a save refused for a port clash used to have
+/// handed the password over already, and the relay tried it on the old master.
 ///
 /// Its own function because two surfaces reach it -- the Pass box and the
 /// setup wizard, which both land in `persist_config` -- and because the rule
 /// is the whole of the guarantee, so it is worth being able to test on its
 /// own.
-fn master_password_for_save(typed: &str, stored: &str) -> String {
+fn hold_master_password(typed: &str) {
     if !typed.is_empty() {
         crate::relay::set_pending_master_password(typed);
     }
-    stored.to_string()
 }
 
 /// A singleline `TextEdit` with a Cut/Copy/Paste/Select All right-click menu.
@@ -6239,10 +6381,15 @@ impl eframe::App for App {
         // reports an inflated DPI doesn't render the console oversized.  egui
         // only repaints on an actual change, and the guard keeps us from
         // requesting one every frame once the value has settled.
+        // Back to "auto", a scale pinned by this window is undone once: egui
+        // keeps the last one until it is told otherwise.
         if let Some(ppp) = self.cfg.gui_zoom_factor() {
+            self.zoom_pinned = true;
             if (ui.ctx().pixels_per_point() - ppp).abs() > f32::EPSILON {
                 ui.ctx().set_pixels_per_point(ppp);
             }
+        } else if std::mem::take(&mut self.zoom_pinned) {
+            ui.ctx().set_zoom_factor(1.0);
         }
 
         // Close the GUI window when the server shuts down
@@ -6479,6 +6626,28 @@ impl eframe::App for App {
                     ui.add_space(4.0);
                 }
 
+                // ── "Your changes were not saved" banner ──────
+                if self.edits_were_lost {
+                    egui::Frame::group(ui.style())
+                        .fill(WARN_BG)
+                        .stroke(Stroke::new(1.5_f32, WARN_BORDER))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Your last changes in this window were not saved.")
+                                        .strong()
+                                        .color(RED_ALERT),
+                                );
+                                if right_aligned_small_button(ui, "Dismiss") {
+                                    self.edits_were_lost = false;
+                                }
+                            });
+                            ui.label(egui::RichText::new(EDITS_LOST).color(AMBER));
+                        });
+                    ui.add_space(4.0);
+                }
+
                 // ── "This copy is serving nothing" banner ─────
                 // The one failure the instance lock cannot catch: a copy
                 // launched from a *different* directory claims its own lock
@@ -6498,6 +6667,7 @@ impl eframe::App for App {
                     // path, and `data_dir_display` is a `canonicalize` syscall
                     // that would run on every frame the banner is up.
                     let data_dir = self.data_dir.clone();
+                    let elsewhere = self.bind_held_elsewhere;
                     let dismissed = egui::Frame::group(ui.style())
                         .fill(WARN_BG)
                         .stroke(Stroke::new(1.5_f32, WARN_BORDER))
@@ -6523,14 +6693,18 @@ impl eframe::App for App {
                             // cross-directory case the two copies have two
                             // configs, and naming the one in front of the
                             // operator is what makes "this Save will not reach
-                            // it" concrete rather than abstract.
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "This window edits {data_dir} — not whatever the serving \
-                                     copy is reading."
-                                ))
-                                .color(AMBER_DIM),
-                            );
+                            // it" concrete rather than abstract.  Only then:
+                            // with one listener of several down, this window's
+                            // gateway *is* the serving copy.
+                            if elsewhere {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "This window edits {data_dir} — not whatever the serving \
+                                         copy is reading."
+                                    ))
+                                    .color(AMBER_DIM),
+                                );
+                            }
                             dismiss
                         })
                         .inner;
@@ -7040,8 +7214,7 @@ impl eframe::App for App {
                 // On HiDPI displays the GPU still magnifies to physical
                 // pixels; Linear filtering keeps the magnified result
                 // smooth without introducing the mipmap-bleed problem.
-                let logo_w = 366.0_f32;
-                let logo_h = 183.0_f32;
+                let (logo_w, logo_h) = LOGO_SIZE;
                 let row_top = ui.cursor().top();
                 ui.horizontal_top(|ui| {
                     ui.allocate_ui_with_layout(
@@ -7369,7 +7542,7 @@ impl eframe::App for App {
                 }
                 cpm_wizard::Outcome::Close => {}
                 cpm_wizard::Outcome::Fetch => {
-                    if !self.start_cpm_fetch(&ctx) {
+                    if !self.start_cpm_fetch(&ctx, w.transfer_dir()) {
                         w.fetch_refused();
                     }
                     self.cpm_wizard = Some(w);
@@ -7758,7 +7931,7 @@ impl eframe::App for App {
                 None => {
                     self.cfg.kermit_server_enabled = true;
                     self.last_synced_cfg.kermit_server_enabled = true;
-                    logger::log("Kermit server enabled.".into());
+                    logger::log("Kermit server set to on. It changes at the next restart.".into());
                 }
             }
         }
@@ -8300,20 +8473,39 @@ fn desktop_addons_job(install: bool) -> String {
     }
 }
 
-/// Open a GUI add-on from the desktop window, and say what happened.
+/// What to say about a window started `since` ago: `None` while it is too
+/// early to tell.  **A start is not an open** (`addons::gui::SETTLE`): a
+/// program with a missing library exits at once, and was reported as opened.
+fn addon_open_result(
+    name: &str,
+    since: std::time::Duration,
+    closed: Option<&crate::addons::gui::Closed>,
+) -> Option<String> {
+    match closed {
+        Some(c) if c.failed() => {
+            let why = c.last_line.as_deref().map(|l| format!(": {l}")).unwrap_or_default();
+            Some(format!("{name} could not open{why}"))
+        }
+        Some(_) => Some(format!("{name} ran and has closed.")),
+        None if since >= crate::addons::gui::SETTLE => Some(format!("{name} opened.")),
+        None => None,
+    }
+}
+
+/// Start a GUI add-on from the desktop window, or say why it did not start.
 ///
 /// Opened whether or not it is offered to callers: switching an add-on off
 /// keeps it from telnet, not from the operator at the machine.
-fn desktop_open_addon(a: &crate::addons::AddOn) -> String {
+fn desktop_open_addon(a: &crate::addons::AddOn) -> Result<crate::addons::gui::Opened, String> {
     use crate::addons::gui::{self, Launch};
     let name = &a.manifest.name;
     match gui::launch(a, &gui::desktop_env(a), "the desktop window") {
-        Launch::Opened(_) => format!("{name} opened."),
-        Launch::AlreadyOpen => format!("{name} is already open."),
-        Launch::NoScreen => format!("There is no screen to open {name} on."),
+        Launch::Opened(opened) => Ok(opened),
+        Launch::AlreadyOpen => Err(format!("{name} is already open.")),
+        Launch::NoScreen => Err(format!("There is no screen to open {name} on.")),
         Launch::Failed(e) => {
             logger::log(format!("Add-on \"{}\" could not start: {e}", a.manifest.id));
-            format!("{name} could not start: {e}")
+            Err(format!("{name} could not start: {e}"))
         }
     }
 }
@@ -8774,25 +8966,115 @@ mod tests {
         let _lock = crate::relay::key_auth_test_lock();
         crate::relay::note_relay_key_auth(false);
         crate::relay::clear_pending_master_password();
-        assert_eq!(
-            master_password_for_save("hunter2", "from-the-file"),
-            "from-the-file",
-            "a typed master password was written to the config file"
-        );
+        hold_master_password("hunter2");
         assert_eq!(
             crate::relay::master_password_state(""),
             crate::relay::MasterPasswordState::Entered,
             "the typed password never reached the in-memory holder"
         );
-        // An untouched box must not blank a stored one: empty means "leave it
-        // alone", the same rule as the gateway password above.
+        // An untouched box is not an answer.
         crate::relay::clear_pending_master_password();
+        hold_master_password("");
+        assert_eq!(crate::relay::master_password_state(""), crate::relay::MasterPasswordState::Missing);
+    }
+
+    /// The master password through a real save: held in memory once the save
+    /// is accepted, never written, and not handed over by a save refused for
+    /// a port clash -- the relay tried it on the master being replaced.
+    #[test]
+    fn test_a_refused_save_keeps_the_typed_master_password() {
+        use crate::relay::MasterPasswordState as S;
+        let _lock = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _key = crate::relay::key_auth_test_lock();
+        let saved = config::swap_config_for_test(None);
+        crate::relay::note_relay_key_auth(false);
+        crate::relay::clear_pending_master_password();
+        config::save_config(&Config { slave_master_password: "from-the-file".into(), ..Config::default() }).unwrap();
+        let mut app = App::new(config::get_config(), Arc::default(), Arc::default(), None);
+        app.cfg.slave_master_password = "hunter2".into();
+        app.cfg.telnet_enabled = true;
+        app.cfg.ssh_enabled = true;
+        app.ssh_port_buf = app.telnet_port_buf.clone();
+        assert!(matches!(app.persist_config(), Err(config::SaveError::PortClash(_))));
+        assert_eq!(crate::relay::master_password_state(""), S::Missing, "handed over by a refused save");
+        assert_eq!(app.cfg.slave_master_password, "hunter2", "the box lost it");
+        // Positive control: the port corrected, the same box goes to the relay.
+        app.ssh_port_buf = "2222".into();
+        app.persist_config().unwrap();
+        assert_eq!(crate::relay::master_password_state(""), S::Entered);
+        assert_eq!(config::get_config().slave_master_password, "from-the-file", "written to the file");
+        crate::relay::clear_pending_master_password();
+        config::swap_config_for_test(saved);
+    }
+
+    /// A number above its limit is lowered in the box before the save looks at
+    /// it; the console has to name what was typed and what it became.
+    #[test]
+    fn test_a_lowered_number_is_reported_as_set_to() {
+        let _lock = crate::config::CONFIG_TEST_LOCK.blocking_lock();
+        let _log = LOG_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = config::swap_config_for_test(None);
+        config::save_config(&Config::default()).unwrap();
+        let mut app = App::new(config::get_config(), Arc::default(), Arc::default(), None);
+        app.idle_timeout_buf = "999999999".into();
+        app.negotiation_timeout_buf = "1000".into();
+        app.telnet_port_buf = "0".into();
+        logger::drain();
+        // As Save and Restart does: the port check syncs the boxes first.
+        assert!(!app.refuse_port_clash());
+        app.persist_config().unwrap();
+        let said = logger::drain().join("\n");
+        let now = config::get_config();
+        for want in [
+            format!("idle timeout (s): \"999999999\" is not allowed; set to {}.", now.idle_timeout_secs),
+            format!("XMODEM negotiation timeout: \"1000\" is not allowed; set to {}.", now.xmodem_negotiation_timeout),
+            format!("telnet port: \"0\" is not allowed; still {}.", now.telnet_port),
+        ] {
+            assert!(said.contains(&want), "{want} not in {said}");
+        }
+        assert!(!app.has_unsaved_edits(), "a lowered box reads as an unsaved edit");
+        config::swap_config_for_test(saved);
+    }
+
+    /// The saved numbers must mean the same at the next start, whatever the
+    /// Display scale: as points they shrank by it every time.
+    #[test]
+    fn test_window_geometry_is_saved_without_the_display_scale() {
+        // A 1300x810 window at (200, 100), seen through a 125% scale.
+        let geom = native_geometry(egui::pos2(160.0, 80.0), egui::vec2(1040.0, 648.0), 1.25);
+        assert_eq!(geom, (200, 100, 1300, 810));
+        assert_eq!(native_geometry(egui::pos2(5.0, 6.0), egui::vec2(700.0, 500.0), 1.0), (5, 6, 700, 500));
+        let src = include_str!("gui.rs");
+        assert!(src.contains("native_geometry(pos, size, ctx.zoom_factor())"), "saved as points again");
+    }
+
+    #[test]
+    fn test_a_position_on_no_screen_is_not_restored() {
+        let two = Some((-1920, 0, 3840, 1080));
+        for on in [(0, 0), (-1900, 30), (1800, 900), (-1928, 0)] {
+            assert!(on_some_screen(on, two), "{on:?}");
+        }
+        for off in [(1920, 100), (-2100, 100), (100, 1080), (100, -300)] {
+            assert!(!on_some_screen(off, two), "{off:?}");
+        }
+        assert!(on_some_screen((9999, 9999), None), "nothing to judge by: as saved");
+    }
+
+    /// The twin of telnet's rule: a program that exits at once with an error
+    /// was reported as opened.
+    #[test]
+    fn test_an_addon_window_is_opened_only_once_it_has_lasted() {
+        use crate::addons::gui::{Closed, SETTLE};
+        let early = std::time::Duration::from_millis(10);
+        assert_eq!(addon_open_result("Clock", early, None), None);
+        assert_eq!(addon_open_result("Clock", SETTLE, None).as_deref(), Some("Clock opened."));
+        let failed = Closed { code: Some(1), last_line: Some("No module named tkinter".into()) };
         assert_eq!(
-            master_password_for_save("", "from-the-file"),
-            "from-the-file",
-            "an untouched box erased a stored password"
+            addon_open_result("Clock", early, Some(&failed)).as_deref(),
+            Some("Clock could not open: No module named tkinter")
         );
-        crate::relay::clear_pending_master_password();
+        let done = Closed { code: Some(0), last_line: None };
+        assert_eq!(addon_open_result("Clock", early, Some(&done)).as_deref(), Some("Clock ran and has closed."));
     }
 
     /// A resync from the global config must not refill the box either -- the
@@ -9343,6 +9625,7 @@ mod tests {
         eframe::App::on_exit(&mut old);
         let after = AFTER_RESTART.lock().unwrap().take().expect("nothing handed over");
         assert!(after.cpm_wizard_next && after.fetch.is_some(), "the flag or the download was dropped");
+        assert!(!after.edits_lost, "nothing was being edited");
         let mut new = test_app();
         new.adopt_after_restart(after);
         assert!(new.cpm_fetch.is_some(), "the new window does not know the download is running");
@@ -9358,6 +9641,18 @@ mod tests {
         eframe::App::on_exit(&mut asking);
         let after = AFTER_RESTART.lock().unwrap().take().expect("nothing handed over");
         assert!(!after.cpm_wizard_next, "handed on a CP/M wizard for a setup that was never saved");
+
+        // Edits nobody had saved go with the window; the next one says so.  In
+        // this test because `AFTER_RESTART` is one per process.
+        let mut editing = test_app();
+        editing.cfg.weather_location = "Oslo".into();
+        editing.restart.store(true, Ordering::SeqCst);
+        eframe::App::on_exit(&mut editing);
+        let after = AFTER_RESTART.lock().unwrap().take().expect("nothing handed over");
+        let mut new = test_app();
+        assert!(!new.edits_were_lost);
+        new.adopt_after_restart(after);
+        assert!(new.edits_were_lost, "the edits vanished without a word");
     }
 
     /// **What the setup wizard writes survives the save.**  Finish writes the
@@ -10063,8 +10358,11 @@ mod tests {
         // GPU does a 1:1 blit on a 1.0x-DPI display, avoiding the
         // mauve-cast gradient issue we hit when minifying a larger
         // source.  eglogobrightsmall.png is 366x183.
-        let logo_w = 366.0_f32;
-        let logo_h = 183.0_f32;
+        let png = include_bytes!("../eglogobrightsmall.png");
+        assert_eq!(&png[12..16], b"IHDR");
+        let size = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as f32;
+        let (logo_w, logo_h) = (size(16), size(20));
+        assert_eq!((logo_w, logo_h), super::LOGO_SIZE, "drawn at another size than the picture's own");
         // Logo should fit within a reasonable GUI panel.
         assert!(logo_h > 50.0 && logo_h < 400.0);
         assert!(logo_w > 80.0 && logo_w < 600.0);
