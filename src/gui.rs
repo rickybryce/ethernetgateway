@@ -9019,6 +9019,8 @@ mod tests {
         app.idle_timeout_buf = "999999999".into();
         app.negotiation_timeout_buf = "1000".into();
         app.telnet_port_buf = "0".into();
+        // Here, not left to whichever test ran first: nothing is kept before it.
+        logger::init();
         logger::drain();
         // As Save and Restart does: the port check syncs the boxes first.
         assert!(!app.refuse_port_clash());
