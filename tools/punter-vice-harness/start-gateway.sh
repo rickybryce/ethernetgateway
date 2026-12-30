@@ -6,6 +6,12 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 
+# A binary asked for by name is that one or none: falling back would credit the
+# run to a build that was never started.
+if [ -n "${GATEWAY_BIN:-}" ] && [ ! -x "$GATEWAY_BIN" ]; then
+    echo "FATAL: GATEWAY_BIN is not an executable file: $GATEWAY_BIN" | tee "$HERE/gateway.log" >&2
+    exit 1
+fi
 BIN="${GATEWAY_BIN:-$REPO_ROOT/target/release/ethernetgateway}"
 [ -x "$BIN" ] || BIN="$REPO_ROOT/target/debug/ethernetgateway"
 if [ ! -x "$BIN" ]; then

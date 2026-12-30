@@ -9,21 +9,31 @@ LINK="${1:-serial}"
 BIN="$HOME/ethernetgateway/target/release/ethernetgateway"
 DATA="$HERE/run/ethernetgateway-data"
 
-# Stop a slave started from here (identified by cwd, never by a bare pkill).
-for p in $(pgrep -x ethernetgateway); do
-    d=$(readlink /proc/$p/cwd 2>/dev/null)
-    case "$d" in *relay-vice*) kill "$p" 2>/dev/null;; esac
+# Stop a slave started from here (identified by cwd, never by a bare pkill),
+# and wait until it is gone: it holds its directory's lock until its shutdown
+# is finished (~5 s).
+ours() { # name -> pids whose cwd is inside this harness
+    local name="$1" p d
+    for p in $(pgrep -x "$name" 2>/dev/null); do
+        d=$(readlink /proc/$p/cwd 2>/dev/null)
+        case "$d" in *relay-vice*) echo "$p";; esac
+    done
+}
+for p in $(ours ethernetgateway); do kill "$p" 2>/dev/null; done
+for _ in $(seq 1 200); do
+    [ -z "$(ours ethernetgateway)" ] && break
+    sleep 0.1
 done
-sleep 2
+[ -n "$(ours ethernetgateway)" ] && { echo "FATAL: previous slave will not exit" >&2; exit 1; }
 
 if [ "$LINK" = serial ]; then
     sed -i "s|^serial_a_enabled = .*|serial_a_enabled = true|" "$DATA/egateway.conf"
     # Wait for an old socat to DIE before making a new pair: socat removes its
     # link= symlinks on the way out, so an overlapping one unlinks the pair the
     # new process just made.
-    pkill -f "socat.*relay-vice.*ttyGW" 2>/dev/null
+    for p in $(ours socat); do kill "$p" 2>/dev/null; done
     for _ in $(seq 1 50); do
-        pgrep -f "socat.*relay-vice.*ttyGW" >/dev/null 2>&1 || break
+        [ -z "$(ours socat)" ] && break
         sleep 0.1
     done
     rm -f run/ttyGW run/ttyC64

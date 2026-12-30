@@ -4,8 +4,16 @@
 # LF and would corrupt every block of every protocol, identically on each retry.
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; cd "$HERE"
-pkill -f "socat.*peer-vice.*ttyGW" 2>/dev/null
-for _ in $(seq 1 50); do pgrep -f "socat.*peer-vice.*ttyGW" >/dev/null 2>&1 || break; sleep 0.1; done
+# This harness's own socat, by working directory: a pattern over command lines
+# also matches a shell whose command merely quotes it.
+ours() {
+    local p
+    for p in $(pgrep -x socat 2>/dev/null); do
+        case "$(readlink /proc/$p/cwd 2>/dev/null)" in *peer-vice*) echo "$p";; esac
+    done
+}
+for p in $(ours); do kill "$p" 2>/dev/null; done
+for _ in $(seq 1 50); do [ -z "$(ours)" ] && break; sleep 0.1; done
 rm -f run/ttyGW run/ttyC64
 # **The wiretap has to sit HERE, between the two ends.**  When a transfer
 # stalls, the question is "who stopped sending?", and neither party can answer

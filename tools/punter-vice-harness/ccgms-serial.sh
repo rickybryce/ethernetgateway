@@ -46,13 +46,11 @@ ours() { # name -> pids whose cwd is inside this harness
 for name in x64sc ethernetgateway socat tcpser; do
     for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
 # Wait for them to be GONE, never sleep a guess: the gateway holds the data
 # directory's lock until it has finished its graceful shutdown (~5 s), and
 # socat unlinks its own symlinks on the way out.
 for _ in $(seq 1 200); do
-    [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)" ] \
-        && ! pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 && break
+    [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)$(ours socat)" ] && break
     sleep 0.1
 done
 [ -n "$(ours ethernetgateway)" ] && { echo "FATAL: previous gateway will not exit" >&2; exit 1; }
@@ -88,7 +86,7 @@ done
 
 GATEWAY_BIN="$BIN" nohup ./start-gateway.sh >/dev/null 2>&1 &
 sleep 6
-pgrep -x ethernetgateway >/dev/null || { echo "FATAL: gateway did not start" >&2; exit 1; }
+[ -n "$(ours ethernetgateway)" ] || { echo "FATAL: gateway did not start; see gateway.log" >&2; exit 1; }
 grep "Serial modem (Port A)" gateway.log | tail -1
 
 # No readiness probe here: `novaterm.py` reads NovaTerm's own menu out of
@@ -102,7 +100,7 @@ DISPLAY=:0 nohup x64sc -acia1 -acia1base 0xDE00 -acia1irq 1 -acia1mode 1 -myacia
     > /tmp/vice-ccgms.log 2>&1 &
 
 sleep 8
-pgrep -x x64sc >/dev/null && echo "VICE up: CCGMS from disk on drive 8 (payload PUNTEST is on that same disk)" \
+[ -n "$(ours x64sc)" ] && echo "VICE up: CCGMS from disk on drive 8 (payload PUNTEST is on that same disk)" \
                           || { echo "FATAL: VICE did not start; see /tmp/vice-ccgms.log" >&2; exit 1; }
 echo
 echo "Download picker will list:"

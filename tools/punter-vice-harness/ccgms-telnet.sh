@@ -43,13 +43,11 @@ ours() {
 for name in x64sc ethernetgateway socat tcpser; do
     for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
 # Wait for them to be GONE.  The gateway holds the data directory's lock until
 # its graceful shutdown finishes (~5 s) and the replacement then refuses to
 # start, naming a pid that is on its way out.
 for _ in $(seq 1 200); do
-    [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)" ] \
-        && ! pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 && break
+    [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)$(ours socat)" ] && break
     sleep 0.1
 done
 [ -n "$(ours ethernetgateway)" ] && { echo "FATAL: previous gateway will not exit" >&2; exit 1; }
@@ -71,7 +69,7 @@ rm -f run/ttyGW run/ttyC64
 
 GATEWAY_BIN="$BIN" nohup ./start-gateway.sh >/dev/null 2>&1 &
 sleep 6
-pgrep -x ethernetgateway >/dev/null || { echo "FATAL: gateway did not start" >&2; exit 1; }
+[ -n "$(ours ethernetgateway)" ] || { echo "FATAL: gateway did not start; see gateway.log" >&2; exit 1; }
 grep "Telnet server listening" gateway.log | tail -1
 
 TCPSER="${TCPSER:-$HOME/claude/punter-vice/tcpser/tcpser}" nohup ./start-tcpser.sh > tcpser.log 2>&1 &
@@ -87,7 +85,7 @@ DISPLAY=:0 nohup x64sc -warp -acia1 -acia1base 0xDE00 -acia1irq 1 -acia1mode 1 -
     -remotemonitor -remotemonitoraddress ip4://127.0.0.1:29876 \
     -autostart run/ccgms-work.d64 > /tmp/vice-ccgms-telnet.log 2>&1 &
 sleep 30
-pgrep -x x64sc >/dev/null || { echo "FATAL: VICE did not start" >&2; exit 1; }
+[ -n "$(ours x64sc)" ] || { echo "FATAL: VICE did not start" >&2; exit 1; }
 echo "VICE up (started with -warp for the load -- press Alt+W to turn warp OFF before transferring)"
 echo
 echo "Download picker will list:"

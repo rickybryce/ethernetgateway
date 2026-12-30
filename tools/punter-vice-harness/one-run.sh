@@ -17,19 +17,24 @@ cd "$HERE"
 # something else -- the gateway two lines down is already identified by its
 # working directory, which is this project's documented rule, and the same
 # rule applies here.  VICE is started from this directory, so its cwd names it.
-for p in $(pgrep -x x64sc); do
-    d=$(readlink /proc/$p/cwd 2>/dev/null)
-    case "$d" in *punter-vice-harness*) kill "$p" 2>/dev/null;; esac
+ours() { # name -> pids whose cwd is inside this harness
+    local name="$1" p d
+    for p in $(pgrep -x "$name" 2>/dev/null); do
+        d=$(readlink /proc/$p/cwd 2>/dev/null)
+        case "$d" in *punter-vice-harness*) echo "$p";; esac
+    done
+}
+for name in x64sc ethernetgateway socat tcpser; do
+    for p in $(ours "$name"); do kill "$p" 2>/dev/null; done
 done
-for p in $(pgrep -x ethernetgateway); do
-    d=$(readlink /proc/$p/cwd 2>/dev/null)
-    case "$d" in *punter-vice-harness*) kill "$p" 2>/dev/null;; esac
+# Wait for them to be gone, never a guess: the gateway holds its directory's
+# lock until its shutdown is finished (~5 s), and socat REMOVES its `link=`
+# symlinks on the way out -- a pair made before it has died is unlinked by it.
+for _ in $(seq 1 200); do
+    [ -z "$(ours ethernetgateway)$(ours x64sc)$(ours tcpser)$(ours socat)" ] && break
+    sleep 0.1
 done
-for p in $(pgrep -x tcpser); do
-    d=$(readlink /proc/$p/cwd 2>/dev/null)
-    case "$d" in *punter-vice-harness*) kill "$p" 2>/dev/null;; esac
-done
-sleep 3
+[ -n "$(ours ethernetgateway)" ] && { echo "FATAL: previous gateway will not exit" >&2; exit 1; }
 
 # A fresh transfer disk every time: NovaTerm asks "Replace?" otherwise, and
 # that question is asked inside the gateway's 45-second window.
@@ -70,17 +75,6 @@ if [ "$LINK" = serial ]; then
     # its serial port at launch and a missing port is not retried.  `raw` is
     # not optional: a cooked line discipline maps CR to LF and would corrupt
     # every block of every protocol, identically on each retry, past any CRC.
-    # **Wait for the old socat to actually die before making a new pair.**
-    # `pkill` only sends the signal, and socat REMOVES its `link=` symlinks on
-    # the way out -- so killing it, creating a new pair, and letting the old
-    # one exit afterwards has the dying process unlink the symlinks the new one
-    # just made.  The pair then vanishes under a run that had already checked
-    # for it, and the guard below reports a failure that is really a race.
-    pkill -f "socat.*punter-vice-harness.*ttyGW" 2>/dev/null
-    for _ in $(seq 1 50); do
-        pgrep -f "socat.*punter-vice-harness.*ttyGW" >/dev/null 2>&1 || break
-        sleep 0.1
-    done
     rm -f run/ttyGW run/ttyC64
     socat pty,raw,echo=0,link="$HERE/run/ttyGW" \
           pty,raw,echo=0,link="$HERE/run/ttyC64" > socat.log 2>&1 &

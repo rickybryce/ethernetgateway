@@ -26,7 +26,11 @@ PROTO="${1:?protocol}"; DIR="${2:?download|upload}"; LINK="${3:-serial}"
 # phonebook start-tcpser.sh seeded.
 if [ "$LINK" = serial ]; then DIALNO=ethernetgateway; else DIALNO=1; fi
 
-pgrep -x x64sc >/dev/null || { echo "FATAL: no VICE running -- start-vice.sh first" >&2; exit 1; }
+ours=no
+for p in $(pgrep -x x64sc 2>/dev/null); do
+    case "$(readlink /proc/$p/cwd 2>/dev/null)" in *relay-vice*) ours=yes;; esac
+done
+[ "$ours" = yes ] || { echo "FATAL: no VICE running -- start-vice.sh first" >&2; exit 1; }
 
 echo "--- restarting the slave for a clean line"
 # Empty the log BEFORE launching.  start-slave.sh kills the old gateway, sleeps,
