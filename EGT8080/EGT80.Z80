@@ -1537,11 +1537,11 @@ TESCHL: CALL    SCHELP
 ; The result line stays on screen - returning to the session clears nothing -
 ; so nothing is lost by going straight back.
 TESCU:  CALL    XSEND           ; transfer without leaving the session
-        CALL    XSETL
-        CALL    XBACK
-        JP      TLOOP
+        JR      TESCX
 TESCD:  CALL    XRECV
-        CALL    XSETL
+TESCX:  LD      A,(XBEGAN)      ; given up at the filename: nothing to settle,
+        OR      A               ; and the settling would throw away what the
+        CALL    NZ,XSETL        ; far end went on printing meanwhile
         CALL    XBACK
         JP      TLOOP
 
@@ -1874,6 +1874,7 @@ XSEND:  CALL    XREADY          ; is a port selected at all?
         RET
 XSEND1: LD      A,XNOISE
         LD      (XNCNT),A
+        LD      (XBEGAN),A      ; from here the line is the protocol's
         LD      HL,MXWAIT
         CALL    PSTR
         ; No XPURGE here on purpose.  The receiver is already sending its
@@ -1923,7 +1924,12 @@ XSENDK: XOR     A               ; checksum mode
 XSEND4: LD      (XCRCM),A
         CALL    XPURGE          ; drop the far end's "start now" banner: from
                                 ; here on, anything arriving is protocol
-        LD      A,1
+        LD      A,(XPNAK)       ; a NAK in there is the receiver giving up on
+        OR      A               ; CRC while we purged (long, on a slow CPU):
+        JR      Z,XSEND5        ; CRC blocks would now be refused ten times
+        XOR     A
+        LD      (XCRCM),A
+XSEND5: LD      A,1
         LD      (XBLK),A        ; XMODEM blocks start at 1
         LD      HL,MXGO
         CALL    PSTR
@@ -1999,6 +2005,9 @@ XSDONE: LD      A,XRETRY
         LD      (XCNT),A
 XSEOT:  LD      A,EOT
         CALL    PSEND
+        LD      A,(PDEAD)       ; the port stopped taking characters
+        OR      A
+        JP      NZ,XFAIL
         LD      A,XLONG
         LD      (XTMO),A
         CALL    XGETB
@@ -2139,6 +2148,7 @@ XRECV2: XOR     A
         LD      (XRGOT1),A      ; nor any block
         LD      A,1
         LD      (XRXACT),A      ; from here a partial file exists on disk
+        LD      (XBEGAN),A      ; and the line is the protocol's
         LD      A,XNOISE
         LD      (XNCNT),A
         LD      A,1
@@ -2162,6 +2172,9 @@ XRLOOP: LD      A,(XRGOT1)      ; once a block has come, a timeout is a
         JR      NZ,XRL1
         LD      A,NAK
 XRL1:   CALL    PSEND
+        LD      A,(PDEAD)       ; a dead port: say so now, not after twenty
+        OR      A               ; tries that each wait out PSEND's bound
+        JP      NZ,XFAIL
 XRWAIT: CALL    XCHKAB
         JP      C,XUSER
         LD      A,XLONG
@@ -2871,8 +2884,12 @@ XSETL1: CALL    CST             ; keys typed during the transfer's end - a
 ; the stream: a buffered port - HBIOS, AUX, the emulator, an SIO FIFO - has
 ; the next byte ready at once, and counting those as lone ended the purge
 ; after three bytes.
+;
+; XPNAK is set when a NAK was among the bytes, for XSEND4.
 ;-----------------------------------------------------------------------
-XPURGE: LD      HL,4096
+XPURGE: XOR     A
+        LD      (XPNAK),A
+        LD      HL,4096
         LD      (XPBYT),HL
         LD      A,3
         LD      (XPSLOW),A
@@ -2886,7 +2903,11 @@ XPUR1:  PUSH    BC
         OR      C
         JR      NZ,XPUR1
         RET                     ; the line went quiet
-XPUR2:  CALL    PIN             ; thrown away - but read for the call's
+XPUR2:  CALL    PIN
+        CP      NAK
+        JR      NZ,XPUR5
+        LD      (XPNAK),A
+XPUR5:                          ; thrown away - but read for the call's
         PUSH    BC              ; state first: the NO CARRIER of a far end
         CALL    CTRACK          ; that hung up during a transfer arrives
         POP     BC              ; here, and X should know it
@@ -2924,6 +2945,7 @@ XREADY: LD      A,(PKIND)
         LD      (PDEAD),A       ; flag may be left over from a past session
         LD      (XPABT),A       ; and so may a purge's carried abort
         LD      (XCANN),A       ; and a CAN counted in an earlier one
+        LD      (XBEGAN),A      ; nothing sent or received yet
         RET                     ; carry clear: good to go
 XRDY1: CALL   CRLF
         LD      HL,MNOPRT
@@ -3124,9 +3146,9 @@ XFN1:   LD      (DE),A
         LD      A,(XLINE+2)
         CALL    UPCASE
         SUB     'A'-1           ; FCB drive is 1-based (1 = A:)
-        JP      Z,XFNBAD        ; A: to P: only - beyond that no CP/M has a
+        JP      Z,XFNINV        ; A: to P: only - beyond that no CP/M has a
         CP      17              ; drive.  (A letter in range the machine
-        JP      NC,XFNBAD       ; lacks still meets the BDOS select error.)
+        JP      NC,XFNINV       ; lacks still meets the BDOS select error.)
         LD      (XFCB),A
         INC     HL
         INC     HL
@@ -3142,7 +3164,7 @@ XFN3:   LD      A,B
         CP      '.'
         JR      Z,XFN4
         CALL    XWILD           ; one file, named exactly
-        JP      C,XFNBAD
+        JP      C,XFNINV
         CALL    UPCASE
         LD      (DE),A
         INC     DE
@@ -3173,7 +3195,7 @@ XFN6:   LD      A,B
         JR      Z,XFNOK
         LD      A,(HL)
         CALL    XWILD
-        JP      C,XFNBAD
+        JP      C,XFNINV
         CALL    UPCASE
         LD      (DE),A
         INC     DE
@@ -3219,8 +3241,12 @@ XFNOK:  LD      A,(XFCB+1)      ; a name of nothing but spaces is no name
         RET
 XFNOK1: XOR     A               ; carry clear: the FCB is ready
         RET
-XFNBAD: CALL    CRLF
-        LD      HL,MXNONAM
+XFNINV: LD      HL,MXBADN       ; typed, but no name for one file
+        JR      XFNSAY
+XFNBAD: LD      HL,MXNONAM
+XFNSAY: PUSH    HL
+        CALL    CRLF
+        POP     HL
         CALL    PSTR
         SCF
         RET
@@ -4616,10 +4642,9 @@ SCLDEF: XOR     A
         LD      A,8
         LD      (LBITS),A
         LD      A,1
-        LD      (LSTOP),A
-        LD      (LADIV),A
-        CALL    XDIRTS
-        CALL    CRLF
+        LD      (LSTOP),A       ; not LADIV: ACINIT writes it with programming
+        CALL    XDIRTS          ; off too, and a board that needs /64 went
+        CALL    CRLF            ; silent at its next start
         LD      HL,MLDEF
         CALL    PSTR
         CALL    TWAIT
@@ -4716,9 +4741,13 @@ SHFMT1: CALL    PSTR
 ;-----------------------------------------------------------------------
 SHAPP:  LD      A,(LSAPP)
         OR      A
-        LD      HL,MLAPPN
-        JR      Z,SHAPP1
         LD      HL,MLAPPY
+        JR      NZ,SHAPP1
+        LD      A,(PKIND)       ; a 6850 does nothing until it is set, so
+        CP      PKACIA          ; ACINIT always sets it
+        LD      HL,MLAPPA
+        JR      Z,SHAPP1
+        LD      HL,MLAPPN
 SHAPP1: CALL    PSTR
         JP      CRLF
 
@@ -5348,10 +5377,12 @@ MFPOD:  DB      'odd parity, ',0
 MFSTOP: DB      ' stop',0
 MLAPPY: DB      'EGT80 sets this on the port when it is selected.',0
 MLAPPN: DB      'EGT80 programs nothing: the system setting stands.',0
+MLAPPA: DB      'A 6850 is always set: 8N1, at the divider above.',0
 MLDEF:  DB      'Back to programming nothing - 9600 8N1 shown, but',CR,LF
         DB      'not written to any port.  A chip already',CR,LF
         DB      'programmed keeps what it was given until the',CR,LF
-        DB      'machine is reset.',CR,LF,0
+        DB      'machine is reset.  Only a 6850 is still set when',CR,LF
+        DB      'its port is selected: 8N1, at its own divider.',CR,LF,0
 MLOK:   DB      'Applied to the port.',CR,LF,0
 MLHBNO: DB      'The firmware refused those line characteristics,',CR,LF
         DB      'or there is no RomWBW here to ask.',CR,LF,0
@@ -5443,6 +5474,7 @@ MDEAD2: DB      'Either no serial chip answers at that address,',CR,LF
 MXSFIL: DB      CR,LF,'Send which file? ',0
 MXRFIL: DB      CR,LF,'Receive as which file? ',0
 MXNONAM: DB     'No filename given - nothing done.',CR,LF,0
+MXBADN: DB      'Not a usable filename - nothing done.',CR,LF,0
 MXNODR: DB      'No such drive on this machine - nothing done.',CR,LF,0
 MXNOFIL: DB     CR,LF,'No such file on that drive.',CR,LF,0
 MXEXIST: DB     CR,LF,'That file exists.  Replace it (Y/N)?  The old',CR,LF
@@ -5630,6 +5662,8 @@ HBWANT: DB      0               ; ASCI channel being looked for
 HBMAX:  DB      0               ; units the firmware says it has (menu cap 4)
 XPBYT:  DW      0               ; XPURGE: bytes it may still swallow
 XPSLOW: DB      0               ; ...and lone (trickle) bytes
+XPNAK:  DB      0               ; ...and whether a NAK was among them
+XBEGAN: DB      0               ; non-zero once a transfer got past its prompts
 XPABT:  DB      0               ; an abort key XPURGE read, for XCHKAB
 PSGONE: DB      0               ; PSOFF dropped the saved port at startup
 XCANN:  DB      0               ; CANs in a row at a protocol wait

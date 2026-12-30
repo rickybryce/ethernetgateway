@@ -370,8 +370,9 @@ direction**: a TCP connection has no bit rate, so the emulated UART accepts
 line-configuration writes and ignores them. Nothing you set here can break the
 gateway link.
 
-Hence the default: **EGT8080 programs nothing at all** unless you press `A`. The
-port keeps whatever the ROM, the firmware or the OS set up — the arrangement that
+Hence the default: **EGT8080 programs nothing at all** unless you press `A`
+(except a 6850, which does nothing until it is set: it is always reset and set to
+8N1 at the divider chosen under line settings). The port keeps whatever the ROM, the firmware or the OS set up — the arrangement that
 already works on the machine — and `R` returns to that state. `A` also makes the
 setting stick: it is re-applied whenever the port is selected, including at
 startup, so it is a setting rather than a one-off command.
